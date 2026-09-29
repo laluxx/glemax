@@ -1,4 +1,5 @@
 #include "treesit.h"
+#include "lisp.h"
 #include "textprop.h"
 #include "buffer.h"
 #include "faces.h"
@@ -48,11 +49,7 @@ static regex_t *get_compiled_regex(const char *pattern) {
 // Static face symbol (interned once)
 static SCM s_face_sym = 0;
 static inline SCM face_sym(void) {
-    if (!s_face_sym) {
-        s_face_sym = scm_from_utf8_symbol("face");
-        scm_gc_protect_object(s_face_sym);
-    }
-    return s_face_sym;
+    return scm_cached_symbol(&s_face_sym, "face");
 }
 
 static const TSCaptureFaceMapping default_capture_mappings[] = {
@@ -323,7 +320,10 @@ size_t treesit_byte_to_char(Buffer *buf, size_t byte_offset) {
 bool treesit_parse_buffer(Buffer *buf) {
     if (!buf || !buf->ts_state) return false;
     TreeSitterState *s = buf->ts_state;
-    TSInput input = { buf, ts_read_buffer, TSInputEncodingUTF8 };
+    TSInput input = { .payload = buf,
+                      .read   = ts_read_buffer,
+                      .encoding = TSInputEncodingUTF8,
+                      .decode = NULL };
     TSTree *new_tree = ts_parser_parse(s->parser, s->tree, input);
     if (!new_tree) { fprintf(stderr, "treesit: ts_parser_parse failed\n"); return false; }
     if (s->tree) ts_tree_delete(s->tree);

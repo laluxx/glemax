@@ -7,7 +7,6 @@ extern bool transient_mark_mode_should_be_disabled;
 extern const char *last_notation;
 extern bool quoted_insert_pending;
 
-void message(const char *format, ...);
 void insert(const char *text);
 void quoted_insert();
 bool quoted_insert_interceptor(int key, int action, int mods);
@@ -56,7 +55,6 @@ void exchange_point_and_mark();
 void region_bounds(size_t *start, size_t *end);
 void delete_region();
 void copy_region_as_kill();
-void rkill(size_t start, size_t end, bool prepend);
 void kill_line();
 void kill_region();
 void yank();
@@ -68,7 +66,6 @@ void duplicate_dwim();
 /// WORDS
 
 bool isWordChar(uint32_t c);
-bool isPunctuationChar(uint32_t c);
 size_t beginning_of_word(Buffer *buffer, size_t pos);
 size_t end_of_word(Buffer *buffer, size_t pos);
 void forward_word();

@@ -308,7 +308,6 @@ void undo_truncate(Buffer *buf) {
 
     // List is newest-first so the tail is the oldest.
     // Walk until byte_size would drop under strong_limit, then chop.
-    UndoRecord *prev = NULL;
     UndoRecord *curr = buf->undo_state->list;
     size_t bytes_seen = 0;
 
@@ -335,7 +334,6 @@ void undo_truncate(Buffer *buf) {
             return;
         }
 
-        prev = curr;
         curr = curr->next;
     }
 }
@@ -677,7 +675,7 @@ void undo_only_command(int arg) {
     undo_command(arg);
 }
 
-void redo_command(int arg) {
+static void redo_command(int arg) {
     // Redo IS undo in Emacs' circular model.  The last undo deposited
     // inverse records at the head of the list; undoing those replays
     // the original edit.  We just need a boundary first so the redo

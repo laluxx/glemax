@@ -1,6 +1,8 @@
 #include "faces.h"
+#include "trace.h"
 #include "buffer.h"
 #include "x11_colors.h"
+#include "glemax.h"
 #include <fontconfig/fontconfig.h>
 
 // TODO Make it dynamic without a limit in size.
@@ -66,7 +68,7 @@ static bool dynface_register(const char *name, int id) {
     return true;
 }
 
-void dynface_free_all(void) {
+static void dynface_free_all(void) {
     for (size_t i = 0; i < dynface_cap; i++)
         free(dynface_table[i].name);
     free(dynface_table);
@@ -75,6 +77,8 @@ void dynface_free_all(void) {
 }
 
 /// Font registry
+
+static void batch_destroy_font(Font *font);  // defined below, with the batch font path
 
 static FontRegistryEntry *font_registry_head = NULL;
 
@@ -143,7 +147,8 @@ void font_registry_free_all(void) {
     FontRegistryEntry *e = font_registry_head;
     while (e) {
         FontRegistryEntry *next = e->next;
-        destroy_font(e->font);
+        if (batch_mode) batch_destroy_font(e->font);
+        else destroy_font(e->font);
         free(e->family);
         free(e);
         e = next;
@@ -168,6 +173,7 @@ static void face_font_spec(const Face *face,
 /// API
 
 Font *get_face_font(Face *face) {
+    TRACE_SCOPE(TRACE_FONT_LOOKUP);
     if (!face) {
         if (!g_default_family) return NULL;  // init_faces not called yet
         return font_registry_get(g_default_family, g_default_pixel_size,
@@ -189,6 +195,102 @@ Font *get_face_font(Face *face) {
                                false, false);
     }
     return f;
+}
+
+// ─── batch (headless) fonts ──────────────────────────────────────────────────
+// --batch must never touch the GPU.  obsidian's load_font() uploads the glyph
+// atlas into a Vulkan texture at creation time, so under batch we build the
+// same Font — identical metrics, same lazily-filled character table — but the
+// atlas stays on the CPU and the texture handle stays null.  Nothing renders
+// in batch mode, so nothing ever calls font_flush_updates(); obsidian's
+// CPU-side rasterization path (font_get_character → load_glyph) keeps working
+// for glyphs beyond the preloaded set.  Only its atlas-growth fallback would
+// touch the GPU, and a 2048x2048 atlas holds ~7000 glyphs before that happens.
+
+static FT_Library batch_ft = NULL;
+
+// Insert a metrics-only Character without rasterizing a bitmap: batch never
+// draws, it only measures.  Mirrors obsidian's hash layout (font.c's
+// hash_codepoint) so its font_get_character() finds these directly instead of
+// taking its FT_LOAD_RENDER path.
+static void batch_cache_char_metrics(Font *font, uint32_t cp) {
+    if (!font->face) return;
+    if (FT_Load_Glyph(font->face, cp, FT_LOAD_DEFAULT)) return;
+    FT_GlyphSlot g = font->face->glyph;
+
+    CharNode *node = malloc(sizeof(CharNode));
+    if (!node) return;
+    node->codepoint        = cp;
+    node->character.ax     = g->advance.x >> 6;
+    node->character.ay     = g->advance.y >> 6;
+    node->character.bw     = g->metrics.width >> 6;
+    node->character.bh     = g->metrics.height >> 6;
+    node->character.bl     = g->metrics.horiBearingX >> 6;
+    node->character.bt     = g->metrics.horiBearingY >> 6;
+    node->character.tx     = 0;
+    node->character.ty     = 0;
+    unsigned int hash      = (cp * 2654435761u) % FONT_HASH_SIZE;
+    node->next             = font->char_table[hash];
+    font->char_table[hash] = node;
+}
+
+static Font *batch_load_font(const char *file, int size) {
+    if (!batch_ft && FT_Init_FreeType(&batch_ft)) return NULL;
+
+    FT_Face face;
+    if (FT_New_Face(batch_ft, file, 0, &face)) return NULL;
+    FT_Set_Pixel_Sizes(face, 0, size);
+
+    Font *font = calloc(1, sizeof(Font));
+    if (!font) { FT_Done_Face(face); return NULL; }
+
+    // Same field setup as obsidian's create_font_internal().
+    font->face         = face;
+    font->ascent       = face->size->metrics.ascender >> 6;
+    font->descent      = -(face->size->metrics.descender >> 6);
+    font->width        = 2048;
+    font->height       = 2048;
+    font->display_size = size;
+
+    if (face->underline_position && face->underline_thickness) {
+        font->underline_position =
+            -(face->underline_position * size) / (float)face->units_per_EM;
+        if (font->underline_position < 0)
+            font->underline_position = -font->underline_position;
+        font->underline_thickness =
+            (face->underline_thickness * size) / (float)face->units_per_EM;
+        if (font->underline_thickness < 1.0f) font->underline_thickness = 1.0f;
+    }
+
+    font->atlas_buffer = calloc((size_t)font->width * font->height * 4, 1);
+    if (!font->atlas_buffer) { free(font); FT_Done_Face(face); return NULL; }
+
+    // Pre-populate ASCII and the common Unicode set with metrics only —
+    // obsidian's create_font_internal() preloads the same set by rendering
+    // every glyph into the atlas, which batch neither needs nor can do.
+    for (uint32_t cp = 32; cp < 127; cp++) batch_cache_char_metrics(font, cp);
+    static const uint32_t common[] = {
+        0xFFFD, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026,
+    };
+    for (size_t i = 0; i < sizeof(common) / sizeof(common[0]); i++)
+        batch_cache_char_metrics(font, common[i]);
+
+    return font;
+}
+
+static void batch_destroy_font(Font *font) {
+    if (!font) return;
+    for (int i = 0; i < FONT_HASH_SIZE; i++) {
+        CharNode *node = font->char_table[i];
+        while (node) {
+            CharNode *next = node->next;
+            free(node);
+            node = next;
+        }
+    }
+    free(font->atlas_buffer);
+    if (font->face) FT_Done_Face(font->face);
+    free(font);
 }
 
 Font *fontconfig_load_font(const char *family, int size, bool bold, bool italic) {
@@ -216,7 +318,8 @@ Font *fontconfig_load_font(const char *family, int size, bool bold, bool italic)
         return NULL;
     }
 
-    Font *font = load_font((const char*)file, size);
+    Font *font = batch_mode ? batch_load_font((const char*)file, size)
+                            : load_font((const char*)file, size);
     FcPatternDestroy(match);
     return font;
 }
@@ -947,8 +1050,9 @@ static SCM defface_spec_to_plist(SCM spec) {
         if (scm_is_pair(entry)) {
             SCM display = scm_car(entry);
             SCM rest    = scm_cdr(entry);
+            // rest IS the plist: (:foreground "x" :background "y" ...)
             if (scm_is_true(display) && scm_is_pair(rest))
-                return scm_car(rest);
+                return rest;           // <-- was scm_car(rest)
         }
         iter = scm_cdr(iter);
     }

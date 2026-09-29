@@ -1,6 +1,7 @@
 #include "textprop.h"
 #include "buffer.h"
 #include "faces.h"
+#include "lisp.h"
 #include "rope.h"
 #include <stdlib.h>
 #include <string.h>
@@ -344,14 +345,14 @@ int textprop_get_face(Buffer *buf, size_t pos) {
         /* Check props for 'face' key */
         if (s->spans[i].props) {
             static SCM s_face = 0;
-            if (!s_face) { s_face = scm_from_utf8_symbol("face"); scm_gc_protect_object(s_face); }
-            SCM fv = prop_get(s->spans[i].props, s_face);
+            SCM fv = prop_get(s->spans[i].props, scm_cached_symbol(&s_face, "face"));
             if (!scm_is_false(fv)) {
                 if (scm_is_integer(fv)) return scm_to_int(fv);
                 if (scm_is_symbol(fv) || scm_is_string(fv)) {
                     SCM str = scm_is_string(fv) ? fv : scm_symbol_to_string(fv);
                     char *nm = scm_to_locale_string(str);
-                    int id = face_id_from_name(nm); free(nm);
+                    int id = face_id_from_name(nm);
+                    free(nm);
                     return id < 0 ? FACE_DEFAULT : id;
                 }
             }
@@ -370,7 +371,7 @@ int textprop_get_face_and_next_change(Buffer *buf, size_t pos, size_t limit,
         flush_delta_upto(s, limit);
 
     static SCM s_face = 0;
-    if (!s_face) { s_face = scm_from_utf8_symbol("face"); scm_gc_protect_object(s_face); }
+    scm_cached_symbol(&s_face, "face");
 
     int result_face = FACE_DEFAULT;
 
@@ -525,7 +526,7 @@ bool textprop_is_readonly(Buffer *buf, size_t start, size_t end) {
         flush_delta_upto(s, end);
 
     static SCM s_ro = 0;
-    if (!s_ro) { s_ro = scm_from_utf8_symbol("read-only"); scm_gc_protect_object(s_ro); }
+    scm_cached_symbol(&s_ro, "read-only");
 
     size_t i = ub_start(s, start);
     if (i > 0 && s->spans[i-1].end > start) i--;
@@ -818,8 +819,7 @@ int get_face_id_and_next_change(Buffer *buf, size_t pos, size_t limit, size_t *n
 
 SCM get_text_property_field(Buffer *buf, size_t pos) {
     static SCM s_field = 0;
-    if (!s_field) { s_field = scm_from_utf8_symbol("field"); scm_gc_protect_object(s_field); }
-    return textprop_get(buf, pos, s_field);
+    return textprop_get(buf, pos, scm_cached_symbol(&s_field, "field"));
 }
 
 size_t next_property_change(Buffer *buf, size_t pos)
@@ -850,7 +850,8 @@ static SCM scm_put_text_property(SCM start, SCM end, SCM prop, SCM value) {
     if (!scm_is_integer(start)) scm_wrong_type_arg("put-text-property", 1, start);
     if (!scm_is_integer(end))   scm_wrong_type_arg("put-text-property", 2, end);
     if (current_buffer)
-        put_text_property(current_buffer, scm_to_size_t(start), scm_to_size_t(end), prop, value);
+        put_text_property(current_buffer, scm_to_size_t(start), scm_to_size_t(end),
+                          prop, value);
     return SCM_UNSPECIFIED;
 }
 

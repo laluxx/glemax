@@ -106,7 +106,7 @@ void set_frame_position(Frame *frame, int x, int y) {
     setWindowPos(context.window, x, y);
 }
 
-void debug_print_frame(Frame *frame) {
+static void debug_print_frame(Frame *frame) {
     printf("Frame {\n");
     printf("  x:       %d\n", frame->x);
     printf("  y:       %d\n", frame->y);

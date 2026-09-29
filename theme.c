@@ -1,5 +1,7 @@
 #include "theme.h"
 #include "faces.h"
+#include "lisp.h"
+#include "trace.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -827,6 +829,15 @@ static SCM scm_custom_theme_set_faces(SCM theme_name, SCM rest) {
 
 SCM scm_load_theme(SCM name) {
     char *theme_name = NULL;
+
+    // Theme files define themes via (deftheme ...) at load time, and
+    // load-theme is the only entry point that needs them — so interpret the
+    // theme directory lazily, on first use, instead of paying for it in
+    // every startup (GUI and batch alike).
+    if (!glemax_themes_preloaded) {
+        TRACE_SCOPE(TRACE_PRE_THEMES);
+        preload_themes();
+    }
 
     // Check if name argument was provided
     if (!SCM_UNBNDP(name)) {

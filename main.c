@@ -6,6 +6,7 @@
 #include <obsidian/renderer.h>
 #include <obsidian/window.h>
 #include <sys/select.h>
+#include <unistd.h>
 #include "buffer.h"
 #include "faces.h"
 #include "wm.h"
@@ -15,6 +16,7 @@
 #include "frame.h"
 #include "fringe.h"
 #include "glemax.h"
+#include "trace.h"
 
 #define ROPE_IMPLEMENTATION
 #include "rope.h"
@@ -23,18 +25,18 @@ uint32_t sw = 500;
 uint32_t sh = 500;
 
 
-bool is_vertical_motion(SCM proc) {
+static bool is_vertical_motion(SCM proc) {
     return is_scm_proc(proc, "next-line") ||
         is_scm_proc(proc, "previous-line");
 }
 
-bool is_argument_function(SCM proc) {
+static bool is_argument_function(SCM proc) {
     return is_scm_proc(proc, "universal-argument") ||
         is_scm_proc(proc, "negative-argument") ||
         is_scm_proc(proc, "digit-argument");
 }
 
-void before_keychord_hook(const char *notation, KeyChordBinding *binding) {
+static void before_keychord_hook(const char *notation, KeyChordBinding *binding) {
     clear_minibuffer_message();
 
     SCM this_command = binding->action.scheme_proc;
@@ -57,7 +59,7 @@ void before_keychord_hook(const char *notation, KeyChordBinding *binding) {
     }
 }
 
-void after_keychord_hook(const char *notation, KeyChordBinding *binding) {
+static void after_keychord_hook(const char *notation, KeyChordBinding *binding) {
     reset_cursor_blink(current_buffer);
     update_windows_scroll();
     int arg = get_prefix_arg();
@@ -149,12 +151,21 @@ void after_keychord_hook(const char *notation, KeyChordBinding *binding) {
     else last_command_event = scm_from_locale_string(notation);
     scm_c_define("last-command-event", last_command_event);
 
-
-
     last_command_was_undo =  is_scm_proc(binding->action.scheme_proc, "undo")
                           || is_scm_proc(binding->action.scheme_proc, "undo-redo")
                           || is_scm_proc(binding->action.scheme_proc, "undo-only");
 
+    // Run post-command-hook
+    SCM hook_var = scm_c_lookup("post-command-hook");
+    if (scm_is_true(hook_var)) {
+        SCM hook_list = scm_variable_ref(hook_var);
+        while (scm_is_pair(hook_list)) {
+            SCM fn = scm_car(hook_list);
+            if (scm_is_true(scm_procedure_p(fn)))
+                scm_call_0(fn);
+            hook_list = scm_cdr(hook_list);
+        }
+    }
 }
 
 
@@ -163,7 +174,7 @@ static GLFWcursor* hresize_cursor = NULL;
 static GLFWcursor* vresize_cursor = NULL;
 static GLFWcursor* current_cursor = NULL;
 
-void init_cursors() {
+static void init_cursors() {
     arrow_cursor = createStandardCursor(ARROW_CURSOR);
     hresize_cursor = createStandardCursor(HRESIZE_CURSOR);
     vresize_cursor = createStandardCursor(VRESIZE_CURSOR);
@@ -385,7 +396,8 @@ static bool restore_divider_positions() {
     return true;
 }
 
-void mouse_button_callback(int button, int action, int mods) {
+static void mouse_button_callback(int button, int action, int mods) {
+    (void)mods;
     if (button == MOUSE_BUTTON_LEFT) {
         double xpos, ypos;
         getCursorPos(context.window, &xpos, &ypos);
@@ -551,7 +563,8 @@ void mouse_button_callback(int button, int action, int mods) {
     reset_cursor_blink(current_buffer);
 }
 
-void scroll_callback(double xoffset, double yoffset) {
+static void scroll_callback(double xoffset, double yoffset) {
+    (void)xoffset;
     // Get mouse position
     double xpos, ypos;
     getCursorPos(context.window, &xpos, &ypos);
@@ -644,9 +657,11 @@ static float snap_delta_to_char_width(float delta, float char_width, bool moving
 // min-width or min-height, it doesn't work really nice rn
 // TODO Fix cursor hiding after we move at least once
 // on a window divider thus changing the cursor
-void cursor_pos_callback(double xpos, double ypos) {
+static void cursor_pos_callback(double xpos, double ypos) {
     double xoffset = xpos - lastX;
     double yoffset = lastY - ypos;
+    (void)xoffset;
+    (void)yoffset;
 
     // Only show if pointer is currently hidden
     if (!scm_get_bool("pointer-visible", true)) {
@@ -812,7 +827,7 @@ void cursor_pos_callback(double xpos, double ypos) {
 }
 
 
-void window_resize_callback(int width, int height) {
+static void window_resize_callback(int width, int height) {
     sw = width;
     sh = height;
 
@@ -846,7 +861,7 @@ void window_resize_callback(int width, int height) {
     /* printf("Width: %i, Height: %i\n", width, height); */
 }
 
-void window_focus_callback(int focused) {
+static void window_focus_callback(int focused) {
     if (focused) {
         selected_frame->focused = true;
     } else {
@@ -855,13 +870,436 @@ void window_focus_callback(int focused) {
 }
 
 // NOTE This won’t work on Wayland (Future of Desktop btw)
-void window_pos_callback(int xpos, int ypos) {
+static void window_pos_callback(int xpos, int ypos) {
     selected_frame->x = xpos;
     selected_frame->y = ypos;
     printf("Frame position: %i %i\n", xpos, ypos);
 }
 
+// ── Command line ─────────────────────────────────────────────────────────────
+// Two personalities:
+//
+//   * GUI (default): -e/--eval expressions are collected and run right after
+//     startup, as always.  Other options keep their historical behavior of
+//     being handed to Guile.
+//
+//   * --batch / --script: a full Emacs-style batch pipeline.  No window, no
+//     Vulkan, no X11, no init file (batch implies -q, like Emacs).  Stdout
+//     belongs to the script; `message` goes to stderr.  Options are processed
+//     left to right, so -L affects later -l, and any error exits 255.
+
+typedef enum {
+    OP_EVAL,      // --eval EXPR / -e EXPR / --eval=EXPR
+    OP_LOAD,      // -l FILE / --load FILE / --script FILE
+    OP_FUNCALL,   // -f FUNC / --funcall FUNC
+    OP_INSERT,    // --insert FILE
+    OP_VISIT,     // positional FILE / --visit / --file / --find-file
+    OP_DIRECTORY, // -L DIR / --directory DIR
+    OP_KILL,      // --kill
+    OP_ARGV,      // argument following --script FILE; part of (argv), not executed
+    OP_UNKNOWN,   // unknown option; signalled in the pipeline, Emacs-style
+} OpKind;
+
+typedef struct {
+    OpKind      kind;
+    const char *arg;
+} BatchOp;
+
+#define MAX_BATCH_OPS 1024
+static BatchOp batch_ops[MAX_BATCH_OPS];
+static int     batch_op_count = 0;
+
+static void add_op(OpKind kind, const char *arg) {
+    if (batch_op_count < MAX_BATCH_OPS)
+        batch_ops[batch_op_count++] = (BatchOp){kind, arg};
+}
+
+static bool opt_batch = false;
+static int  g_argc;
+static char **g_argv;
+
+typedef struct {
+    bool print_evals;   // GUI startup evals print their value (historical);
+                        // batch evals are silent, like Emacs --eval.
+    bool stop;          // set by --kill / (kill-emacs)
+} OpContext;
+
+static void print_usage(const char *prog) {
+    printf("Usage: %s [options] [file...]\n", prog);
+    printf("\n");
+    printf("Batch mode (--batch or --script): no display, no GPU, stdout belongs\n");
+    printf("to the script.  Options are processed left to right.\n");
+    printf("\n");
+    printf("  -e, --eval EXPR        evaluate EXPR after startup; repeatable\n");
+    printf("      --eval=EXPR        same as --eval EXPR\n");
+    printf("  -l, --load FILE        load FILE; relative names search the -L path\n");
+    printf("  -f, --funcall FUNC     call FUNC as a command\n");
+    printf("      --insert FILE      insert FILE contents at point\n");
+    printf("      --visit FILE       visit FILE (same as a positional file)\n");
+    printf("  -L, --directory DIR    prepend DIR to the load path\n");
+    printf("      --kill             stop processing options and exit\n");
+    printf("      --batch            run the batch pipeline and exit\n");
+    printf("      --script FILE      like --batch; run FILE and pass the remaining\n");
+    printf("                         arguments to the script as `argv'\n");
+    printf("  -h, --help             show this help and exit\n");
+    printf("      --version          print the version and exit\n");
+    printf("\n");
+    printf("GUI mode: -e/--eval expressions run at startup; other options are\n");
+    printf("passed through to the Scheme runtime as before.\n");
+}
+
+static const char *need_arg(int argc, char **argv, int *i) {
+    if (*i + 1 >= argc) {
+        fprintf(stderr, "%s: option %s requires an argument\n", argv[0], argv[*i]);
+        exit(2);
+    }
+    return argv[++*i];
+}
+
+// Consume our options, writing the argv that Guile should see to `out` (which
+// must have room for argc + 1 entries) and returning its new length.  In batch
+// mode Guile gets only argv[0]; every remaining argument becomes an op.
+static int parse_command_line(int argc, char **argv, char **out) {
+    int n = 0;
+    out[n++] = argv[0];
+    bool script_args = false;  // after --script FILE everything is script argv
+
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (script_args) {
+            add_op(OP_ARGV, arg);
+        } else if (!strcmp(arg, "-e") || !strcmp(arg, "--eval")) {
+            add_op(OP_EVAL, need_arg(argc, argv, &i));
+        } else if (!strncmp(arg, "--eval=", 7)) {
+            add_op(OP_EVAL, arg + 7);
+        } else if (!strcmp(arg, "--batch")) {
+            opt_batch = true;
+        } else if (!strcmp(arg, "--script")) {
+            opt_batch = true;
+            script_args = true;
+            add_op(OP_LOAD, need_arg(argc, argv, &i));
+        } else if (!strncmp(arg, "--script=", 9)) {
+            opt_batch = true;
+            script_args = true;
+            add_op(OP_LOAD, arg + 9);
+        } else if (!strcmp(arg, "-l") || !strcmp(arg, "--load")) {
+            add_op(OP_LOAD, need_arg(argc, argv, &i));
+        } else if (!strncmp(arg, "--load=", 7)) {
+            add_op(OP_LOAD, arg + 7);
+        } else if (!strcmp(arg, "-f") || !strcmp(arg, "--funcall")) {
+            add_op(OP_FUNCALL, need_arg(argc, argv, &i));
+        } else if (!strcmp(arg, "--insert")) {
+            add_op(OP_INSERT, need_arg(argc, argv, &i));
+        } else if (!strcmp(arg, "--visit") || !strcmp(arg, "--file") ||
+                   !strcmp(arg, "--find-file")) {
+            add_op(OP_VISIT, need_arg(argc, argv, &i));
+        } else if (!strcmp(arg, "-L") || !strcmp(arg, "--directory")) {
+            add_op(OP_DIRECTORY, need_arg(argc, argv, &i));
+        } else if (!strncmp(arg, "--directory=", 12)) {
+            add_op(OP_DIRECTORY, arg + 12);
+        } else if (!strcmp(arg, "--kill")) {
+            add_op(OP_KILL, NULL);
+        } else if (!strcmp(arg, "-q") || !strcmp(arg, "--no-init-file") ||
+                   !strcmp(arg, "--no-site-file") || !strcmp(arg, "-Q") ||
+                   !strcmp(arg, "--quick") || !strcmp(arg, "--no-splash") ||
+                   !strcmp(arg, "--no-x-resources") || !strcmp(arg, "-nw") ||
+                   !strcmp(arg, "--no-window-system") || !strcmp(arg, "--terminal")) {
+            // Accepted and implied: batch never loads an init file and never
+            // opens a display, and the GUI has no splash or site init either.
+        } else if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            print_usage(argv[0]);
+            exit(0);
+        } else if (!strcmp(arg, "--version")) {
+            printf("glemax 0.1\n");
+            exit(0);
+        } else if (opt_batch) {
+            if (arg[0] == '-') add_op(OP_UNKNOWN, arg);
+            else add_op(OP_VISIT, arg);
+        } else {
+            out[n++] = argv[i];  // GUI: Guile keeps its historical behavior
+        }
+    }
+
+    out[n] = NULL;
+    return n;
+}
+
+// ── Batch pipeline ───────────────────────────────────────────────────────────
+
+// Report an uncaught Scheme error the way Emacs batch does: "Error: <key>
+// (<args>)" on stderr, exit status 255.  scm_error (C subrs) throws
+// (subr message fmt-args data); plain `error' throws (message . rest).  Reduce
+// both to the message Emacs would show, wrapped as a one-element list.
+static SCM batch_error_handler(void *data, SCM key, SCM args) {
+    (void)data;
+    SCM printable = args;
+
+    // Guile reports Scheme `error' as (misc-error #f "~A" (args) #f) and C
+    // scm_error as (subr message fmt-args data): reduce both to the formatted
+    // message, wrapped as a one-element list like Emacs's (signal key args).
+    if (scm_is_pair(args) && scm_is_pair(scm_cdr(args)) &&
+        scm_is_string(scm_cadr(args)) && scm_is_pair(scm_cddr(args))) {
+        SCM msg   = scm_cadr(args);
+        SCM fargs = scm_is_pair(scm_cddr(args)) ? scm_caddr(args) : SCM_EOL;
+        SCM inner = scm_open_output_string();
+        if (scm_is_true(scm_null_p(fargs)) || scm_is_false(fargs))
+            scm_display(msg, inner);
+        else
+            scm_simple_format(inner, msg, fargs);
+        printable = scm_list_1(scm_get_output_string(inner));
+        scm_close_port(inner);
+    }
+
+    SCM port = scm_open_output_string();
+    scm_display(scm_from_locale_string("Error: "), port);
+    scm_display(key, port);
+    scm_display(scm_from_locale_string(" "), port);
+    scm_write(printable, port);
+    SCM str = scm_get_output_string(port);
+    scm_close_port(port);
+
+    char *line = scm_to_utf8_string(str);
+    fprintf(stderr, "\n%s\n", line);
+    free(line);
+    fflush(stderr);
+    exit(255);
+    return SCM_UNSPECIFIED;  // unreachable
+}
+
+static SCM batch_ops_body(void *data) {
+    OpContext *ctx = data;
+
+    for (int i = 0; i < batch_op_count && !ctx->stop; i++) {
+        BatchOp *op = &batch_ops[i];
+        switch (op->kind) {
+        case OP_EVAL:
+            if (ctx->print_evals) scm_eval_and_print(op->arg);
+            else scm_c_eval_string(op->arg);
+            break;
+        case OP_LOAD: {
+            // Emacs -l tries the literal name first, then load-path.  Guile's
+            // `load' only resolves relative to the cwd, so do the fallback
+            // here against %load-path (which -L prepends to).
+            SCM path = SCM_BOOL_F;
+            if (op->arg[0] == '/' || access(op->arg, R_OK) == 0) {
+                path = scm_from_locale_string(op->arg);
+            } else {
+                SCM lp = scm_variable_ref(scm_c_lookup("%load-path"));
+                for (SCM rest = lp; scm_is_pair(rest) && scm_is_false(path);
+                     rest = scm_cdr(rest)) {
+                    char *dir = scm_to_utf8_string(scm_car(rest));
+                    size_t len = strlen(dir) + strlen(op->arg) + 2;
+                    char *full = malloc(len);
+                    if (full) {
+                        snprintf(full, len, "%s/%s", dir, op->arg);
+                        if (access(full, R_OK) == 0)
+                            path = scm_from_utf8_string(full);
+                        free(full);
+                    }
+                    free(dir);
+                }
+                if (scm_is_false(path))
+                    path = scm_from_locale_string(op->arg);  // let `load' report it
+            }
+            scm_call_1(scm_variable_ref(scm_c_lookup("load")), path);
+            break;
+        }
+        case OP_FUNCALL: {
+            SCM sym = scm_from_locale_symbol(op->arg);
+            SCM var = scm_module_variable(scm_current_module(), sym);
+            if (scm_is_false(var) || scm_is_false(scm_variable_bound_p(var)))
+                scm_throw(scm_from_utf8_symbol("void-function"), scm_list_1(sym));
+            call_interactively(scm_variable_ref(var));
+            break;
+        }
+        case OP_INSERT: {
+            FILE *f = fopen(op->arg, "rb");
+            if (!f)
+                scm_error(scm_from_utf8_symbol("file-missing"), "insert",
+                          "Opening input file: No such file or directory, ~a",
+                          scm_list_1(scm_from_locale_string(op->arg)), SCM_BOOL_F);
+            fseek(f, 0, SEEK_END);
+            long size = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (size < 0) {
+                fclose(f);
+                scm_error(scm_from_utf8_symbol("file-missing"), "insert",
+                          "Opening input file: Cannot size, ~a",
+                          scm_list_1(scm_from_locale_string(op->arg)), SCM_BOOL_F);
+            }
+            char *buf = malloc((size_t)size + 1);
+            if (!buf) {
+                fclose(f);
+                scm_misc_error("insert", "Memory allocation failed", SCM_EOL);
+            }
+            size_t got = fread(buf, 1, (size_t)size, f);
+            fclose(f);
+            if ((long)got != size) {
+                free(buf);
+                scm_error(scm_from_utf8_symbol("file-missing"), "insert",
+                          "Opening input file: Read failed, ~a",
+                          scm_list_1(scm_from_locale_string(op->arg)), SCM_BOOL_F);
+            }
+            buf[got] = '\0';
+            scm_call_1(scm_variable_ref(scm_c_lookup("insert")),
+                       scm_from_locale_string(buf));
+            free(buf);
+            break;
+        }
+        case OP_VISIT:
+            scm_call_1(scm_variable_ref(scm_c_lookup("find-file")),
+                       scm_from_locale_string(op->arg));
+            break;
+        case OP_DIRECTORY: {
+            SCM var = scm_c_lookup("%load-path");
+            scm_variable_set_x(var, scm_cons(scm_from_locale_string(op->arg),
+                                             scm_variable_ref(var)));
+            break;
+        }
+        case OP_KILL:
+            ctx->stop = true;
+            should_quit = true;
+            break;
+        case OP_UNKNOWN: {
+            SCM msg = scm_simple_format(
+                SCM_BOOL_F,
+                scm_from_utf8_string("Unknown option ‘~a’"),
+                scm_list_1(scm_from_utf8_string(op->arg)));
+            scm_throw(scm_from_utf8_symbol("error"), scm_list_1(msg));
+            break;
+        }
+        case OP_ARGV:
+            break;  // consumed into (argv) by batch_main
+        }
+    }
+    return SCM_UNSPECIFIED;
+}
+
+static void run_kill_glemax_hook(void) {
+    // Tolerate an unbound hook (nothing ever added one), unlike scm_c_lookup
+    // which throws.
+    SCM var = scm_module_variable(scm_current_module(),
+                                  scm_from_utf8_symbol("kill-glemax-hook"));
+    if (scm_is_false(var)) return;
+
+    SCM hook_val = scm_variable_ref(var);
+    while (scm_is_pair(hook_val)) {
+        SCM func = scm_car(hook_val);
+        if (scm_is_true(scm_procedure_p(func))) {
+            scm_call_0(func);
+        }
+        hook_val = scm_cdr(hook_val);
+    }
+}
+
+// The headless startup path: same editor state as the GUI — buffers, faces,
+// frame, window tree, Guile bindings — minus everything that needs a GPU, an
+// X connection or an event loop.
+static int batch_main(void) {
+    trace_init();
+
+    // Normally done inside initWindow(): without it the first keymap binding
+    // from lisp/ would dereference an empty KeyChordMap.
+    keymap_init(&keymap);
+
+    Buffer *scratch_buffer;
+    Buffer *minibuf;
+    Buffer *messages;
+    {
+        TRACE_SCOPE(TRACE_BATCH_BUFS);
+        scratch_buffer = buffer_create("*scratch*");
+        minibuf        = buffer_create("minibuf");
+        messages       = buffer_create("*Messages*");
+    }
+    (void)minibuf;
+    (void)messages;
+
+    {
+        TRACE_SCOPE(TRACE_BATCH_FONTS);
+        init_faces();
+    }
+    if (!face_cache) {
+        fprintf(stderr, "glemax: failed to load fonts for batch mode\n");
+        return 1;
+    }
+
+    // Emacs batch frames are 80x24 characters; size the frame accordingly so
+    // window geometry sees realistic dimensions.
+    Font *default_font  = get_face_font(get_face(FACE_DEFAULT));
+    float line_height   = default_font->ascent + default_font->descent;
+    float column_width  = font_get_character(default_font, ' ')->ax;
+    int   width_px      = (int)(80 * column_width) + 16;  // + 8px fringe each side
+    int   height_px     = (int)(25 * line_height);        // 24 text lines + minibuffer
+
+    {
+        TRACE_SCOPE(TRACE_BATCH_FRAME);
+        selected_frame = create_frame(0, 0, width_px, height_px);
+    }
+    {
+        TRACE_SCOPE(TRACE_BATCH_WM);
+        wm_init(&selected_frame->wm, scratch_buffer, minibuf, 0, 0,
+                width_px, height_px, line_height);
+    }
+
+    fringe_init();
+    init_fringe_bindings();
+    {
+        TRACE_SCOPE(TRACE_BATCH_LISP);
+        lisp_init();
+    }
+
+    register_call_interactively(call_interactively);
+    init_draw_cache();
+
+    // Emacs batch variables.
+    scm_c_define("noninteractive", SCM_BOOL_T);
+    SCM cla = SCM_EOL;
+    for (int i = g_argc - 1; i >= 0; i--)
+        cla = scm_cons(scm_from_locale_string(g_argv[i]), cla);
+    scm_c_define("command-line-args", cla);
+    scm_gc_protect_object(cla);
+
+    SCM argv_list = SCM_EOL;
+    for (int i = batch_op_count - 1; i >= 0; i--)
+        if (batch_ops[i].kind == OP_ARGV)
+            argv_list = scm_cons(scm_from_locale_string(batch_ops[i].arg),
+                                 argv_list);
+    scm_c_define("argv", argv_list);
+    scm_gc_protect_object(argv_list);
+
+    OpContext ctx = { .print_evals = false, .stop = false };
+    {
+        TRACE_SCOPE(TRACE_BATCH_OPS);
+        scm_c_catch(SCM_BOOL_T, batch_ops_body, &ctx,
+                    batch_error_handler, NULL, NULL, NULL);
+    }
+
+    run_kill_glemax_hook();
+    trace_report();
+
+    destroy_frame(selected_frame);
+    destroy_all_buffers();
+    free_faces();
+
+    fflush(stdout);
+    fflush(stderr);
+    return should_quit ? batch_exit_code : 0;
+}
+
 static void inner_main (void *data, int argc, char **argv) {
+    (void)data;
+    (void)argc;
+    (void)argv;
+
+    if (batch_mode) {
+        // Headless: no window, no Vulkan, no X11, no cursor timers.  The
+        // editor data model (buffers, faces, frame, windows, Guile) is built
+        // exactly as in the GUI so scripts see the same editor.
+        exit(batch_main());
+    }
+
+    trace_init();
     initWindow(sw, sh, "Glemax");
     init_cursors();
     registerMouseButtonCallback(mouse_button_callback);
@@ -879,6 +1317,7 @@ static void inner_main (void *data, int argc, char **argv) {
     Buffer *scratch_buffer = buffer_create("*scratch*");
     Buffer *minibuf = buffer_create("minibuf");
     Buffer *messages = buffer_create("*Messages*");
+    (void)messages;
 
     sh = context.swapChainExtent.height; // TODO move into
     sw = context.swapChainExtent.width;  // Resize callback
@@ -898,6 +1337,16 @@ static void inner_main (void *data, int argc, char **argv) {
 
     init_draw_cache();
 
+    // Run the command-line ops now that every procedure is registered.  This
+    // is the scripting entry point: `glemax -e '(insert "hi")'`.  GUI startup
+    // evals keep printing their value, as they always have.
+    {
+        TRACE_SCOPE(TRACE_SETUP);
+        OpContext ctx = { .print_evals = true, .stop = false };
+        scm_c_catch(SCM_BOOL_T, batch_ops_body, &ctx,
+                    batch_error_handler, NULL, NULL, NULL);
+    }
+
 
     bool resize_pixelwise = scm_get_bool("frame-resize-pixelwise", false);
     if (!resize_pixelwise) {
@@ -916,15 +1365,29 @@ static void inner_main (void *data, int argc, char **argv) {
             getTime() > selected_frame->message_expiry)
             {selected_frame->message_expiry = 0.0; message("");}
 
-        beginFrame();
-        clear_background(face_cache->faces[FACE_DEFAULT]->bg);
-        refresh_draw_config();   // once per frame — reads g_ul underline flags
+        TRACE_SCOPE(TRACE_FRAME);
+        {
+            TRACE_SCOPE(TRACE_BEGIN_FRAME);
+            beginFrame();
+        }
+        {
+            TRACE_SCOPE(TRACE_CLEAR_BG);
+            clear_background(face_cache->faces[FACE_DEFAULT]->bg);
+        }
+        {
+            TRACE_SCOPE(TRACE_REFRESH_CFG);
+            refresh_draw_config();   // once per frame — reads g_ul underline flags
+        }
 
         /* fps(get_face_font(get_face(FACE_DEFAULT)), sw - 400, 200, face_cache->faces[FACE_ERROR]->fg); */
         fps(get_face_font(get_face(FACE_DEFAULT)), sw - 400, 200, get_face(FACE_ERROR)->fg);
 
         wm_draw(&selected_frame->wm);
-        endFrame();
+        {
+            TRACE_SCOPE(TRACE_END_FRAME);
+            endFrame();
+        }
+        trace_frame_done();
 
         // Process timers every second
         double now = getTime();
@@ -943,24 +1406,35 @@ static void inner_main (void *data, int argc, char **argv) {
     }
 
     // Run kill-glemax-hook before cleanup
-    SCM hook = scm_c_lookup("kill-glemax-hook");
-    if (scm_is_true(hook)) {
-        SCM hook_val = scm_variable_ref(hook);
-        while (scm_is_pair(hook_val)) {
-            SCM func = scm_car(hook_val);
-            if (scm_is_true(scm_procedure_p(func))) {
-                scm_call_0(func);
-            }
-            hook_val = scm_cdr(hook_val);
-        }
-    }
+    run_kill_glemax_hook();
+
+    trace_report();
 
     destroy_frame(selected_frame);
     destroy_all_buffers();
+    free_faces();
     cleanup(&context);
 }
 
 int main(int argc, char **argv) {
-    scm_boot_guile (argc, argv, inner_main, 0);
+    // Strip our own options so Guile does not try to interpret them.
+    char **filtered = calloc((size_t)argc + 1, sizeof *filtered);
+    if (!filtered) {
+        fprintf(stderr, "%s: out of memory\n", argv[0]);
+        return 1;
+    }
+    int filtered_argc = parse_command_line(argc, argv, filtered);
+
+    batch_mode = opt_batch;
+    g_argc = argc;
+    g_argv = argv;
+
+    if (batch_mode) {
+        // Hermeticity: Guile must not write bytecode caches (or print compile
+        // chatter) on a CI machine.  Left alone when the user set it.
+        setenv("GUILE_AUTO_COMPILE", "0", 0);
+    }
+
+    scm_boot_guile (filtered_argc, filtered, inner_main, 0);
     return 0;
 }

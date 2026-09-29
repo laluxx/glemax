@@ -3,6 +3,7 @@
 #include "wm.h"
 #include "faces.h"
 #include "frame.h"
+#include "glemax.h"
 #include <libguile.h>
 #include <stdlib.h>
 #include <string.h>
@@ -435,6 +436,33 @@ static void register_standard_bitmaps(void) {
 }
 
 
+/// GPU texture upload
+
+static void upload_bitmap_texture(FringeBitmap *bm) {
+    // Expand bits to RGBA: set pixel = white+opaque, clear = transparent.
+    // Use height for the texture, tiling is handled at draw time.
+    int tex_h = bm->height;
+    int tex_w = bm->width;
+    unsigned char *rgba = calloc(tex_w * tex_h * 4, 1);
+    if (!rgba) return;
+
+    for (int row = 0; row < tex_h; row++) {
+        uint8_t mask = bm->bits[row];
+        for (int bit = 0; bit < tex_w; bit++) {
+            if (mask & (0x80u >> bit)) {
+                int idx = (row * tex_w + bit) * 4;
+                rgba[idx + 0] = 0xff;
+                rgba[idx + 1] = 0xff;
+                rgba[idx + 2] = 0xff;
+                rgba[idx + 3] = 0xff;
+            }
+        }
+    }
+
+    load_texture_from_rgba(&context, rgba, tex_w, tex_h, &bm->gpu_texture);
+    free(rgba);
+}
+
 /// Registry lifecycle
 
 void fringe_init(void) {
@@ -460,6 +488,8 @@ void fringe_shutdown(void) {
             BitmapEntry *next = e->next;
             free(e->bm.name);
             free(e->bm.bits);
+            if (e->bm.gpu_texture.loaded)
+                destroy_texture(&context, &e->bm.gpu_texture);
             free(e);
             e = next;
         }
@@ -496,6 +526,7 @@ FringeBitmap *fringe_define_bitmap(const char *name,
     e->bm.period  = period;
     e->bm.align   = align;
     e->bm.face_id = face_id;
+    if (!batch_mode) upload_bitmap_texture(&e->bm);
     return &e->bm;
 }
 
@@ -518,6 +549,8 @@ void fringe_destroy_bitmap(SCM name_sym) {
             *pp = dead->next;
             free(dead->bm.name);
             free(dead->bm.bits);
+            if (dead->bm.gpu_texture.loaded)
+                destroy_texture(&context, &dead->bm.gpu_texture);
             free(dead);
             break;
         }
@@ -592,6 +625,7 @@ FringeIndicatorPair fringe_resolve_indicator(Buffer *buf,
 void fringe_draw_bitmap(FringeBitmap *bm, bool is_left,
                         Window *win, float line_y, float line_height) {
     if (!bm || !bm->bits || !win || win->is_minibuffer) return;
+    if (!bm->gpu_texture.loaded) return;
 
     float fringe_w = is_left ? selected_frame->left_fringe_width
                              : selected_frame->right_fringe_width;
@@ -601,54 +635,43 @@ void fringe_draw_bitmap(FringeBitmap *bm, bool is_left,
     Face *face  = get_face(fid);
     Color color = face ? face->fg : (Color){1.f, 1.f, 1.f, 1.f};
 
-    float fringe_x = is_left ? win->x
-                             : win->x + win->width - fringe_w;
+    float fringe_x = is_left ? win->x : win->x + win->width - fringe_w;
 
-    // 1 screen pixel per bitmap pixel.
-    float px_w = 1.f;
-    float px_h = 1.f;
-
-    float slot_bottom = line_y;
+    float bm_screen_w = (float)bm->width;
+    float bm_screen_h = (float)bm->height;
     float slot_top    = line_y + line_height;
     float slot_h      = line_height;
 
-    float bm_screen_h = (float)(bm->period > 0 ? bm->period : bm->height);
-    float bm_screen_w = (float)bm->width;
-
-    // Center the bitmap horizontally in the fringe.
     float horiz_off = floorf((fringe_w - bm_screen_w) * 0.5f);
+
+    float vert_off;
+    switch (bm->align) {
+        case ALIGN_BITMAP_TOP:    vert_off = 0.f;                                 break;
+        case ALIGN_BITMAP_BOTTOM: vert_off = slot_h - bm_screen_h;                break;
+        default:                  vert_off = floorf((slot_h - bm_screen_h)*0.5f); break;
+    }
 
     Face *default_face = get_face(FACE_DEFAULT);
     Font *default_font = default_face ? get_face_font(default_face) : NULL;
     float descent = default_font ? default_font->descent : 0.f;
 
-    // Vertical offset based on alignment.
-    float vert_off;
-    switch (bm->align) {
-        case ALIGN_BITMAP_TOP:    vert_off = 0.f;                           break;
-        case ALIGN_BITMAP_BOTTOM: vert_off = slot_h - bm_screen_h;         break;
-        default:                  vert_off = floorf((slot_h - bm_screen_h) * 0.5f); break;
-    }
+    float draw_x = fringe_x + horiz_off;
+    float draw_y = slot_top - vert_off - bm_screen_h - descent;
 
-    // how many rows to draw (tiling if period > 0)
-    int draw_rows = bm->period > 0
-                    ? (int)ceilf(slot_h / px_h)
-                    : bm->height;
-
-    for (int row = 0; row < draw_rows; row++) {
-        int src_row = bm->period > 0 ? (row % bm->period) : row;
-        if (src_row >= bm->height) break;
-
-        uint8_t mask = bm->bits[src_row];
-        if (!mask) continue;
-
-        // row 0 is at the top of the bitmap slot, shifted down by ascent
-        float row_y = slot_top - vert_off - (float)(row + 1) - (descent/2) * 2;
-
-        for (int bit = 0; bit < bm->width; bit++) {
-            if (!(mask & (0x80u >> bit))) continue;
-            float px_x = fringe_x + horiz_off + (float)bit;
-            quad2D((vec2){px_x, row_y}, (vec2){1.f, 1.f}, color);
+    if (bm->period == 0) {
+        // Common case: single textured quad.
+        texture2D((vec2){draw_x, draw_y},
+                  (vec2){bm_screen_w, bm_screen_h},
+                  &bm->gpu_texture, color);
+    } else {
+        // Tiling (empty-line): one quad per tile that fits in the slot.
+        float tile_h = (float)bm->period;
+        float y      = slot_top - descent;
+        while (y - tile_h >= line_y - descent) {
+            y -= tile_h;
+            texture2D((vec2){draw_x, y},
+                      (vec2){bm_screen_w, bm_screen_h},
+                      &bm->gpu_texture, color);
         }
     }
 }
@@ -678,7 +701,7 @@ static SCM scm_define_fringe_bitmap(SCM sym, SCM bits,
     if (!rows) return SCM_BOOL_F;
     for (int i = 0; i < height; i++) {
         SCM v = scm_is_vector(bits) ? scm_c_vector_ref(bits, i)
-                                    : scm_from_uint32((uint32_t)scm_c_string_ref(bits, i));
+                                    : scm_c_string_ref(bits, i);
         rows[i] = scm_is_integer(v) ? (uint8_t)scm_to_uint32(v) : 0;
     }
 

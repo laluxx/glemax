@@ -18,9 +18,11 @@
 #include "frame.h"
 #include "fileio.h"
 #include "glemax.h"
+#include "trace.h"
 
 // Error handler that captures error message with full details
 SCM error_handler(void *data, SCM key, SCM args) {
+    (void)data; (void)key;
     SCM port = scm_open_output_string();
 
     // args structure: (subr message (arg ...) (extra ...))
@@ -391,6 +393,27 @@ void eval_region() {
     free(code);
 }
 
+/* Evaluate `expr` and print its value, Emacs --eval style. Values that carry
+ * no information (unspecified, as returned by mutating commands) print
+ * nothing.
+ *
+ * A failing expression is not caught: Guile reports it with its usual
+ * backtrace and terminates the process. Catching it here is not viable --
+ * scm_c_eval_string goes through read-and-eval, which signals an error by
+ * throwing an intermediate `Backtrace:` condition that neither scm_c_catch
+ * nor Scheme's `catch` intercepts, so any handler ends up duplicating
+ * Guile's own report instead of replacing it. Failing fast keeps the
+ * diagnostics in one place and the exit status meaningful. */
+void scm_eval_and_print(const char *expr) {
+    SCM value = scm_c_eval_string(expr);
+    if (value == SCM_UNSPECIFIED) return;
+    char *shown = scm_to_display_string(value);
+    if (!shown) return;
+    printf("%s\n", shown);
+    fflush(stdout);
+    free(shown);
+}
+
 void eval_buffer() {
     size_t len = rope_char_length(current_buffer->rope);
     if (len == 0) {
@@ -561,6 +584,29 @@ void init_interactive_system(void) {
     scm_gc_protect_object(sym_interactive_spec);
 }
 
+// Consume the rest of the current interactive-spec line (up to '\n' or end of
+// spec) into `dst`, falling back to `fallback` when the spec supplies no prompt
+// text.  `*p` is left just past the terminating newline.  `dst` is always
+// NUL-terminated and silently truncated to `dstsz - 1` characters.
+static void read_spec_prompt(const char **p, char *dst, size_t dstsz, const char *fallback) {
+    const char *s = *p;
+    size_t i = 0;
+
+    while (*s && *s != '\n' && i < dstsz - 1)
+        dst[i++] = *s++;
+
+    if (i == 0) {
+        size_t n = strlen(fallback);
+        if (n > dstsz - 1) n = dstsz - 1;
+        memcpy(dst, fallback, n);
+        i = n;
+    }
+    dst[i] = '\0';
+
+    if (*s == '\n') s++;
+    *p = s;
+}
+
 static SCM read_interactive_args(const char *spec) {
     if (!spec || *spec == '\0') return SCM_EOL;
 
@@ -620,12 +666,8 @@ static SCM read_interactive_args(const char *spec) {
 
         case 's': {
             p++;
-            char prompt[256] = "";
-            size_t i = 0;
-            while (*p && *p != '\n' && i < sizeof(prompt) - 1)
-                prompt[i++] = *p++;
-            prompt[i] = '\0';
-            if (*p == '\n') p++;
+            char prompt[256];
+            read_spec_prompt(&p, prompt, sizeof(prompt), "");
 
             SCM hist = scm_from_locale_symbol("minibuffer-history");
             char *input = read_from_minibuffer(prompt, NULL, hist);
@@ -638,14 +680,8 @@ static SCM read_interactive_args(const char *spec) {
 
         case 'n': {
             p++;
-            char prompt[256] = "Number: ";
-            size_t i = 0;
-            char tmp[256] = "";
-            while (*p && *p != '\n' && i < sizeof(tmp) - 1)
-                tmp[i++] = *p++;
-            tmp[i] = '\0';
-            if (*p == '\n') p++;
-            if (i > 0) strncpy(prompt, tmp, sizeof(prompt) - 1);
+            char prompt[256];
+            read_spec_prompt(&p, prompt, sizeof(prompt), "Number: ");
 
             SCM hist = scm_from_locale_symbol("minibuffer-history");
             char *input = read_from_minibuffer(prompt, NULL, hist);
@@ -662,18 +698,9 @@ static SCM read_interactive_args(const char *spec) {
             // 'B' — default is other-buffer (like switch-to-buffer)
             bool is_B = (*p == 'B');
             p++;
-            char base_prompt[256] = "";
-            size_t i = 0;
-            char tmp[256] = "";
-            while (*p && *p != '\n' && i < sizeof(tmp) - 1)
-                tmp[i++] = *p++;
-            tmp[i] = '\0';
-            if (*p == '\n') p++;
-            if (i > 0)
-                strncpy(base_prompt, tmp, sizeof(base_prompt) - 1);
-            else
-                strncpy(base_prompt, is_B ? "Switch to buffer" : "Buffer",
-                        sizeof(base_prompt) - 1);
+            char base_prompt[256];
+            read_spec_prompt(&p, base_prompt, sizeof(base_prompt),
+                             is_B ? "Switch to buffer" : "Buffer");
 
             Buffer *minibuf = selected_frame->wm.minibuffer_window->buffer;
             Buffer *def_buf = is_B ? other_buffer() : current_buffer;
@@ -709,14 +736,8 @@ static SCM read_interactive_args(const char *spec) {
 
         case 'f': {
             p++;
-            char prompt[256] = "File: ";
-            size_t i = 0;
-            char tmp[256] = "";
-            while (*p && *p != '\n' && i < sizeof(tmp) - 1)
-                tmp[i++] = *p++;
-            tmp[i] = '\0';
-            if (*p == '\n') p++;
-            if (i > 0) strncpy(prompt, tmp, sizeof(prompt) - 1);
+            char prompt[256];
+            read_spec_prompt(&p, prompt, sizeof(prompt), "File: ");
 
             SCM read_file_name_func = scm_variable_ref(
                 scm_c_lookup("read-file-name"));
@@ -823,7 +844,7 @@ static SCM scm_commandp(SCM obj) {
         c_func();                                             \
         return SCM_UNSPECIFIED;                               \
     }                                                         \
-    static const char* scm_name##_doc = doc_string;
+    static const char* scm_name##_doc __attribute__((unused)) = doc_string;
 
 #include "theme.h"
 
@@ -1488,8 +1509,19 @@ static SCM scm_message(SCM fmt, SCM rest) {
     return result;
 }
 
+// Variable lookup that reports "unbound" instead of throwing, unlike
+// scm_c_lookup.  The scm_get_* accessors below promise a default value when a
+// variable does not exist — a promise scm_c_lookup silently broke, which only
+// went unnoticed because init.scm happened to define everything the C code
+// reads.  Batch mode runs without an init file and hits the real semantics.
+static SCM lookup_variable_or_false(const char *name) {
+    SCM var = scm_module_variable(scm_current_module(),
+                                  scm_from_utf8_symbol(name));
+    return scm_is_true(var) ? var : SCM_BOOL_F;
+}
+
 bool scm_get_bool(const char *name, bool default_value) {
-    SCM var = scm_c_lookup(name);
+    SCM var = lookup_variable_or_false(name);
     if (scm_is_false(var)) {
         return default_value;
     }
@@ -1501,7 +1533,7 @@ bool scm_get_bool(const char *name, bool default_value) {
 }
 
 size_t scm_get_size_t(const char *name, size_t default_value) {
-    SCM var = scm_c_lookup(name);
+    SCM var = lookup_variable_or_false(name);
     if (scm_is_false(var)) {
         return default_value;
     }
@@ -1513,7 +1545,7 @@ size_t scm_get_size_t(const char *name, size_t default_value) {
 }
 
 int scm_get_int(const char *name, int default_value) {
-    SCM var = scm_c_lookup(name);
+    SCM var = lookup_variable_or_false(name);
     if (scm_is_false(var)) {
         return default_value;
     }
@@ -1525,7 +1557,7 @@ int scm_get_int(const char *name, int default_value) {
 }
 
 float scm_get_float(const char *name, float default_value) {
-    SCM var = scm_c_lookup(name);
+    SCM var = lookup_variable_or_false(name);
     if (scm_is_false(var)) {
         return default_value;
     }
@@ -1537,7 +1569,7 @@ float scm_get_float(const char *name, float default_value) {
 }
 
 char* scm_get_string(const char *name, const char *default_value) {
-    SCM var = scm_c_lookup(name);
+    SCM var = lookup_variable_or_false(name);
     if (scm_is_false(var)) {
         return default_value ? strdup(default_value) : NULL;
     }
@@ -2042,19 +2074,6 @@ SCM scm_setq_impl(SCM symbol, SCM value) {
     return value;
 }
 
-// Register as a macro/syntax, not a regular procedure
-void init_setq() {
-    // Define the macro in Scheme that calls our C implementation
-    scm_c_eval_string(
-        "(define-syntax setq "
-        "  (syntax-rules () "
-        "    ((setq var val) "
-        "     (setq-impl 'var val))))"
-    );
-
-    // Register the implementation function
-}
-
 static SCM scm_local_variable_p(SCM symbol, SCM buffer_obj) {
     if (!scm_is_symbol(symbol)) {
         scm_wrong_type_arg("local-variable-p", 1, symbol);
@@ -2167,6 +2186,14 @@ static SCM window_object_cache;  // Hash table: Window* -> SCM
 // That's needed because every call to make_window_object()
 // creates a new Scheme foreign object, even if it wraps the same underlying C Window* pointer.
 
+SCM scm_cached_symbol(SCM *slot, const char *name) {
+    if (!*slot) {
+        *slot = scm_from_utf8_symbol(name);
+        scm_gc_protect_object(*slot);
+    }
+    return *slot;
+}
+
 SCM get_or_make_window_object(Window *win) {
     if (!win) return SCM_BOOL_F;
 
@@ -2252,9 +2279,8 @@ static SCM scm_set_window_point(SCM window_obj, SCM pos_scm) {
 }
 
 static SCM scm_window_list(void) {
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
 
     SCM result = SCM_EOL;
     for (int i = count - 1; i >= 0; i--) {
@@ -2271,6 +2297,7 @@ static SCM scm_window_list(void) {
 }
 
 static SCM scm_next_window(SCM window_obj, SCM minibuf_scm) {
+    (void)minibuf_scm;
     Window *win;
 
     if (SCM_UNBNDP(window_obj)) {
@@ -2289,6 +2316,7 @@ static SCM scm_next_window(SCM window_obj, SCM minibuf_scm) {
 }
 
 static SCM scm_previous_window(SCM window_obj, SCM minibuf_scm) {
+    (void)minibuf_scm;
     Window *win;
 
     if (SCM_UNBNDP(window_obj)) {
@@ -2473,6 +2501,7 @@ static SCM scm_window_try_vertical_split(SCM window_obj) {
 }
 
 static SCM scm_split_window_sensibly(SCM codepoint) {
+    (void)codepoint;
     Window *new_window = split_window_sensibly();
 
     if (new_window) {
@@ -2483,6 +2512,7 @@ static SCM scm_split_window_sensibly(SCM codepoint) {
 }
 
 static SCM scm_display_buffer(SCM buffer_or_name, SCM action, SCM frame) {
+    (void)action; (void)frame;
     Buffer *buffer = NULL;
 
     // Handle BUFFER-OR-NAME
@@ -2687,6 +2717,23 @@ static void setup_user_init_file(void) {
     char *init_file = NULL;
     char *glemax_dir = NULL;
 
+    // --batch implies -q: no init file is loaded (like Emacs).  But
+    // user-glemax-directory still points at the config dir, because lisp
+    // libraries reference it at load time (e.g. savehist computes its history
+    // file path from it).
+    if (batch_mode) {
+        scm_c_define("user-init-file", SCM_BOOL_F);
+        const char *home = get_home_directory();
+        if (home) {
+            char cfg[1024];
+            snprintf(cfg, sizeof(cfg), "%s/.config/glemax", home);
+            scm_c_define("user-glemax-directory", scm_from_locale_string(cfg));
+        } else {
+            scm_c_define("user-glemax-directory", SCM_BOOL_F);
+        }
+        return;
+    }
+
     // Helper macro to set both variables and return
     #define SET_AND_RETURN(init_path) do { \
         init_file = strdup(init_path); \
@@ -2751,6 +2798,7 @@ static SCM load_path = SCM_UNDEFINED;
 
 // Helper function to search for file in load-path
 static char* find_file_in_load_path(const char *filename) {
+    if (!filename) return NULL;
     // If filename is absolute or starts with ./ or ../, use it directly
     if (filename[0] == '/' ||
         (filename[0] == '.' && filename[1] == '/') ||
@@ -2768,6 +2816,7 @@ static char* find_file_in_load_path(const char *filename) {
 
         if (scm_is_string(path_scm)) {
             char *dir = scm_to_locale_string(path_scm);
+            if (!dir) continue;
 
             // Construct full path
             size_t full_path_len = strlen(dir) + strlen(filename) + 2; // +2 for '/' and '\0'
@@ -2927,13 +2976,41 @@ static void load_directory(const char *dir_path) {
     closedir(dir);
 }
 
-// Preload all default themes
-static void preload_themes(void) {
+// Preload all default themes.  Idempotent; called lazily from scm_load_theme
+// the first time a theme is actually needed, so scripts and init files that
+// never load a theme never pay for interpreting ~1900 lines of theme data.
+void preload_themes(void) {
+    if (glemax_themes_preloaded) return;
     load_directory("./etc/themes");
+    glemax_themes_preloaded = true;
 }
+
+bool glemax_themes_preloaded = false;
 
 // Preload all default major modes
 static void preload_lisp(void) {
+    // Two files define macros that other files in the directory expand at
+    // load time (isearch.scm and paren.scm use define-minor-mode, dired.scm
+    // uses define-derived-mode).  load_directory walks readdir order, which
+    // is effectively arbitrary and has already reshuffled once, so load the
+    // macro files explicitly first.  The directory pass then redefines them,
+    // which is harmless.
+    static const char *macro_files[] = {
+        "./lisp/minor-mode.scm",
+        "./lisp/derived.scm",
+    };
+    for (size_t i = 0; i < sizeof(macro_files) / sizeof(macro_files[0]); i++) {
+        char expr[256];
+        snprintf(expr, sizeof(expr),
+            "(catch #t"
+            "  (lambda () (primitive-load \"%s\"))"
+            "  (lambda (key . args)"
+            "    (format (current-error-port) \"Error loading %s: ~a ~a~%%\""
+            "            key args)))",
+            macro_files[i], macro_files[i]);
+        scm_c_eval_string(expr);
+    }
+
     load_directory("./lisp");
 }
 
@@ -2943,6 +3020,7 @@ static void preload_progmodes(void) {
 }
 
 // Scheme wrapper for load-directory
+static SCM scm_load_directory(SCM dirname) __attribute__((unused));
 static SCM scm_load_directory(SCM dirname) {
     if (!scm_is_string(dirname)) {
         scm_wrong_type_arg("load-directory", 1, dirname);
@@ -3024,6 +3102,7 @@ static SCM scm_set_buffer(SCM buffer_or_name) {
 
 
 static void* gc_after_hook(void *hook_data, void *fn_data, void *data) {
+    (void)data;
     SCM gcs_done_var = (SCM)fn_data;
     SCM gc_times = scm_cdr(scm_assq(scm_from_utf8_symbol("gc-times"), scm_gc_stats()));
     scm_variable_set_x(gcs_done_var, gc_times);
@@ -3792,21 +3871,37 @@ void lisp_init(void) {
 
 
     // NOTE: Load core macros FIRST - this must happen before any other .scm files
+    {
+        TRACE_SCOPE(TRACE_SCM_SUBR);
     scm_c_eval_string(
         "(catch #t"
         "  (lambda () (primitive-load \"./lisp/subr.scm\"))"
         "  (lambda (key . args)"
         "    (display \"Error loading subr.scm: \") (display key) (display \" \") (display args) (newline)))"
     );
+    }
 
 
     // NOTE Preload everything BEFORE loading user init file
-    preload_themes();
-    preload_lisp();
-    preload_progmodes();
+    // (themes are lazy now: preload_themes() runs on first load-theme)
+    {
+        TRACE_SCOPE(TRACE_PRE_LISP);
+        preload_lisp();
+    }
+    {
+        TRACE_SCOPE(TRACE_PRE_PROGMODE);
+        preload_progmodes();
+    }
 
     // NOTE Eval init.scm after defining subroutine
+    // (skipped entirely in batch mode: --batch implies -q)
 
+    // Engine-owned default: init.scm also defines prefix-arg, but batch mode
+    // runs without an init file and editing commands read it unconditionally.
+    scm_c_define("prefix-arg", scm_from_int(1));
+    scm_c_define("kill-glemax-hook", SCM_EOL);
+
+    if (!batch_mode) {
     scm_c_eval_string(
         "(when (and user-init-file (string? user-init-file))"
         "  (catch #t"
@@ -3827,4 +3922,5 @@ void lisp_init(void) {
         "              (display msg-template port)))"
         "        (message \"~a\" (get-output-string port))))))"
     );
+    }
 }

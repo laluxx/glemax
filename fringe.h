@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <libguile.h>
+#include <obsidian/renderer.h>
 
 /// Alignment
 
@@ -20,14 +21,14 @@ typedef enum {
 // the line height (used by empty-line which has period=3).
 typedef struct FringeBitmap {
     char        *name;
-    uint8_t     *bits;    // height bytes, one per row
+    uint8_t     *bits;    // `height` bytes, one per row
     int          height;
     int          width;   // pixel columns used (always 8 for standard bitmaps)
     int          period;  // 0 = no tiling; N = tile every N rows
     FringeAlign  align;
     int          face_id; // -1 = FACE_FRINGE
+    Texture2D    gpu_texture; // uploaded once, drawn as single quad
 } FringeBitmap;
-
 
 /// Indicators
 

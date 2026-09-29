@@ -209,6 +209,43 @@ The theme engine is production-quality:
 
 This is the foundation for syntax highlighting, semantic coloring, and complete visual customization.
 
+## Batch Mode
+
+`--batch` is a full headless Emacs-style scripting mode.  It never opens
+a GPU device, an X11 connection or a window — the editor data model
+(buffers, faces, frame, windows, Guile) is built exactly as in the GUI,
+minus anything that needs a display — so it runs on CI machines with no
+graphics at all.  `--batch` implies `-q`: no init file is loaded; load
+what you need explicitly.  Stdout belongs to the script, `message` goes
+to stderr, and prompts are read from stdin, one line per read.
+
+```bash
+# Evaluate expressions (results are not printed, like Emacs)
+./glemax --batch --insert notes.txt --eval '(princ (buffer-size))'
+
+# Run a script; remaining arguments become (argv)
+./glemax --batch --script my-script.scm arg1 arg2
+
+# Process options left to right: -L affects later -l
+./glemax --batch -L ./lib -l helpers.scm -f my-setup-command --kill
+```
+
+Options, matching Emacs: `--eval`/`-e`, `--load`/`-l`, `--funcall`/`-f`,
+`--insert`, `--visit`/`--file`/`--find-file`, `--directory`/`-L`,
+`--kill`, `--script FILE`, and positional files (visited, not printed).
+Within the script, `noninteractive` is `#t`, `command-line-args` holds
+the full command line, and `argv` holds the arguments after a
+`--script` file.  `(kill-emacs CODE)` exits with that code.
+
+Errors behave like Emacs: an uncaught Scheme error prints
+`Error: <key> (<message>)` to stderr and the process exits 255;
+successful runs exit 0.
+
+Under the hood, batch mode uses a GPU-free font path: FreeType metrics
+and glyph advances are computed on the CPU, and the glyph atlas never
+touches a Vulkan texture.  This is also what the differential test
+suite runs on (`make test`) — see `tests/README.md`.
+
 ## Architecture
 
 ### Text Storage: Ropes

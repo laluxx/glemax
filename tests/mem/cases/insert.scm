@@ -1,0 +1,15 @@
+;;; Shared driver: each case file defines (work n) and is loaded alone.
+(define (rep n thunk)
+  (let loop ((i 0))
+    (if (< i n)
+        (begin
+          (catch #t thunk (lambda a #f))
+          (loop (+ i 1))))))
+(define (work n)
+  (rep n (lambda ()
+    (goto-char 0) (set-mark (point-max)) (delete-region)
+    (insert "hello world\nsecond line\nthird")
+    (goto-char 0)
+    (forward-word 2) (kill-region) (yank)
+    (backward-word 1) (transpose-word)
+    (upcase-word) (downcase-word) (capitalize-word))))

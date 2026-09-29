@@ -1,5 +1,6 @@
 #include "modeline.h"
 #include "faces.h"
+#include "lisp.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +76,11 @@ static void ml_percent(StrBuf *out, const char *str, Ctx *ctx) {
     Buffer *buf = ctx->buf;
     char tmp[32];
 
+    // Fast path: most mode-line strings carry no '%' escape at all, and the
+    // loop below would then just copy them one character at a time. Append
+    // such strings wholesale -- identical output, far fewer calls.
+    if (!strchr(str, '%')) { strbuf_append(out, str); return; }
+
     for (size_t i = 0; str[i]; ) {
         if (str[i] != '%') { strbuf_append_char(out, str[i++]); continue; }
         i++;
@@ -148,19 +154,12 @@ static void ml_list(StrBuf *out, SCM list, Ctx *ctx) {
     if (scm_is_symbol(car)) {
         // Intern once — zero-alloc comparisons on every call after first
         static SCM s_eval = 0, s_prop = 0;
-        if (!s_eval) {
-            s_eval = scm_from_utf8_symbol(":eval");
-            s_prop = scm_from_utf8_symbol(":propertize");
-            scm_gc_protect_object(s_eval);
-            scm_gc_protect_object(s_prop);
-        }
-
-        if (scm_is_eq(car, s_eval)) {
+        if (scm_is_eq(car, scm_cached_symbol(&s_eval, ":eval"))) {
             if (scm_is_pair(scm_cdr(list)))
                 ml_construct(out, scm_eval(scm_cadr(list), scm_current_module()), ctx);
             return;
         }
-        if (scm_is_eq(car, s_prop)) {
+        if (scm_is_eq(car, scm_cached_symbol(&s_prop, ":propertize"))) {
             if (scm_is_pair(scm_cdr(list)))
                 ml_construct(out, scm_cadr(list), ctx);
             return;
@@ -226,14 +225,8 @@ char *format_mode_line(Window *win) {
     if (!win || !win->buffer) return strdup("");
 
     static SCM s_fmt = 0, s_tab_width = 0;
-    if (!s_fmt) {
-        s_fmt      = scm_from_utf8_symbol("mode-line-format");
-        s_tab_width = scm_from_utf8_symbol("tab-width");
-        scm_gc_protect_object(s_fmt);
-        scm_gc_protect_object(s_tab_width);
-    }
-
-    SCM tw = buffer_local_value(s_tab_width, win->buffer);
+    scm_cached_symbol(&s_fmt, "mode-line-format");
+    SCM tw = buffer_local_value(scm_cached_symbol(&s_tab_width, "tab-width"), win->buffer);
 
     Ctx ctx = {
         .win       = win,

@@ -35,10 +35,6 @@ extern "C" {
 #define ROPE_NODE_SIZE 1024
 #endif
 
-#ifndef ROPE_SPLIT_THRESHOLD
-#define ROPE_SPLIT_THRESHOLD 2048
-#endif
-
 /* Initial capacity for all dynamic stacks — grows automatically */
 #define ROPE_STACK_INIT_CAP 64
 
@@ -133,7 +129,6 @@ size_t rope_byte_to_line(const rope_t *rope, size_t byte_pos);
 
 /* UTF-8 utilities */
 size_t   utf8_char_len(uint8_t first_byte);
-uint32_t utf8_decode(const char *str, size_t len, size_t *bytes_read);
 
 /* Visit every newline */
 void rope_each_newline(const rope_t *rope,
@@ -178,6 +173,10 @@ static inline void dstack_free(dstack_t *s) {
     s->sp = s->cap = 0;
 }
 
+static inline void dstack_clear(dstack_t *s) {
+    s->sp = 0;
+}
+
 static inline void dstack_push(dstack_t *s, void *v) {
     if (s->sp >= s->cap) {
         s->cap *= 2;
@@ -190,16 +189,8 @@ static inline void *dstack_pop(dstack_t *s) {
     return s->data[--s->sp];
 }
 
-static inline void *dstack_peek(dstack_t *s) {
-    return s->data[s->sp - 1];
-}
-
 static inline bool dstack_empty(dstack_t *s) {
     return s->sp == 0;
-}
-
-static inline void dstack_reset(dstack_t *s) {
-    s->sp = 0;
 }
 
 /* ── Red-Black tree ──────────────────────────────────────────────────────── */
@@ -219,12 +210,12 @@ typedef struct rope_node {
             struct rope_node *left;
             struct rope_node *right;
         } branch;
+        /* Leaves are immutable: any edit splits or replaces the leaf. */
         struct {
             char  *data;
             size_t byte_len;
             size_t char_len;
             size_t newlines;
-            size_t capacity;
         } leaf;
     };
 } rope_node_t;
@@ -390,8 +381,7 @@ static rope_node_t *node_new_leaf(const char *str, size_t byte_len) {
     n->leaf.byte_len = byte_len;
     n->leaf.char_len = utf8_char_count(str, byte_len);
     n->leaf.newlines = count_newlines(str, byte_len);
-    n->leaf.capacity = byte_len < ROPE_NODE_SIZE ? ROPE_NODE_SIZE : byte_len;
-    n->leaf.data     = malloc(n->leaf.capacity);
+    n->leaf.data     = malloc(byte_len);
     memcpy(n->leaf.data, str, byte_len);
     n->byte_weight    = byte_len;
     n->char_weight    = n->leaf.char_len;
@@ -547,17 +537,16 @@ size_t rope_byte_to_char(const rope_t *r, size_t byte_pos) {
 
 uint32_t rope_char_at(const rope_t *r, size_t char_pos) {
     if (!r || char_pos >= r->char_len) return 0;
-    size_t byte_pos = rope_char_to_byte(r, char_pos);
     rope_node_t *n = r->root;
     while (n && !n->is_leaf) {
-        if (byte_pos < n->byte_weight) { n = n->branch.left; }
-        else { byte_pos -= n->byte_weight; n = n->branch.right; }
+        if (char_pos < n->char_weight) n = n->branch.left;
+        else { char_pos -= n->char_weight; n = n->branch.right; }
     }
-    if (n && n->is_leaf && byte_pos < n->leaf.byte_len) {
-        size_t br;
-        return utf8_decode(n->leaf.data + byte_pos, n->leaf.byte_len - byte_pos, &br);
-    }
-    return 0;
+    if (!n || !n->is_leaf) return 0;
+    size_t byte_pos = utf8_char_to_byte_in(n->leaf.data, n->leaf.byte_len, char_pos);
+    if (byte_pos >= n->leaf.byte_len) return 0;
+    size_t br;
+    return utf8_decode(n->leaf.data + byte_pos, n->leaf.byte_len - byte_pos, &br);
 }
 
 /* ── Copy operations ─────────────────────────────────────────────────────── */
@@ -565,7 +554,7 @@ uint32_t rope_char_at(const rope_t *r, size_t char_pos) {
 size_t rope_copy_bytes(const rope_t *r, size_t byte_start, size_t byte_len,
                        char *buf, size_t bufsize) {
     if (!r || !buf || !bufsize || byte_start >= r->byte_len) return 0;
-    if (byte_start + byte_len > r->byte_len) byte_len = r->byte_len - byte_start;
+    if (byte_len > r->byte_len - byte_start) byte_len = r->byte_len - byte_start;
     if (byte_len > bufsize) byte_len = bufsize;
 
     size_t copied = 0;
@@ -573,7 +562,6 @@ size_t rope_copy_bytes(const rope_t *r, size_t byte_start, size_t byte_len,
     /* Use a dynamic stack for traversal */
     dstack_t stk = dstack_new();
     rope_node_t *n = r->root;
-    size_t cur_off = 0;  /* absolute byte offset of n */
 
     /* Navigate to starting leaf */
     size_t target = byte_start;
@@ -582,7 +570,6 @@ size_t rope_copy_bytes(const rope_t *r, size_t byte_start, size_t byte_len,
             dstack_push(&stk, n);
             n = n->branch.left;
         } else {
-            cur_off += n->byte_weight;
             target  -= n->byte_weight;
             n = n->branch.right;
         }
@@ -621,6 +608,7 @@ size_t rope_copy_bytes(const rope_t *r, size_t byte_start, size_t byte_len,
 size_t rope_copy_chars(const rope_t *r, size_t char_start, size_t char_len,
                        char *buf, size_t bufsize) {
     if (!r || char_start >= r->char_len) return 0;
+    if (char_len > r->char_len - char_start) char_len = r->char_len - char_start;
     size_t byte_start = rope_char_to_byte(r, char_start);
     size_t byte_end   = rope_char_to_byte(r, char_start + char_len);
     return rope_copy_bytes(r, byte_start, byte_end - byte_start, buf, bufsize);
@@ -780,7 +768,7 @@ rope_t *rope_insert_chars(rope_t *r, size_t char_pos, const char *str, size_t le
 
 rope_t *rope_delete_bytes(rope_t *r, size_t byte_start, size_t byte_len) {
     if (!r || byte_start >= r->byte_len) return r;
-    if (byte_start + byte_len > r->byte_len) byte_len = r->byte_len - byte_start;
+    if (byte_len > r->byte_len - byte_start) byte_len = r->byte_len - byte_start;
     if (!byte_len) return r;
     rope_t *right = NULL;
     r = rope_split_bytes(r, byte_start, &right);
@@ -795,6 +783,8 @@ rope_t *rope_delete_bytes(rope_t *r, size_t byte_start, size_t byte_len) {
 
 rope_t *rope_delete_chars(rope_t *r, size_t char_start, size_t char_len) {
     if (!r || char_start >= r->char_len) return r;
+    if (char_len > r->char_len - char_start) char_len = r->char_len - char_start;
+    if (!char_len) return r;
     size_t byte_start = rope_char_to_byte(r, char_start);
     size_t byte_end   = rope_char_to_byte(r, char_start + char_len);
     return rope_delete_bytes(r, byte_start, byte_end - byte_start);
@@ -804,7 +794,8 @@ rope_t *rope_delete_chars(rope_t *r, size_t char_start, size_t char_len) {
 
 rope_t *rope_substring_bytes(const rope_t *r, size_t start, size_t len) {
     if (!r || start >= r->byte_len) return rope_new();
-    if (start + len > r->byte_len) len = r->byte_len - start;
+    if (len > r->byte_len - start) len = r->byte_len - start;
+    if (!len) return rope_new();
     char *buf = malloc(len);
     size_t copied = rope_copy_bytes(r, start, len, buf, len);
     rope_t *res = rope_new_from_str(buf, copied);
@@ -814,6 +805,8 @@ rope_t *rope_substring_bytes(const rope_t *r, size_t start, size_t len) {
 
 rope_t *rope_substring_chars(const rope_t *r, size_t start, size_t len) {
     if (!r || start >= r->char_len) return rope_new();
+    if (len > r->char_len - start) len = r->char_len - start;
+    if (!len) return rope_new();
     size_t byte_start = rope_char_to_byte(r, start);
     size_t byte_end   = rope_char_to_byte(r, start + len);
     return rope_substring_bytes(r, byte_start, byte_end - byte_start);
@@ -981,15 +974,20 @@ static rope_node_t *iter_next_leaf(rope_iter_state_t *state) {
     return NULL;
 }
 
-void rope_iter_init(rope_iter_t *iter, const rope_t *rope, size_t char_pos) {
-    if (!iter) return;
+/* Position an already-allocated iterator state at `char_pos`, re-descending
+ * from the root. The caller guarantees iter->internal is a live state, so this
+ * reuses the existing leaf stack rather than freeing and reallocating it. */
+static void iter_seek_internal(rope_iter_t *iter, const rope_t *rope, size_t char_pos) {
+    rope_iter_state_t *state = iter->internal;
+
     iter->rope     = rope;
     iter->char_pos = (rope && char_pos > rope->char_len) ? rope->char_len : char_pos;
     iter->byte_pos = rope ? rope_char_to_byte(rope, iter->char_pos) : 0;
 
-    rope_iter_state_t *state = calloc(1, sizeof *state);
-    state->stk = dstack_new();
-    iter->internal = state;
+    dstack_clear(&state->stk);
+    state->current_leaf    = NULL;
+    state->leaf_byte_pos   = 0;
+    state->leaf_start_byte = 0;
 
     if (!rope || !rope->root) return;
 
@@ -1027,24 +1025,43 @@ void rope_iter_init(rope_iter_t *iter, const rope_t *rope, size_t char_pos) {
     }
 }
 
+/* Initialise a fresh iterator. `iter` need not have been initialised before,
+ * so iter->internal is never read here: callers routinely declare
+ * `rope_iter_t it;` and leave it uninitialised. */
+void rope_iter_init(rope_iter_t *iter, const rope_t *rope, size_t char_pos) {
+    if (!iter) return;
+    rope_iter_state_t *state = calloc(1, sizeof *state);
+    if (!state) { iter->internal = NULL; return; }
+    state->stk = dstack_new();
+    iter->internal = state;
+    iter_seek_internal(iter, rope, char_pos);
+}
+
+/* Decode the char at the cursor, stepping to the next leaf when the current
+   one is exhausted. Returns the number of bytes consumed (0 when exhausted). */
+static size_t iter_decode_at(rope_iter_state_t *state, uint32_t *codepoint) {
+    rope_node_t *leaf = state->current_leaf;
+    if (!leaf) return 0;
+    if (state->leaf_byte_pos >= leaf->leaf.byte_len) {
+        leaf = iter_next_leaf(state);
+        if (!leaf) return 0;
+    }
+    size_t bytes_read = 0;
+    *codepoint = utf8_decode(leaf->leaf.data + state->leaf_byte_pos,
+                             leaf->leaf.byte_len - state->leaf_byte_pos,
+                             &bytes_read);
+    return bytes_read;
+}
+
 bool rope_iter_next_char(rope_iter_t *iter, uint32_t *codepoint) {
     if (!iter || !iter->rope || iter->char_pos >= iter->rope->char_len) return false;
 
     rope_iter_state_t *state = iter->internal;
-    if (!state || !state->current_leaf) return false;
+    if (!state) return false;
 
-    rope_node_t *leaf = state->current_leaf;
+    size_t bytes_read = iter_decode_at(state, codepoint);
+    if (!bytes_read) return false;
 
-    if (state->leaf_byte_pos >= leaf->leaf.byte_len) {
-        /* Need next leaf */
-        leaf = iter_next_leaf(state);
-        if (!leaf) return false;
-    }
-
-    size_t   bytes_read;
-    *codepoint = utf8_decode(leaf->leaf.data + state->leaf_byte_pos,
-                             leaf->leaf.byte_len - state->leaf_byte_pos,
-                             &bytes_read);
     state->leaf_byte_pos += bytes_read;
     iter->byte_pos  = state->leaf_start_byte + state->leaf_byte_pos;
     iter->char_pos++;
@@ -1053,51 +1070,41 @@ bool rope_iter_next_char(rope_iter_t *iter, uint32_t *codepoint) {
 
 bool rope_iter_prev_char(rope_iter_t *iter, uint32_t *codepoint) {
     if (!iter || !iter->rope || iter->char_pos == 0) return false;
-
     rope_iter_state_t *state = iter->internal;
     if (!state) return false;
 
-    /* If at start of current leaf, jump to end of previous via chunk API */
-    if (!state->current_leaf || state->leaf_byte_pos == 0) {
-        chunk_info_t cur, prev;
-        if (!rope_chunk_at_char(iter->rope, iter->char_pos, &cur)) return false;
-        if (!rope_prev_chunk(iter->rope, &cur, &prev)) return false;
-        state->current_leaf    = prev.leaf;
-        state->leaf_byte_pos   = rope_chunk_byte_len(&prev);
-        state->leaf_start_byte = prev.leaf_start_byte;
-        dstack_reset(&state->stk);
+    /* Fast path: the previous character lives in the current leaf, so step
+     * back over its UTF-8 continuation bytes in place. The leaf stack is left
+     * untouched, which keeps a later rope_iter_next_char() working. */
+    if (state->current_leaf && state->leaf_byte_pos > 0) {
+        const char *data = state->current_leaf->leaf.data;
+        size_t p = state->leaf_byte_pos;
+        do { p--; } while (p > 0 && ((unsigned char)data[p] & 0xC0) == 0x80);
+        size_t bytes_read = 0;
+        *codepoint = utf8_decode(data + p,
+                                 state->current_leaf->leaf.byte_len - p,
+                                 &bytes_read);
+        if (bytes_read == 0) { *codepoint = 0; return false; }
+        state->leaf_byte_pos = p;
+        iter->byte_pos  = state->leaf_start_byte + p;
+        iter->char_pos--;
+        return true;
     }
 
-    rope_node_t *leaf = state->current_leaf;
-    if (!leaf || !leaf->is_leaf) return false;
-
-    /* Scan backward to UTF-8 char boundary */
-    size_t pos = state->leaf_byte_pos;
-    if (pos == 0) return false;
-
-    /* Walk back over continuation bytes */
-    pos--;
-    int guard = 0;
-    while (pos > 0 && ((uint8_t)leaf->leaf.data[pos] & 0xC0) == 0x80 && guard < 3) {
-        pos--; guard++;
-    }
-
-    size_t bytes_read;
-    *codepoint = utf8_decode(leaf->leaf.data + pos,
-                             leaf->leaf.byte_len - pos,
-                             &bytes_read);
-    if (!bytes_read) return false;
-
-    state->leaf_byte_pos = pos;
-    iter->byte_pos       = state->leaf_start_byte + pos;
-    iter->char_pos--;
-    return true;
+    /* Slow path: we are at the start of a leaf, so the previous character is
+     * in an earlier leaf. Re-seek from the root rather than unwinding the
+     * stack, which would leave it inconsistent for forward iteration. */
+    rope_iter_seek_char(iter, iter->char_pos - 1);
+    if (!iter->internal) return false;
+    return iter_decode_at(iter->internal, codepoint) != 0;
 }
 
 void rope_iter_seek_char(rope_iter_t *iter, size_t char_pos) {
     if (!iter || !iter->rope) return;
-    rope_iter_destroy(iter);
-    rope_iter_init(iter, iter->rope, char_pos);
+    /* Re-descend without freeing and reallocating the state. A seek implies the
+     * iterator is live, but fall back to init if it somehow is not. */
+    if (!iter->internal) rope_iter_init(iter, iter->rope, char_pos);
+    else                  iter_seek_internal(iter, iter->rope, char_pos);
 }
 
 void rope_iter_seek_byte(rope_iter_t *iter, size_t byte_pos) {
@@ -1118,39 +1125,104 @@ void rope_iter_destroy(rope_iter_t *iter) {
 
 size_t rope_line_count(const rope_t *r) { return r ? r->newlines + 1 : 1; }
 
+/* Locate the leaf containing char_pos and the offsets of char_pos within it. */
+typedef struct {
+    rope_node_t *leaf;
+    size_t       leaf_start_char;
+    size_t       leaf_start_byte;
+    size_t       char_off_in_leaf;
+    size_t       byte_off_in_leaf;
+    size_t       newlines_before;
+} rope_pos_t;
+
+static void rope_locate_char(const rope_t *r, size_t char_pos, rope_pos_t *out) {
+    memset(out, 0, sizeof *out);
+    rope_node_t *n = r->root;
+    while (n && !n->is_leaf) {
+        if (char_pos < n->char_weight) {
+            n = n->branch.left;
+        } else {
+            out->newlines_before += n->newline_weight;
+            out->leaf_start_char  += n->char_weight;
+            out->leaf_start_byte  += n->byte_weight;
+            char_pos -= n->char_weight;
+            n = n->branch.right;
+        }
+    }
+    if (!n || !n->is_leaf) return;
+    out->leaf = n;
+    out->byte_off_in_leaf =
+        utf8_char_to_byte_in(n->leaf.data, n->leaf.byte_len, char_pos);
+    out->char_off_in_leaf =
+        utf8_byte_to_char_in(n->leaf.data, n->leaf.byte_len, out->byte_off_in_leaf);
+}
+
+static size_t newlines_before_byte(const char *data, size_t len) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) if (data[i] == '\n') n++;
+    return n;
+}
+
 size_t rope_char_to_line(const rope_t *r, size_t char_pos) {
     if (!r) return 0;
-    size_t line = 0;
-    rope_iter_t iter;
-    rope_iter_init(&iter, r, 0);
-    uint32_t ch;
-    size_t i = 0;
-    while (i < char_pos && rope_iter_next_char(&iter, &ch)) {
-        if (ch == '\n') line++;
-        i++;
-    }
-    rope_iter_destroy(&iter);
-    return line;
+    if (char_pos >= r->char_len) return r->newlines;
+    rope_pos_t pos;
+    rope_locate_char(r, char_pos, &pos);
+    if (!pos.leaf) return 0;
+    return pos.newlines_before +
+           newlines_before_byte(pos.leaf->leaf.data, pos.byte_off_in_leaf);
 }
 
 size_t rope_byte_to_line(const rope_t *r, size_t byte_pos) {
     if (!r) return 0;
-    return rope_char_to_line(r, rope_byte_to_char(r, byte_pos));
+    if (byte_pos >= r->byte_len) return r->newlines;
+    rope_node_t *n = r->root;
+    size_t nl = 0;
+    while (n && !n->is_leaf) {
+        if (byte_pos < n->byte_weight) {
+            n = n->branch.left;
+        } else {
+            nl += n->newline_weight;
+            byte_pos -= n->byte_weight;
+            n = n->branch.right;
+        }
+    }
+    if (!n || !n->is_leaf) return nl;
+    return nl + newlines_before_byte(n->leaf.data, byte_pos);
 }
 
 size_t rope_line_to_char(const rope_t *r, size_t line) {
     if (!r) return 0;
-    size_t cur_line = 0;
-    rope_iter_t iter;
-    rope_iter_init(&iter, r, 0);
-    uint32_t ch;
-    size_t i = 0;
-    while (rope_iter_next_char(&iter, &ch)) {
-        if (cur_line == line) { rope_iter_destroy(&iter); return i; }
-        if (ch == '\n') cur_line++;
-        i++;
+    if (line == 0) return 0;
+    if (line > r->newlines) return r->char_len;
+
+    /* Find the leaf holding the (line - 1)th newline. */
+    size_t want = line - 1;
+    rope_node_t *n = r->root;
+    size_t nl_before = 0, char_off = 0;
+    while (n && !n->is_leaf) {
+        if (nl_before + n->newline_weight > want) {
+            n = n->branch.left;
+        } else {
+            nl_before += n->newline_weight;
+            char_off  += n->char_weight;
+            n = n->branch.right;
+        }
     }
-    rope_iter_destroy(&iter);
+    if (!n || !n->is_leaf) return r->char_len;
+
+    size_t needed = want - nl_before;
+    const char *data = n->leaf.data;
+    size_t cc = 0, seen = 0;
+    for (size_t bp = 0; bp < n->leaf.byte_len; ) {
+        uint8_t c = (uint8_t)data[bp];
+        bp += utf8_char_len(c);
+        cc++;
+        if (c == '\n') {
+            if (seen == needed) return char_off + cc;
+            seen++;
+        }
+    }
     return r->char_len;
 }
 

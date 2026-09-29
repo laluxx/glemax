@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Minimal probe: run glemax --batch and print only the final result line.
+# The renderer writes ~4KB of startup chatter to stdout; --eval output
+# is always emitted last, so the tail is the signal.
+#
+#   tests/gq '(insert "hi")' '(buffer-size)'   ->  2
+#   tests/gq -e '(forward-char 2)'             ->  prints exit status
+set -uo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+bin=${GLEMAX_BIN:-$root/glemax}
+
+args=()
+for a in "$@"; do args+=(--eval "$a"); done
+
+out=$("$bin" --batch "${args[@]}" 2>/dev/null); rc=$?
+printf '%s\n' "$out" | tail -n 1
+if ((rc != 0)); then
+  case $rc in
+    139) echo "*** SEGFAULT (139) ***" ;;
+    134) echo "*** ABORT/SIGABRT (134) ***" ;;
+    *)   echo "*** exit $rc ***" ;;
+  esac
+fi
+exit $rc

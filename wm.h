@@ -109,7 +109,13 @@ void shrink_window();
 
 Window* window_create(Window *parent, Buffer *buffer);
 void window_destroy(Window *win);
-void collect_leaf_windows(Window *win, Window **leaves, int *count);
+
+/* Upper bound on leaf windows in one frame; used to size stack arrays. */
+#define MAX_LEAF_WINDOWS 256
+
+/* Fills `leaves` with at most `max` leaf windows in left-to-right,
+ * top-to-bottom order. Returns how many were written. */
+int collect_leaf_windows(Window *win, Window **leaves, int max);
 
 void debug_print_windows();
 

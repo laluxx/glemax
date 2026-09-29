@@ -91,11 +91,6 @@ void set_point(size_t new_pt);
 size_t goto_char(size_t pos);
 void move_point(int delta);
 
-void end_of_line();
-void beginning_of_line();
-void beginning_of_buffer();
-void end_of_buffer();
-
 /// Newline cache
 
 void      newline_cache_invalidate(Buffer *buf);
@@ -104,6 +99,10 @@ ptrdiff_t line_number_at_pos(Buffer *buf, size_t pos);
 size_t    line_at_char(Buffer *buf, size_t pos);
 size_t    next_line_at_char(Buffer *buf, size_t pos);
 size_t    buffer_line_count(Buffer *buf);
+
+/* 0-based line primitives backing the helpers above (O(log n) via the cache) */
+size_t line_index_at_pos(Buffer *buf, size_t pos);
+size_t line_start_for_line(Buffer *buf, size_t line);
 
 void   wrap_cache_invalidate(Buffer *buf);
 void   wrap_cache_ensure(Buffer *buf, float window_width, float max_x);

@@ -29,6 +29,62 @@ static void run_post_self_insert_hook() {
     }
 }
 
+/* Number of UTF-8 characters in the first `len` bytes of `str`. */
+static size_t utf8_char_count_in(const char *str, size_t len) {
+    size_t count = 0;
+    for (size_t i = 0; i < len; ) {
+        size_t bytes_read;
+        utf8_decode(&str[i], len - i, &bytes_read);
+        if (bytes_read == 0) break;
+        i += bytes_read;
+        count++;
+    }
+    return count;
+}
+
+/* Tree-sitter bookkeeping for inserting `text` repeated `count` times at
+ * `insert_pos`. Shared by every text-insertion command. */
+typedef struct {
+    bool    active;
+    size_t  start_byte;
+    TSPoint start_point;
+    TSPoint new_end_point;
+    TSTree *old_tree;
+} TsInsert;
+
+static void ts_insert_begin(TsInsert *ts, const char *text, size_t len,
+                            int count, size_t insert_pos) {
+    ts->active = current_buffer->ts_state && current_buffer->ts_state->tree;
+    if (!ts->active) return;
+
+    ts->start_byte    = rope_char_to_byte(current_buffer->rope, insert_pos);
+    ts->start_point   = treesit_char_to_point(current_buffer, insert_pos);
+    ts->new_end_point = ts->start_point;
+    for (int repeat = 0; repeat < count; repeat++) {
+        for (size_t i = 0; i < len; ) {
+            size_t   bytes_read;
+            uint32_t cp = utf8_decode(&text[i], len - i, &bytes_read);
+            if (bytes_read == 0) break;
+            i += bytes_read;
+            if (cp == '\n') { ts->new_end_point.row++; ts->new_end_point.column = 0; }
+            else            { ts->new_end_point.column += (uint32_t)bytes_read; }
+        }
+    }
+    ts->old_tree = ts_tree_copy(current_buffer->ts_state->tree);
+}
+
+static void ts_insert_end(const TsInsert *ts, size_t len, int count) {
+    if (!ts->active) return;
+
+    size_t new_end_byte = ts->start_byte + (len * (size_t)count);
+    treesit_update_tree(current_buffer,
+                        ts->start_byte, ts->start_byte, new_end_byte,
+                        ts->start_point, ts->start_point, ts->new_end_point);
+    treesit_reparse_if_needed(current_buffer);
+    treesit_apply_highlights_after_edit(current_buffer, ts->old_tree);
+    ts_tree_delete(ts->old_tree);
+}
+
 void insert(const char *text) {
     if (!text) return;
     size_t len = strlen(text);
@@ -42,7 +98,7 @@ void insert(const char *text) {
     size_t insert_pos = current_buffer->pt;
 
     static SCM s_readonly = 0;
-    if (!s_readonly) { s_readonly = scm_from_utf8_symbol("read-only"); scm_gc_protect_object(s_readonly); }
+    scm_cached_symbol(&s_readonly, "read-only");
     if (scm_is_true(get_text_property(current_buffer, insert_pos, s_readonly))) {
         message("Text is read-only");
         return;
@@ -51,14 +107,7 @@ void insert(const char *text) {
     int arg = get_prefix_arg();
     int insert_count = (arg == 0) ? 1 : abs(arg);
 
-    size_t char_count = 0;
-    for (size_t i = 0; i < len; ) {
-        size_t bytes_read;
-        utf8_decode(&text[i], len - i, &bytes_read);
-        if (bytes_read == 0) break;
-        i += bytes_read;
-        char_count++;
-    }
+    size_t char_count = utf8_char_count_in(text, len);
     size_t total_char_count = char_count * insert_count;
 
     // Undo
@@ -66,30 +115,8 @@ void insert(const char *text) {
     undo_record_position(current_buffer, current_buffer->pt);
 
     // Tree-sitter state capture (before mutation)
-    bool has_treesit = current_buffer->ts_state && current_buffer->ts_state->tree;
-    size_t  ts_start_byte    = 0;
-    TSPoint ts_start_point   = {0, 0};
-    TSPoint ts_new_end_point = {0, 0};
-    TSTree *ts_old_tree      = NULL;
-
-    if (has_treesit) {
-        ts_start_byte  = rope_char_to_byte(current_buffer->rope, insert_pos);
-        ts_start_point = treesit_char_to_point(current_buffer, insert_pos);
-
-        ts_new_end_point = ts_start_point;
-        for (int repeat = 0; repeat < insert_count; repeat++) {
-            for (size_t i = 0; i < len; ) {
-                size_t bytes_read;
-                uint32_t cp = utf8_decode(&text[i], len - i, &bytes_read);
-                if (bytes_read == 0) break;
-                i += bytes_read;
-                if (cp == '\n') { ts_new_end_point.row++; ts_new_end_point.column = 0; }
-                else            { ts_new_end_point.column += (uint32_t)bytes_read; }
-            }
-        }
-
-        ts_old_tree = ts_tree_copy(current_buffer->ts_state->tree);
-    }
+    TsInsert ts;
+    ts_insert_begin(&ts, text, len, insert_count, insert_pos);
 
     // Region mark
     if (current_buffer->region.mark >= 0 &&
@@ -106,19 +133,7 @@ void insert(const char *text) {
     // Lazily shift ONLY visible properties.
     textprop_adjust_insert(current_buffer, insert_pos, total_char_count);
 
-
-
-    if (has_treesit) {
-        size_t ts_new_end_byte = ts_start_byte + (len * (size_t)insert_count);
-
-        treesit_update_tree(current_buffer,
-                            ts_start_byte, ts_start_byte, ts_new_end_byte,
-                            ts_start_point, ts_start_point, ts_new_end_point);
-
-        treesit_reparse_if_needed(current_buffer);
-        treesit_apply_highlights_after_edit(current_buffer, ts_old_tree);
-        ts_tree_delete(ts_old_tree);
-    }
+    ts_insert_end(&ts, len, insert_count);
 
     // Finalize
     run_post_self_insert_hook();
@@ -127,6 +142,7 @@ void insert(const char *text) {
     update_goal_column();
     reset_cursor_blink(current_buffer);
     newline_cache_invalidate(current_buffer);
+    wrap_cache_invalidate(current_buffer);
     current_buffer->modified = true;
     if (current_buffer->undo_state)
         current_buffer->undo_state->boundary_needed = true;
@@ -307,16 +323,21 @@ void self_insert_command() {
     }
 }
 
-#include <setjmp.h>
+// Returned by delete_impl() when the delete was refused because the text is
+// read-only.  Buffer positions are always < rope length, so SIZE_MAX is
+// unambiguous as a failure sentinel.
+#define DELETE_FAILED SIZE_MAX
 
-jmp_buf delete_readonly;
-jmp_buf kill_readonly;
-
-
-size_t delete_impl(size_t pos, size_t count) {
+// Deletes `count` characters at `pos`, returning the position text collapsed
+// to, or DELETE_FAILED if a read-only guard refused the operation.
+//
+// Read-only refusal used to unwind via longjmp, which forced every caller to
+// install a setjmp and left all their locals indeterminate across the jump.
+// Propagating a status code instead is both cheaper and correct.
+static size_t delete_impl(size_t pos, size_t count) {
     if (current_buffer->read_only) {
         message("Buffer is read-only: #<buffer %s>", current_buffer->name);
-        longjmp(delete_readonly, 1);
+        return DELETE_FAILED;
     }
 
     size_t text_len = rope_char_length(current_buffer->rope);
@@ -334,7 +355,7 @@ size_t delete_impl(size_t pos, size_t count) {
 
     if (is_range_readonly(current_buffer, pos, delete_end)) {
         message("Text is read-only");
-        longjmp(delete_readonly, 1);
+        return DELETE_FAILED;
     }
 
     // Undo: save deleted text
@@ -430,16 +451,13 @@ size_t delete_impl(size_t pos, size_t count) {
     return pos;
 }
 
-// Macro that sets up setjmp and calls delete_impl
-// If longjmp occurs, it returns from the calling function
-// NOTE This is so when we try to delete readonly text
-// we don’t move the cursor if we didn’t delete the text
-#define delete(pos, count)                      \
-    do {                                        \
-        if (setjmp(delete_readonly) != 0) {     \
-            return;                             \
-        }                                       \
-        delete_impl((pos), (count));            \
+// Aborts the enclosing command when the delete is refused, so the cursor is
+// left untouched when nothing was actually deleted.
+#define delete(pos, count)                                       \
+    do {                                                         \
+        if (delete_impl((pos), (count)) == DELETE_FAILED) {      \
+            return;                                              \
+        }                                                        \
     } while (0)
 
 
@@ -582,13 +600,6 @@ void backward_char() {
 }
 
 
-// Helper: Check if position has a field property
-static bool has_field_property(size_t pos) {
-    if (!current_buffer) return false;
-    SCM field = get_text_property(current_buffer, pos, scm_from_locale_symbol("field"));
-    return !scm_is_false(field);
-}
-
 // Check if two positions have different field values
 static bool different_fields(size_t pos1, size_t pos2) {
     SCM field1 = get_text_property_field(current_buffer, pos1);
@@ -638,76 +649,32 @@ static size_t constrain_to_field(size_t target_pos, size_t original_pos) {
     return target_pos;
 }
 
+/* Resolve the 0-based line that a forward/backward line motion with prefix
+ * argument `n` lands on, clamped to the buffer's line range. Shared by
+ * line_beginning_position() and line_end_position(). */
+static size_t line_motion_target_line(int n) {
+    Buffer *buf = current_buffer;
+    long cur   = (long)line_index_at_pos(buf, buf->pt);
+    long lines = (long)buffer_line_count(buf);
+
+    long target = cur + (n > 0 ? n - 1 : n);
+    if (target < 0) target = 0;
+    if (target > lines - 1) target = lines - 1;
+    return (size_t)target;
+}
+
 size_t line_beginning_position(int n) {
-    size_t text_len = rope_char_length(current_buffer->rope);
-    size_t pos = current_buffer->pt;
-
-    if (n > 0) {
-        // Move forward n-1 lines, then to beginning of that line
-        for (int i = 0; i < n - 1; i++) {
-            while (pos < text_len && rope_char_at(current_buffer->rope, pos) != '\n') {
-                pos++;
-            }
-            if (pos >= text_len) break;
-            pos++; // Move past newline
-        }
-    } else if (n < 0) {
-        // Move backward |n|+1 lines, then to beginning of that line
-        int lines = abs(n) + 1;
-        for (int i = 0; i < lines; i++) {
-            // Go to beginning of current line
-            while (pos > 0 && rope_char_at(current_buffer->rope, pos - 1) != '\n') {
-                pos--;
-            }
-            if (pos == 0) break;
-            if (i < lines - 1) {
-                pos--; // Move before newline to continue to previous line
-            }
-        }
-    }
-
-    // Now find beginning of the line we're on
-    while (pos > 0 && rope_char_at(current_buffer->rope, pos - 1) != '\n') {
-        pos--;
-    }
-
-    return pos;
+    return line_start_for_line(current_buffer, line_motion_target_line(n));
 }
 
 size_t line_end_position(int n) {
-    size_t text_len = rope_char_length(current_buffer->rope);
-    size_t pos = current_buffer->pt;
+    Buffer *buf = current_buffer;
+    size_t target = line_motion_target_line(n);
 
-    if (n > 0) {
-        // Move forward n-1 lines, then to end of that line
-        for (int i = 0; i < n - 1; i++) {
-            while (pos < text_len && rope_char_at(current_buffer->rope, pos) != '\n') {
-                pos++;
-            }
-            if (pos >= text_len) break;
-            pos++; // Move past newline
-        }
-    } else if (n < 0) {
-        // Move backward |n|+1 lines, then to end of that line
-        int lines = abs(n) + 1;
-        for (int i = 0; i < lines; i++) {
-            // Go to beginning of current line
-            while (pos > 0 && rope_char_at(current_buffer->rope, pos - 1) != '\n') {
-                pos--;
-            }
-            if (pos == 0) break;
-            if (i < lines - 1) {
-                pos--; // Move before newline to continue to previous line
-            }
-        }
-    }
-
-    // Now find end of the line we're on
-    while (pos < text_len && rope_char_at(current_buffer->rope, pos) != '\n') {
-        pos++;
-    }
-
-    return pos;
+    // The last line has no terminating newline, so it ends at the buffer end.
+    if (target + 1 >= buffer_line_count(buf))
+        return rope_char_length(buf->rope);
+    return line_start_for_line(buf, target + 1) - 1;
 }
 
 size_t current_column() {
@@ -966,11 +933,17 @@ void line_move_visual() {
         size_t i = visual_line_start;
         while (i < pos && rope_iter_next_char(&rit, &ch)) {
             int face_id = get_text_property_face(current_buffer, i);
-            Face *face = (face_id == FACE_DEFAULT) ? default_face : get_face(face_id);
-            if (!face) face = default_face;
-            Font *char_font = get_face_font(face);
-            if (!char_font) char_font = default_font;
-            x += get_char_advance(current_buffer, i, ch, char_font, x, start_x);
+            Face *face = face_for_id(face_id, default_face);
+            // Memoise the font per face run: get_face_font() otherwise walks
+            // the font registry for every character on the visual line.
+            static int memo_face_id = -1;
+            static Font *memo_font  = NULL;
+            if (face_id != memo_face_id) {
+                memo_face_id = face_id;
+                memo_font    = get_face_font(face);
+                if (!memo_font) memo_font = default_font;
+            }
+            x += get_char_advance(current_buffer, i, ch, memo_font, x, start_x);
             i++;
         }
         rope_iter_destroy(&rit);
@@ -1179,107 +1152,60 @@ void end_of_line() {
     set_point(target);
 }
 
-void beginning_of_visual_line() {
-    size_t pos = current_buffer->pt;
-    size_t text_len = rope_char_length(current_buffer->rope);
+/* Bounds of the logical line containing pos, via the newline cache. */
+static void logical_line_bounds(size_t pos, size_t *start_out, size_t *end_out) {
+    Buffer *buf = current_buffer;
+    size_t line = line_index_at_pos(buf, pos);
+    *start_out = line_start_for_line(buf, line);
+    if (line + 1 < buffer_line_count(buf))
+        *end_out = line_start_for_line(buf, line + 1) - 1;
+    else
+        *end_out = rope_char_length(buf->rope);
+}
 
-    // Find start of logical line
-    size_t logical_start = pos;
-    while (logical_start > 0 && rope_char_at(current_buffer->rope, logical_start - 1) != '\n') {
-        logical_start--;
-    }
-
-    // Find end of logical line
-    size_t logical_end = pos;
-    while (logical_end < text_len && rope_char_at(current_buffer->rope, logical_end) != '\n') {
-        logical_end++;
-    }
-
+/* Characters that fit on one visual line of the selected window. Matches the
+ * per-character `x += char_width` accumulation done while drawing, so visual
+ * line starts fall at logical_start + k * columns. */
+static size_t visual_line_columns() {
     Window *win = selected_frame->wm.selected;
+    if (!win) return 1;
     float start_x = win->x + selected_frame->left_fringe_width;
     float max_x = start_x + (win->width - (selected_frame->left_fringe_width + selected_frame->right_fringe_width));
     float char_width = selected_frame->column_width;
+    if (char_width <= 0.0f) return 1;
+    float usable = max_x - start_x - char_width;
+    if (usable < 0.0f) return 1;
+    return (size_t)(usable / char_width) + 1;
+}
 
-    // Find all visual line wrap points
-    size_t visual_starts[1024];
-    int num_visual = 0;
-    visual_starts[num_visual++] = logical_start;
+/* Resolve the start of the visual line containing pos, or its end when
+ * `forward` is set. Wrap points only exist inside the logical line, so pos is
+ * first clamped to it. */
+static void visual_line_motion(size_t pos, bool forward, size_t *out) {
+    size_t logical_start, logical_end;
+    logical_line_bounds(pos, &logical_start, &logical_end);
 
-    float x = start_x;
-    for (size_t i = logical_start; i < logical_end; i++) {
-        if (x + char_width > max_x) {
-            visual_starts[num_visual++] = i;
-            x = start_x;
-        }
-        x += char_width;
-    }
+    if (logical_end <= logical_start) { *out = logical_start; return; }  /* empty line */
+    if (pos >= logical_end) pos = logical_end - 1;
 
-    // Find which visual line contains pos
-    size_t visual_start = logical_start;
-    for (int j = num_visual - 1; j >= 0; j--) {
-        if (visual_starts[j] <= pos) {
-            visual_start = visual_starts[j];
-            break;
-        }
-    }
+    size_t columns = visual_line_columns();
+    size_t start = logical_start + (pos - logical_start) / columns * columns;
+    if (!forward) { *out = start; return; }
 
-    set_point(visual_start);
+    size_t next = start + columns;
+    *out = next < logical_end ? next - 1 : logical_end;
+}
+
+void beginning_of_visual_line() {
+    size_t target;
+    visual_line_motion(current_buffer->pt, false, &target);
+    set_point(target);
 }
 
 void end_of_visual_line() {
-    size_t pos = current_buffer->pt;
-    size_t text_len = rope_char_length(current_buffer->rope);
-
-    // Find start of logical line
-    size_t logical_start = pos;
-    while (logical_start > 0 && rope_char_at(current_buffer->rope, logical_start - 1) != '\n') {
-        logical_start--;
-    }
-
-    // Find end of logical line
-    size_t logical_end = pos;
-    while (logical_end < text_len && rope_char_at(current_buffer->rope, logical_end) != '\n') {
-        logical_end++;
-    }
-
-    Window *win = selected_frame->wm.selected;
-    float start_x = win->x + selected_frame->left_fringe_width;
-    float max_x = start_x + (win->width - (selected_frame->left_fringe_width + selected_frame->right_fringe_width));
-    float char_width = selected_frame->column_width;
-
-    // Find all visual line wrap points
-    size_t visual_starts[1024];
-    int num_visual = 0;
-    visual_starts[num_visual++] = logical_start;
-
-    float x = start_x;
-    for (size_t i = logical_start; i < logical_end; i++) {
-        if (x + char_width > max_x) {
-            visual_starts[num_visual++] = i;
-            x = start_x;
-        }
-        x += char_width;
-    }
-
-    // Find which visual line contains pos
-    int visual_idx = 0;
-    for (int j = 0; j < num_visual; j++) {
-        if (visual_starts[j] <= pos) {
-            visual_idx = j;
-        } else {
-            break;
-        }
-    }
-
-    // End of this visual line is one before the next visual line start (or logical end)
-    size_t visual_end;
-    if (visual_idx + 1 < num_visual) {
-        visual_end = visual_starts[visual_idx + 1] - 1;
-    } else {
-        visual_end = logical_end;
-    }
-
-    set_point(visual_end);
+    size_t target;
+    visual_line_motion(current_buffer->pt, true, &target);
+    set_point(target);
 }
 
 // TODO Support ARG
@@ -1416,7 +1342,7 @@ void back_to_indentation() {
 
 void delete_indentation() {
     int arg = get_prefix_arg();
-    bool has_prefix = (arg != 1); // Check if user provided explicit prefix
+    bool has_prefix = (arg != 0); // Check if user provided explicit prefix
 
     // Check if region is active and no prefix arg was given
     if (current_buffer->region.active && !has_prefix) {
@@ -1684,7 +1610,7 @@ void exchange_point_and_mark() {
 
 // Get the bounds of the region (always returns min, max order)
 void region_bounds(size_t *start, size_t *end) {
-    if (current_buffer->region.mark < current_buffer->pt) {
+    if (current_buffer->region.mark >= 0 && (size_t)current_buffer->region.mark < current_buffer->pt) {
         *start = current_buffer->region.mark;
         *end = current_buffer->pt;
     } else {
@@ -1757,55 +1683,44 @@ void copy_region_as_kill() {
     deactivate_mark();
 }
 
-void rkill_impl(size_t start, size_t end, bool prepend) {
-    if (start >= end) return;
+// Kills [start, end) into the kill ring, then removes it from the buffer.
+// Returns false if the removal was refused (read-only), so the caller can
+// abort without having moved point.
+static bool rkill_impl(size_t start, size_t end, bool prepend) {
+    if (start >= end) return true;
 
     size_t length = end - start;
     size_t buffer_size = length * 4 + 1;
     char *new_text = (char *)malloc(buffer_size);
 
-    if (!new_text) return;
+    if (!new_text) return true;
 
     size_t copied = rope_copy_chars(current_buffer->rope, start, length, new_text, buffer_size - 1);
     new_text[copied] = '\0';
 
-    if (last_command_was_kill) {
-        const char *existing = getClipboardString();
-        if (existing && *existing) {
-            size_t total_len = strlen(existing) + copied + 1;
-            char *combined = (char *)malloc(total_len);
-            if (prepend) {
-                snprintf(combined, total_len, "%s%s", new_text, existing);
-            } else {
-                snprintf(combined, total_len, "%s%s", existing, new_text);
-            }
-            setClipboardString(combined);
-            free(combined);
-        } else {
-            setClipboardString(new_text);
-        }
-    } else {
-        setClipboardString(new_text);
-    }
+    const char *existing = last_command_was_kill ? getClipboardString() : NULL;
+    char       *combined = NULL;
 
+    if (existing && *existing) {
+        size_t total_len = strlen(existing) + copied + 1;
+        combined = (char *)malloc(total_len);
+        if (combined) {
+            const char *head = prepend ? new_text : existing;
+            const char *tail = prepend ? existing : new_text;
+            snprintf(combined, total_len, "%s%s", head, tail);
+        }
+    }
+    setClipboardString(combined ? combined : new_text);
+    free(combined);
     free(new_text);
 
-    // When delete hits read-only, it will longjmp to delete_readonly
-    // which is set up in the delete macro below
-    if (setjmp(delete_readonly) != 0) {
-        // Delete failed, propagate up to kill_readonly
-        longjmp(kill_readonly, 1);
-    }
-    delete_impl(start, length);
+    return delete_impl(start, length) != DELETE_FAILED;
 }
 
-// Macro that sets up setjmp for kill operations
-#define rkill(start, end, prepend) \
-    do { \
-        if (setjmp(kill_readonly) != 0) { \
-            return; \
-        } \
-        rkill_impl((start), (end), (prepend)); \
+// Aborts the enclosing command when the kill could not remove its text.
+#define rkill(start, end, prepend)                                \
+    do {                                                          \
+        if (!rkill_impl((start), (end), (prepend))) return;       \
     } while (0)
 
 
@@ -1938,6 +1853,7 @@ void kill_line() {
 void kill_region() {
     if (current_buffer->region.mark < 0) {
         message("The mark is not set now, so there is no region");
+        return;
     }
     size_t start, end;
     region_bounds(&start, &end);
@@ -1970,7 +1886,7 @@ void yank() {
     size_t insert_pos = current_buffer->pt;
 
     static SCM s_readonly = 0;
-    if (!s_readonly) { s_readonly = scm_from_utf8_symbol("read-only"); scm_gc_protect_object(s_readonly); }
+    scm_cached_symbol(&s_readonly, "read-only");
     if (scm_is_true(get_text_property(current_buffer, insert_pos, s_readonly))) {
         message("Text is read-only");
         return;
@@ -1980,14 +1896,7 @@ void yank() {
     bool raw_prefix_arg = get_raw_prefix_arg();
     int  yank_count     = (!raw_prefix_arg && arg != 0) ? abs(arg) : 1;
 
-    size_t char_count = 0;
-    for (size_t i = 0; i < len; ) {
-        size_t bytes_read;
-        utf8_decode(&clipboard_text[i], len - i, &bytes_read);
-        if (bytes_read == 0) break;
-        i += bytes_read;
-        char_count++;
-    }
+    size_t char_count = utf8_char_count_in(clipboard_text, len);
     size_t total_char_count = char_count * yank_count;
 
     // Undo
@@ -1995,28 +1904,8 @@ void yank() {
     undo_record_position(current_buffer, current_buffer->pt);
 
     // Tree-sitter state capture (before mutation)
-    bool    has_treesit      = current_buffer->ts_state && current_buffer->ts_state->tree;
-    size_t  ts_start_byte    = 0;
-    TSPoint ts_start_point   = {0, 0};
-    TSPoint ts_new_end_point = {0, 0};
-    TSTree *ts_old_tree      = NULL;
-
-    if (has_treesit) {
-        ts_start_byte    = rope_char_to_byte(current_buffer->rope, insert_pos);
-        ts_start_point   = treesit_char_to_point(current_buffer, insert_pos);
-        ts_new_end_point = ts_start_point;
-        for (int repeat = 0; repeat < yank_count; repeat++) {
-            for (size_t i = 0; i < len; ) {
-                size_t   bytes_read;
-                uint32_t cp = utf8_decode(&clipboard_text[i], len - i, &bytes_read);
-                if (bytes_read == 0) break;
-                i += bytes_read;
-                if (cp == '\n') { ts_new_end_point.row++; ts_new_end_point.column = 0; }
-                else            { ts_new_end_point.column += (uint32_t)bytes_read; }
-            }
-        }
-        ts_old_tree = ts_tree_copy(current_buffer->ts_state->tree);
-    }
+    TsInsert ts;
+    ts_insert_begin(&ts, clipboard_text, len, yank_count, insert_pos);
 
     // Set mark to insert position (yank sets mark)
     current_buffer->region.mark = (ssize_t)insert_pos;
@@ -2032,15 +1921,7 @@ void yank() {
     // Lazily shift ONLY visible properties
     textprop_adjust_insert(current_buffer, insert_pos, total_char_count);
 
-    if (has_treesit) {
-        size_t ts_new_end_byte = ts_start_byte + (len * (size_t)yank_count);
-        treesit_update_tree(current_buffer,
-                            ts_start_byte, ts_start_byte, ts_new_end_byte,
-                            ts_start_point, ts_start_point, ts_new_end_point);
-        treesit_reparse_if_needed(current_buffer);
-        treesit_apply_highlights_after_edit(current_buffer, ts_old_tree);
-        ts_tree_delete(ts_old_tree);
-    }
+    ts_insert_end(&ts, len, yank_count);
 
     // Finalize
     adjust_all_window_points_after_modification(insert_pos, total_char_count);
@@ -2196,11 +2077,6 @@ bool isWordChar(uint32_t c) {
     return isalnum((unsigned char)c);
 }
 
-bool isPunctuationChar(uint32_t c) {
-    if (c >= 128) return false;
-    return strchr(",.;:!?'\"(){}[]<>-+*/=&|^%$#@~_", (char)c) != NULL;
-}
-
 size_t end_of_word(Buffer *buffer, size_t pos) {
     size_t text_len = rope_char_length(buffer->rope);
     if (pos >= text_len) return text_len;
@@ -2354,7 +2230,6 @@ void capitalize_word() {
     int direction = arg > 0 ? 1 : -1;
     int count = abs(arg);
 
-    size_t text_len = rope_char_length(current_buffer->rope);
     size_t original_point = current_buffer->pt;
 
     for (int i = 0; i < count; i++) {
@@ -2454,14 +2329,16 @@ void capitalize_word() {
     }
 }
 
-void downcase_word() {
+// Shared implementation for upcase-word / downcase-word.  The two commands are
+// identical apart from the direction of the ASCII case mapping, so they live in
+// one function to keep the point/word-motion logic in a single place.
+static void case_word(bool up) {
     int arg = get_prefix_arg();
     if (arg == 0) return;
 
     int direction = arg > 0 ? 1 : -1;
     int count = abs(arg);
 
-    size_t text_len = rope_char_length(current_buffer->rope);
     size_t original_point = current_buffer->pt;
 
     for (int i = 0; i < count; i++) {
@@ -2469,7 +2346,7 @@ void downcase_word() {
         size_t word_end;
 
         if (direction > 0) {
-            // Moving forward: downcase from point to end of word
+            // Moving forward: re-case from point to end of word
             word_end = end_of_word(current_buffer, start_pos);
         } else {
             // Moving backward: find previous word
@@ -2484,7 +2361,7 @@ void downcase_word() {
 
         if (start_pos >= word_end) continue;
 
-        // Extract the text we're going to downcase
+        // Extract the text we're going to re-case
         size_t word_len = word_end - start_pos;
         char *text = malloc(word_len * 4 + 1);
         if (!text) continue;
@@ -2492,10 +2369,13 @@ void downcase_word() {
         size_t bytes = rope_copy_chars(current_buffer->rope, start_pos, word_len, text, word_len * 4);
         text[bytes] = '\0';
 
-        // Convert to lowercase (ASCII only for now)
+        // Convert case (ASCII only for now)
         for (size_t j = 0; j < bytes; j++) {
-            if (text[j] >= 'A' && text[j] <= 'Z') {
-                text[j] = tolower(text[j]);
+            unsigned char c = (unsigned char)text[j];
+            if (up) {
+                if (c >= 'a' && c <= 'z') text[j] = toupper(c);
+            } else {
+                if (c >= 'A' && c <= 'Z') text[j] = tolower(c);
             }
         }
 
@@ -2524,75 +2404,8 @@ void downcase_word() {
     }
 }
 
-void upcase_word() {
-    int arg = get_prefix_arg();
-    if (arg == 0) return;
-
-    int direction = arg > 0 ? 1 : -1;
-    int count = abs(arg);
-
-    size_t text_len = rope_char_length(current_buffer->rope);
-    size_t original_point = current_buffer->pt;
-
-    for (int i = 0; i < count; i++) {
-        size_t start_pos = current_buffer->pt;
-        size_t word_end;
-
-        if (direction > 0) {
-            // Moving forward: upcase from point to end of word
-            word_end = end_of_word(current_buffer, start_pos);
-        } else {
-            // Moving backward: find previous word
-            if (start_pos == 0) break;
-            size_t word_start = beginning_of_word(current_buffer, start_pos);
-            if (word_start == start_pos && start_pos > 0) {
-                word_start = beginning_of_word(current_buffer, start_pos - 1);
-            }
-            start_pos = word_start;
-            word_end = end_of_word(current_buffer, word_start);
-        }
-
-        if (start_pos >= word_end) continue;
-
-        // Extract the text we're going to upcase
-        size_t word_len = word_end - start_pos;
-        char *text = malloc(word_len * 4 + 1);
-        if (!text) continue;
-
-        size_t bytes = rope_copy_chars(current_buffer->rope, start_pos, word_len, text, word_len * 4);
-        text[bytes] = '\0';
-
-        // Convert to uppercase (ASCII only for now)
-        for (size_t j = 0; j < bytes; j++) {
-            if (text[j] >= 'a' && text[j] <= 'z') {
-                text[j] = toupper(text[j]);
-            }
-        }
-
-        // Replace the word
-        current_buffer->rope = rope_delete_chars(current_buffer->rope, start_pos, word_len);
-        adjust_all_window_points_after_modification(start_pos, -(int)word_len);
-
-        current_buffer->rope = rope_insert_chars(current_buffer->rope, start_pos, text, bytes);
-        adjust_all_window_points_after_modification(start_pos, word_len);
-
-        free(text);
-
-        // Move point appropriately
-        if (direction > 0) {
-            set_point(word_end);
-        } else {
-            // For backward, move to the beginning of the word we just processed
-            // so the next iteration will find the previous word
-            set_point(start_pos);
-        }
-    }
-
-    // When going backward, return to original point at the end
-    if (direction < 0) {
-        set_point(original_point);
-    }
-}
+void downcase_word() { case_word(false); }
+void upcase_word()   { case_word(true);  }
 
 /// PARAGRAPHS
 
@@ -3255,18 +3068,6 @@ static bool is_closing_paren(uint32_t c) {
     return c == ')' || c == ']' || c == '}';
 }
 
-static uint32_t matching_paren(uint32_t c) {
-    switch (c) {
-    case '(': return ')';
-    case ')': return '(';
-    case '[': return ']';
-    case ']': return '[';
-    case '{': return '}';
-    case '}': return '{';
-    default: return 0;
-    }
-}
-
 // Core symbol chars (alphanumeric, underscore, dash)
 static bool is_core_symbol_char(uint32_t c) {
     return isalnum(c) || c == '_' || c == '-';
@@ -3293,10 +3094,9 @@ static bool is_symbol_char(uint32_t c) {
 
 // TODO It behaves bad with arg
 // TODO It's wrong with complex lists
-size_t scan_lists(Buffer *buffer, size_t from, int count, int depth, bool sexpflag) {
+static size_t scan_lists(Buffer *buffer, size_t from, int count, int depth, bool sexpflag) {
     size_t text_len = rope_char_length(buffer->rope);
     int min_depth = depth;
-    size_t last_good = from;
 
     if (depth > 0) min_depth = 0;
 
@@ -3309,10 +3109,6 @@ size_t scan_lists(Buffer *buffer, size_t from, int count, int depth, bool sexpfl
         while (count > 0) {
             while (iter.char_pos < text_len) {
                 if (!rope_iter_next_char(&iter, &ch)) break;
-
-                if (depth == min_depth) {
-                    last_good = iter.char_pos - 1;
-                }
 
                 // Skip escaped characters
                 if (ch == '\\') {
@@ -3457,10 +3253,6 @@ size_t scan_lists(Buffer *buffer, size_t from, int count, int depth, bool sexpfl
         while (count < 0) {
             while (iter.char_pos > 0) {
                 if (!rope_iter_prev_char(&iter, &ch)) break;
-
-                if (depth == min_depth) {
-                    last_good = iter.char_pos;
-                }
 
                 // Handle strings when scanning backward
                 if (ch == '"') {
@@ -3653,7 +3445,7 @@ void mark_sexp() {
         // If no explicit arg given, decide direction based on mark position
         if (!argument_manually_set && !raw_prefix_arg) {
             // Move mark 1 sexp away from point
-            if (current_buffer->region.mark < current_buffer->pt) {
+            if ((size_t)current_buffer->region.mark < current_buffer->pt) {
                 arg = -1;  // Mark is before point, move backward
             } else {
                 arg = 1;   // Mark is at/after point, move forward
@@ -3690,9 +3482,6 @@ void mark_sexp() {
             arg = 1;
         }
 
-        // Save current point
-        size_t saved_point = current_buffer->pt;
-
         // Scan from point
         size_t new_mark = scan_sexps(current_buffer, current_buffer->pt, arg);
 
@@ -3717,30 +3506,42 @@ static bool is_function_definition(TSNode node) {
     return strcmp(type, "function_definition") == 0;
 }
 
-// Find the innermost function definition containing point
-static TSNode find_containing_function(TSNode root, size_t byte_pos) {
+typedef enum {
+    DEFUN_CONTAINING,  // innermost defun whose byte range covers byte_pos
+    DEFUN_NEXT,        // first defun (document order) starting after byte_pos
+    DEFUN_PREV,        // last defun (document order) starting before byte_pos
+} DefunSearch;
+
+// Depth-first walk looking for a "function_definition" node.
+//
+// All three searches share this traversal; only the containment test and
+// whether the first hit wins outright differ.  Subtrees whose byte range lies
+// entirely on the far side of byte_pos are pruned, so searching for the next
+// defun never descends into the body of a function the caller is already past.
+static TSNode find_defun(TSNode node, size_t byte_pos, DefunSearch search) {
     TSNode result = {0};
+    uint32_t child_count = ts_node_child_count(node);
 
-    uint32_t child_count = ts_node_child_count(root);
     for (uint32_t i = 0; i < child_count; i++) {
-        TSNode child = ts_node_child(root, i);
+        TSNode    child  = ts_node_child(node, i);
+        uint32_t  start  = ts_node_start_byte(child);
+        uint32_t  end    = ts_node_end_byte(child);
 
-        uint32_t start_byte = ts_node_start_byte(child);
-        uint32_t end_byte = ts_node_end_byte(child);
-
-        // Skip nodes that don't contain point
-        if (byte_pos < start_byte || byte_pos > end_byte) {
-            continue;
+        if (search == DEFUN_CONTAINING) {
+            // Neither this child nor any descendant can cover byte_pos.
+            if (byte_pos < start || byte_pos > end) continue;
+            if (is_function_definition(child)) result = child;
+        } else if (search == DEFUN_NEXT) {
+            if (end <= byte_pos) continue;  // whole subtree precedes us
+            if (start > byte_pos && is_function_definition(child)) return child;
+        } else {
+            if (start >= byte_pos) continue; // whole subtree follows us
+            if (is_function_definition(child)) result = child;
         }
 
-        // If this is a function definition, it's a candidate
-        if (is_function_definition(child)) {
-            result = child;
-        }
-
-        // Recurse to find innermost function
-        TSNode nested = find_containing_function(child, byte_pos);
+        TSNode nested = find_defun(child, byte_pos, search);
         if (!ts_node_is_null(nested)) {
+            if (search == DEFUN_NEXT) return nested;
             result = nested;
         }
     }
@@ -3748,61 +3549,9 @@ static TSNode find_containing_function(TSNode root, size_t byte_pos) {
     return result;
 }
 
-// Find the next function definition after byte_pos
-static TSNode find_next_function(TSNode root, size_t byte_pos) {
-    uint32_t child_count = ts_node_child_count(root);
-
-    for (uint32_t i = 0; i < child_count; i++) {
-        TSNode child = ts_node_child(root, i);
-        uint32_t start_byte = ts_node_start_byte(child);
-
-        if (start_byte > byte_pos) {
-            if (is_function_definition(child)) {
-                return child;
-            }
-
-            TSNode nested = find_next_function(child, byte_pos);
-            if (!ts_node_is_null(nested)) {
-                return nested;
-            }
-        } else {
-            TSNode nested = find_next_function(child, byte_pos);
-            if (!ts_node_is_null(nested)) {
-                return nested;
-            }
-        }
-    }
-
-    TSNode null_node = {0};
-    return null_node;
-}
-
-// Find the previous function definition before byte_pos
-static TSNode find_prev_function(TSNode root, size_t byte_pos) {
-    TSNode result = {0};
-    uint32_t child_count = ts_node_child_count(root);
-
-    for (uint32_t i = 0; i < child_count; i++) {
-        TSNode child = ts_node_child(root, i);
-        uint32_t start_byte = ts_node_start_byte(child);
-
-        if (start_byte < byte_pos) {
-            if (is_function_definition(child)) {
-                result = child;
-            }
-
-            TSNode nested = find_prev_function(child, byte_pos);
-            if (!ts_node_is_null(nested)) {
-                result = nested;
-            }
-        }
-    }
-
-    return result;
-}
-
-void beginning_of_defun() {
-    int arg = get_prefix_arg();
+// Shared implementation of beginning-of-defun / end-of-defun.  `to_end` picks
+// the edge of the defun we land on; `arg > 0` moves forward, `arg < 0` backward.
+static void defun_motion(int arg, bool to_end) {
     if (arg == 0) return;
 
     if (!current_buffer->ts_state || !current_buffer->ts_state->tree) {
@@ -3810,134 +3559,50 @@ void beginning_of_defun() {
         return;
     }
 
-    TSNode root = ts_tree_root_node(current_buffer->ts_state->tree);
-    size_t byte_pos = treesit_char_to_byte(current_buffer, current_buffer->pt);
-    int count = abs(arg);
+    TSNode   root     = ts_tree_root_node(current_buffer->ts_state->tree);
+    size_t   byte_pos = treesit_char_to_byte(current_buffer, current_buffer->pt);
+    int      count    = abs(arg);
+    size_t   text_len = rope_char_length(current_buffer->rope);
 
-    if (arg > 0) {
-        // Move backward to previous function definitions
-        for (int i = 0; i < count; i++) {
-            TSNode current_func = find_containing_function(root, byte_pos);
+    // beginning-of-defun walks opposite to the argument, end-of-defun with it.
+    bool hop_forward = (arg > 0) == to_end;
+    DefunSearch step = hop_forward ? DEFUN_NEXT : DEFUN_PREV;
 
+    for (int i = 0; i < count; i++) {
+        if (arg > 0) {
+            TSNode current_func = find_defun(root, byte_pos, DEFUN_CONTAINING);
             if (!ts_node_is_null(current_func)) {
-                uint32_t func_start = ts_node_start_byte(current_func);
-
-                if (byte_pos > func_start) {
-                    byte_pos = func_start;
-                    continue;
-                }
+                uint32_t edge = to_end ? ts_node_end_byte(current_func)
+                                       : ts_node_start_byte(current_func);
+                bool inside = to_end ? (byte_pos < edge) : (byte_pos > edge);
+                if (inside) { byte_pos = edge; continue; }
             }
-
-            TSNode prev_func = find_prev_function(root, byte_pos);
-            if (ts_node_is_null(prev_func)) {
-                set_point(0);
-                return;
-            }
-
-            byte_pos = ts_node_start_byte(prev_func);
         }
 
-        size_t char_pos = treesit_byte_to_char(current_buffer, byte_pos);
-        set_point(char_pos);
-
-    } else {
-        // Move forward to next function definitions
-        for (int i = 0; i < count; i++) {
-            TSNode next_func = find_next_function(root, byte_pos);
-            if (ts_node_is_null(next_func)) {
-                size_t text_len = rope_char_length(current_buffer->rope);
-                set_point(text_len);
-                return;
-            }
-
-            byte_pos = ts_node_start_byte(next_func);
+        TSNode next_func = find_defun(root, byte_pos, step);
+        if (ts_node_is_null(next_func)) {
+            set_point(hop_forward ? text_len : 0);
+            return;
         }
-
-        size_t char_pos = treesit_byte_to_char(current_buffer, byte_pos);
-        set_point(char_pos);
+        byte_pos = to_end ? ts_node_end_byte(next_func) : ts_node_start_byte(next_func);
     }
+
+    size_t char_pos = treesit_byte_to_char(current_buffer, byte_pos);
+
+    if (to_end) {
+        // Land on the start of the line after the defun instead of mid-line.
+        size_t saved_pt   = current_buffer->pt;
+        current_buffer->pt = char_pos;
+        size_t line_end   = line_end_position(1);
+        current_buffer->pt = saved_pt;
+        if (line_end < text_len) char_pos = line_end + 1;
+    }
+
+    set_point(char_pos);
 }
 
-void end_of_defun() {
-    int arg = get_prefix_arg();
-    if (arg == 0) return;
-
-    if (!current_buffer->ts_state || !current_buffer->ts_state->tree) {
-        message("Tree-sitter not available");
-        return;
-    }
-
-    TSNode root = ts_tree_root_node(current_buffer->ts_state->tree);
-    size_t byte_pos = treesit_char_to_byte(current_buffer, current_buffer->pt);
-    int count = abs(arg);
-
-    if (arg > 0) {
-        // Move forward to end of function definitions
-        for (int i = 0; i < count; i++) {
-            TSNode current_func = find_containing_function(root, byte_pos);
-
-            if (!ts_node_is_null(current_func)) {
-                uint32_t func_end = ts_node_end_byte(current_func);
-
-                if (byte_pos < func_end) {
-                    byte_pos = func_end;
-                    continue;
-                }
-            }
-
-            TSNode next_func = find_next_function(root, byte_pos);
-            if (ts_node_is_null(next_func)) {
-                size_t text_len = rope_char_length(current_buffer->rope);
-                set_point(text_len);
-                return;
-            }
-
-            byte_pos = ts_node_end_byte(next_func);
-        }
-
-        size_t char_pos = treesit_byte_to_char(current_buffer, byte_pos);
-        // Save current position
-        size_t saved_pt = current_buffer->pt;
-        // Temporarily move point to the end of function
-        current_buffer->pt = char_pos;
-        // Get end of line from that position
-        size_t line_end = line_end_position(1);
-        // Move to start of next line
-        if (line_end < rope_char_length(current_buffer->rope)) {
-            char_pos = line_end + 1;
-        }
-        // Restore original point and set to new position
-        current_buffer->pt = saved_pt;
-        set_point(char_pos);
-
-    } else {
-        // Move backward to end of previous function definitions
-        for (int i = 0; i < count; i++) {
-            TSNode prev_func = find_prev_function(root, byte_pos);
-            if (ts_node_is_null(prev_func)) {
-                set_point(0);
-                return;
-            }
-
-            byte_pos = ts_node_end_byte(prev_func);
-        }
-
-        size_t char_pos = treesit_byte_to_char(current_buffer, byte_pos);
-        // Save current position
-        size_t saved_pt = current_buffer->pt;
-        // Temporarily move point to the end of function
-        current_buffer->pt = char_pos;
-        // Get end of line from that position
-        size_t line_end = line_end_position(1);
-        // Move to start of next line
-        if (line_end < rope_char_length(current_buffer->rope)) {
-            char_pos = line_end + 1;
-        }
-        // Restore original point and set to new position
-        current_buffer->pt = saved_pt;
-        set_point(char_pos);
-    }
-}
+void beginning_of_defun() { defun_motion(get_prefix_arg(), false); }
+void end_of_defun()       { defun_motion(get_prefix_arg(), true);  }
 
 
 
@@ -4025,7 +3690,12 @@ void describe_key_briefly(void) {
     g_captured_key_notation[0] = '\0';
 
     activate_minibuffer();
-    Window *prev_window = selected_frame->wm.previous_window;
+    /* previous_window is a Window*, and deactivate_minibuffer() below rebuilds
+     * the window configuration, freeing that Window. Hold the Buffer and its
+     * keymap instead, both of which outlive the minibuffer's window teardown. */
+    Buffer *prev_buffer = selected_frame->wm.previous_window
+                        ? selected_frame->wm.previous_window->buffer : NULL;
+    KeyChordMap *prev_keymap = prev_buffer ? prev_buffer->keymap : NULL;
 
     Buffer *mb = selected_frame->wm.minibuffer_window->buffer;
     const char *prompt = "Describe the following key: ";
@@ -4050,8 +3720,8 @@ void describe_key_briefly(void) {
     KeyChordBinding *found = NULL;
 
     // Search previous buffer's local keymap first
-    if (prev_window && prev_window->buffer && prev_window->buffer->keymap)
-        found = keychord_find_binding(prev_window->buffer->keymap, notation);
+    if (prev_keymap)
+        found = keychord_find_binding(prev_keymap, notation);
 
     // Fall back to global keymap
     if (!found)
@@ -4073,31 +3743,12 @@ void describe_key_briefly(void) {
                 command_name = scm_to_locale_string(scm_symbol_to_string(prop));
         }
 
-        // 3. Try 'documentation property set by REGISTER_COMMAND
-        if (!command_name) {
-            SCM prop = scm_procedure_property(proc, scm_from_utf8_symbol("documentation"));
-            if (scm_is_true(prop) && scm_is_string(prop)) {
-                // documentation exists but won't give us the name
-            }
-        }
-
-        // 4. Try glemax-specific name property set at bind time
+        // 3. Try 'glemax-name property set at bind time
         if (!command_name) {
             SCM prop = scm_procedure_property(proc, scm_from_utf8_symbol("glemax-name"));
             if (scm_is_true(prop) && scm_is_string(prop))
                 command_name = scm_to_locale_string(prop);
         }
-    }
-
-    if (found && found->action_type == ACTION_SCHEME_PROC) {
-        SCM proc = found->action.scheme_proc;
-        SCM name = scm_procedure_name(proc);
-        printf("found binding for '%s', procedure_name=%s\n",
-               notation,
-               scm_is_true(name) ? scm_to_locale_string(scm_symbol_to_string(name)) : "#f");
-        SCM prop = scm_procedure_property(proc, scm_from_utf8_symbol("name"));
-        printf("'name property=%s\n",
-               scm_is_true(prop) ? (scm_is_symbol(prop) ? scm_to_locale_string(scm_symbol_to_string(prop)) : "not-a-symbol") : "#f");
     }
 
     char result[512];

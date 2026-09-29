@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # The differential suite runs glemax --batch, which is hermetic:
+    # no GPU device, no display, no window.  The Vulkan/GLFW packages are
+    # needed only because libobsidian.so is loaded at process start, so its
+    # DT_NEEDED entries must resolve even in headless mode.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config mold \
+            libvulkan-dev glslang-tools xxd \
+            libglfw3-dev libx11-dev \
+            libfontconfig-dev libfreetype-dev \
+            libguile-3.0-dev libtree-sitter-dev \
+            libcglm-dev libmeshoptimizer-dev \
+            llvm-dev libclang-dev libgmp-dev \
+            emacs-nox
+
+      # miniz is not packaged in Ubuntu 24.04; it is a single-file C library.
+      - name: Build miniz
+        run: |
+          git clone --depth 1 https://github.com/richgel999/miniz
+          cd miniz
+          cc -O2 -fPIC -shared -Wl,-soname,libminiz.so.3 \
+             -o libminiz.so.3 miniz.c -I.
+          sudo install -m 644 miniz.h /usr/include/
+          sudo install -m 755 libminiz.so.3 /usr/lib/x86_64-linux-gnu/
+          sudo ln -sf libminiz.so.3 /usr/lib/x86_64-linux-gnu/libminiz.so
+          sudo ldconfig
+
+      - name: Install obsidian engine
+        run: |
+          git clone --depth 1 https://github.com/laluxx/obsidian
+          cd obsidian
+          sudo make install
+
+      - name: Install monadc (Monad runtime)
+        run: |
+          git clone --depth 1 https://github.com/laluxx/monadc monadc
+          cd monadc
+          ./make deps
+          ./make all
+
+      - name: Build
+        run: make
+
+      - name: Differential tests (headless, no GPU)
+        run: make test

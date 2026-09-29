@@ -1,4 +1,5 @@
 #include "buffer.h"
+#include "trace.h"
 #include "frame.h"
 #include "theme.h"
 #include "wm.h"
@@ -6,9 +7,12 @@
 #include "faces.h"
 #include "undo.h"
 #include "fringe.h"
+#include "minibuf.h"
+#include "glemax.h"
 #include <obsidian/window.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <unistd.h>
 
 Buffer *all_buffers = NULL;
 Buffer *current_buffer = NULL;
@@ -27,8 +31,6 @@ bool is_kill_command(SCM proc) {
         || is_scm_proc(proc, "kill-sexp")
         || is_scm_proc(proc, "kill-region");
 }
-
-#include <unistd.h>  // for getcwd
 
 Buffer* buffer_create(const char *name) {
     Buffer *buffer = (Buffer*)malloc(sizeof(Buffer));
@@ -93,7 +95,6 @@ Buffer* buffer_create(const char *name) {
     // Initialize keymap as NULL (will use global keymap)
     buffer->keymap = NULL;
     buffer->filename = NULL;
-    buffer->keymap = NULL;
     buffer->read_only = false;
     buffer->modified = false;
     // Add to circular buffer list
@@ -285,9 +286,6 @@ Buffer* other_buffer() {
     return current_buffer;
 }
 
-#include "minibuf.h"
-
-
 void do_kill_buffer(Buffer *buf) {
     if (!buf) return;
 
@@ -305,9 +303,8 @@ void do_kill_buffer(Buffer *buf) {
     }
 
     // Update all windows pointing to this buffer
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
     for (int i = 0; i < count; i++) {
         if (leaves[i]->buffer == buf) {
             leaves[i]->buffer = replacement;
@@ -371,8 +368,6 @@ void previous_buffer() {
     next_buffer();
 }
 
-#include "lisp.h"
-
 void reset_cursor_blink(Buffer *buffer) {
     bool blink_cursor_mode = scm_get_bool("blink-cursor-mode", true);
 
@@ -385,9 +380,8 @@ void reset_cursor_blink(Buffer *buffer) {
 
 void adjust_all_window_points_after_modification(size_t pos, int delta) {
     // Collect all leaf windows
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
 
     // Adjust point for each window viewing this buffer
     for (int i = 0; i < count; i++) {
@@ -493,9 +487,8 @@ void append_to_buffer(Buffer *target, size_t start, size_t end) {
 
     // Adjust target buffer point and windows
     target->pt = insert_pos + char_len;
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
     for (int i = 0; i < count; i++) {
         Window *win = leaves[i];
         if (win->buffer == target && win->point >= insert_pos)
@@ -503,56 +496,6 @@ void append_to_buffer(Buffer *target, size_t start, size_t end) {
     }
     target->modified = true;
 }
-
-/* void append_to_buffer(Buffer *buf, const char *text, bool prepend_newline) { */
-/*     if (!buf || !text) return; */
-
-/*     size_t text_len = strlen(text); */
-/*     if (text_len == 0) return; */
-
-/*     size_t old_end_pos = rope_char_length(buf->rope); */
-/*     size_t end_pos = old_end_pos; */
-
-/*     // Track how many characters we're adding */
-/*     size_t chars_added = 0; */
-
-/*     if (prepend_newline) { */
-/*         buf->rope = rope_insert_chars(buf->rope, end_pos, "\n", 1); */
-/*         end_pos++; */
-/*         chars_added++; */
-/*     } */
-
-/*     buf->rope = rope_insert_chars(buf->rope, end_pos, text, text_len); */
-
-/*     // Count actual characters (not bytes) in the text */
-/*     for (size_t i = 0; i < text_len; ) { */
-/*         size_t bytes_read; */
-/*         utf8_decode(&text[i], text_len - i, &bytes_read); */
-/*         if (bytes_read == 0) break; */
-/*         i += bytes_read; */
-/*         chars_added++; */
-/*     } */
-
-/*     // Update buffer's point if it was at the end */
-/*     if (buf->pt == old_end_pos) { */
-/*         buf->pt = old_end_pos + chars_added; */
-/*     } */
-
-/*     // Update all windows viewing this buffer where point was at the end */
-/*     Window *leaves[256]; */
-/*     int count = 0; */
-/*     collect_leaf_windows(selected_frame->wm.root, leaves, &count); */
-
-/*     for (int i = 0; i < count; i++) { */
-/*         Window *win = leaves[i]; */
-/*         if (win->buffer == buf && win->point == old_end_pos) { */
-/*             win->point = old_end_pos + chars_added; */
-/*         } */
-/*     } */
-
-/*     buf->modified = true; */
-/* } */
-
 
 static void log_to_messages(const char *text) {
     Buffer *buf = get_buffer("*Messages*");
@@ -578,9 +521,8 @@ static void log_to_messages(const char *text) {
     }
     if (buf->pt == old_end_pos)
         buf->pt = old_end_pos + chars_added;
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
     for (int i = 0; i < count; i++) {
         Window *win = leaves[i];
         if (win->buffer == buf && win->point == old_end_pos)
@@ -612,6 +554,14 @@ void message(const char *format, ...) {
     vsnprintf(formatted, needed, format, args);
     va_end(args);
 
+    if (batch_mode) {
+        // Emacs routes `message` to stderr in batch mode; stdout belongs to
+        // the script.
+        fprintf(stderr, "%s\n", formatted);
+        free(formatted);
+        return;
+    }
+
     Buffer *minibuf = selected_frame->wm.minibuffer_window->buffer;
 
     if (selected_frame->wm.minibuffer_active) {
@@ -631,27 +581,37 @@ void message(const char *format, ...) {
         size_t original_len = rope_char_length(minibuf->rope);
         selected_frame->wm.minibuffer_message_start = original_len;  // Track where message starts
 
-        char *bracketed = malloc(strlen(formatted) + 4);
-        if (bracketed) {
-            sprintf(bracketed, " [%s]", formatted);
-            size_t bracket_len = strlen(bracketed);
-
-            minibuf->rope = rope_insert_chars(minibuf->rope, original_len,
-                                             bracketed, bracket_len);
-
-            // Make the message read-only
-            put_text_property(minibuf, original_len, original_len + bracket_len,
-                            scm_from_locale_symbol("read-only"),
-                            SCM_BOOL_T);
-
-            // Set the face
-            int msg_face = face_id_from_name("minibuffer-prompt");
-            put_text_property(minibuf, original_len, original_len + bracket_len,
-                              scm_from_locale_symbol("face"),
-                              scm_from_int(msg_face));
-
-            free(bracketed);
+        // " [" + text + "]" + NUL.  Messages are short in practice, so format
+        // into a stack buffer and only touch the heap for unusually long ones.
+        size_t msg_len      = strlen(formatted);
+        size_t bracket_size = msg_len + 4;
+        char   stackbuf[512];
+        char  *bracketed    = stackbuf;
+        if (bracket_size > sizeof(stackbuf)) {
+            bracketed = malloc(bracket_size);
+            if (!bracketed) { free(formatted); return; }
         }
+        memcpy(bracketed, " [", 2);
+        memcpy(bracketed + 2, formatted, msg_len);
+        bracketed[2 + msg_len] = ']';
+        bracketed[3 + msg_len] = '\0';
+        size_t bracket_len = msg_len + 3;
+
+        minibuf->rope = rope_insert_chars(minibuf->rope, original_len,
+                                          bracketed, bracket_len);
+
+        // Make the message read-only
+        put_text_property(minibuf, original_len, original_len + bracket_len,
+                          scm_from_locale_symbol("read-only"),
+                          SCM_BOOL_T);
+
+        // Set the face
+        int msg_face = face_id_from_name("minibuffer-prompt");
+        put_text_property(minibuf, original_len, original_len + bracket_len,
+                          scm_from_locale_symbol("face"),
+                          scm_from_int(msg_face));
+
+        if (bracketed != stackbuf) free(bracketed);
     } else {
         // Minibuffer is not active - replace content
         selected_frame->wm.minibuffer_message_start = 0;  // Reset tracking
@@ -669,7 +629,6 @@ void message(const char *format, ...) {
     // Log to *Messages* buffer
     Buffer *messages_buf = get_buffer("*Messages*");
     if (messages_buf) {
-        bool needs_newline = rope_char_length(messages_buf->rope) > 0;
         log_to_messages(formatted);
     }
 
@@ -677,14 +636,21 @@ void message(const char *format, ...) {
 }
 
 void message_for(double seconds, const char *format, ...) {
+    if (!format) return;
     va_list args;
     va_start(args, format);
     va_list args_copy;
     va_copy(args_copy, args);
-    int needed = vsnprintf(NULL, 0, format, args_copy) + 1;
+    int needed = vsnprintf(NULL, 0, format, args_copy);
     va_end(args_copy);
-    char *formatted = malloc(needed);
-    vsnprintf(formatted, needed, format, args);
+    if (needed < 0) {           // encoding error: fall back to a safe minimum
+        va_end(args);
+        message("%s", "");
+        return;
+    }
+    needed++;
+    char *formatted = malloc((size_t)needed);
+    vsnprintf(formatted, (size_t)needed, format, args);
     va_end(args);
 
     message("%s", formatted);
@@ -733,7 +699,7 @@ static inline void newline_cache_ensure(Buffer *buf) {
 // All O(log n) after the cache is built, O(n) on first call after modification
 
 // Internal: 0-based line index for char_pos (number of newlines before pos)
-static size_t charpos_to_linenum(Buffer *buf, size_t char_pos) {
+size_t line_index_at_pos(Buffer *buf, size_t char_pos) {
     newline_cache_ensure(buf);
     NewlineCache *cache = &buf->newline_cache;
     if (cache->count == 0) return 0;
@@ -749,7 +715,7 @@ static size_t charpos_to_linenum(Buffer *buf, size_t char_pos) {
 }
 
 // Internal: char pos of start of 0-based line N
-static size_t linenum_to_charpos(Buffer *buf, size_t line) {
+size_t line_start_for_line(Buffer *buf, size_t line) {
     newline_cache_ensure(buf);
     NewlineCache *cache = &buf->newline_cache;
     if (line == 0) return 0;
@@ -761,28 +727,28 @@ static size_t linenum_to_charpos(Buffer *buf, size_t line) {
 // Equivalent to Emacs count_lines()
 ptrdiff_t count_lines(Buffer *buf, size_t start, size_t end) {
     if (start >= end) return 0;
-    return (ptrdiff_t)(charpos_to_linenum(buf, end) -
-                       charpos_to_linenum(buf, start));
+    return (ptrdiff_t)(line_index_at_pos(buf, end) -
+                       line_index_at_pos(buf, start));
 }
 
 // line_number_at_pos(pos) — 1-based line number at char pos
 // Equivalent to Emacs line_number_at_pos()
 ptrdiff_t line_number_at_pos(Buffer *buf, size_t pos) {
-    return (ptrdiff_t)charpos_to_linenum(buf, pos) + 1;
+    return (ptrdiff_t)line_index_at_pos(buf, pos) + 1;
 }
 
 // line_at_char(pos) — char pos of the beginning of the line containing pos
 // Equivalent to Emacs line_beginning_position() internals
 size_t line_at_char(Buffer *buf, size_t pos) {
     if (pos == 0) return 0;
-    return linenum_to_charpos(buf, charpos_to_linenum(buf, pos));
+    return line_start_for_line(buf, line_index_at_pos(buf, pos));
 }
 
 // next_line_at_char(pos) — char pos of the beginning of the line after pos
 size_t next_line_at_char(Buffer *buf, size_t pos) {
     size_t text_len = rope_char_length(buf->rope);
     if (pos >= text_len) return text_len;
-    return linenum_to_charpos(buf, charpos_to_linenum(buf, pos) + 1);
+    return line_start_for_line(buf, line_index_at_pos(buf, pos) + 1);
 }
 
 // buffer_line_count() — total number of lines (always >= 1)
@@ -809,7 +775,6 @@ void wrap_cache_ensure(Buffer *buf, float window_width, float max_x) {
     WrapCache *cache = &buf->wrap_cache;
     cache->count = 0;
 
-    size_t buf_len = rope_char_length(buf->rope);
     float x = 0;
 
     rope_iter_t iter;
@@ -1208,7 +1173,36 @@ typedef struct {
 
 static UnderlineConfig g_ul = {0};
 
+// Frame-local mirror of the Scheme cursor/fringe display globals that
+// draw_buffer() needs. Reading them with scm_get_bool() costs ~2us per
+// draw_buffer() call (9 lookups x 5 windows per frame = ~10us/frame), which
+// showed up as 17% of draw_buffer's self time. refresh_draw_config() runs once
+// per frame before any drawing, so resolving them there keeps them correct for
+// the whole frame while removing the per-window lookups.
+typedef struct {
+    bool   stretch_cursor;
+    bool   blink_cursor_mode;
+    bool   cursor_in_non_selected;
+    bool   transient_mark_mode;
+    bool   visible_mark_mode;
+    bool   crystal_point_mode;
+    size_t blink_cursor_blinks;
+    float  blink_cursor_interval;
+    float  blink_cursor_delay;
+} CursorDisplayConfig;
+
+// Initialised to the same defaults the scm_get_*() getters use, so any drawing
+// that happens before the first refresh_draw_config() (startup) still matches
+// the previous behaviour.
+static CursorDisplayConfig g_cd = {
+    .blink_cursor_mode      = true,
+    .cursor_in_non_selected = true,
+    .blink_cursor_interval  = 0.1f,
+    .blink_cursor_delay     = 0.1f,
+};
+
 void init_draw_cache(void) {
+    TRACE_SCOPE(TRACE_DRAW_CACHE);
     g_sym.face          = scm_from_utf8_symbol("face");
     g_sym.display       = scm_from_utf8_symbol("display");
     g_sym.space         = scm_from_utf8_symbol("space");
@@ -1235,6 +1229,16 @@ void refresh_draw_config(void) {
     g_ul.underline_at_descent_line = scm_get_bool("underline-at-descent-line", false);
     g_ul.use_underline_pos         = scm_get_bool("use-underline-position-properties", true);
     g_ul.underline_minimum_offset  = scm_get_int("underline-minimum-offset", 1);
+
+    g_cd.stretch_cursor         = scm_get_bool("stretch-cursor", false);
+    g_cd.blink_cursor_mode      = scm_get_bool("blink-cursor-mode", true);
+    g_cd.cursor_in_non_selected = scm_get_bool("cursor-in-non-selected-windows", true);
+    g_cd.transient_mark_mode    = scm_get_bool("transient-mark-mode", false);
+    g_cd.visible_mark_mode      = scm_get_bool("visible-mark-mode", false);
+    g_cd.crystal_point_mode     = scm_get_bool("crystal-point-mode", false);
+    g_cd.blink_cursor_blinks    = scm_get_size_t("blink-cursor-blinks", 0);
+    g_cd.blink_cursor_interval  = scm_get_float("blink-cursor-interval", 0.1f);
+    g_cd.blink_cursor_delay     = scm_get_float("blink-cursor-delay", 0.1f);
 }
 
 // (no SCM calls — uses pre-resolved g_ul config)
@@ -1246,6 +1250,7 @@ static float draw_character_with_face(
     bool draw_underline,    Color underline_color,
     bool draw_strike_through, Color strike_through_color)
 {
+    (void)face;
     float advance = character(font, ch, x, y, fg_color);
 
     if (draw_underline) {
@@ -1299,7 +1304,7 @@ size_t find_start_position(Buffer *buffer, Window *win, float *out_start_y) {
     if (truncate_lines) {
         size_t target_line = (size_t)skip_lines;
         if (target_line >= total_lines) target_line = total_lines > 0 ? total_lines - 1 : 0;
-        size_t pos = linenum_to_charpos(buffer, target_line);
+        size_t pos = line_start_for_line(buffer, target_line);
         *out_start_y = target_line * line_height;
         return pos;
     }
@@ -1312,7 +1317,7 @@ size_t find_start_position(Buffer *buffer, Window *win, float *out_start_y) {
     if (start_logical_line >= total_lines)
         start_logical_line = total_lines > 0 ? total_lines - 1 : 0;
 
-    size_t pos = linenum_to_charpos(buffer, start_logical_line);
+    size_t pos = line_start_for_line(buffer, start_logical_line);
     int current_line = (int)start_logical_line;
     float x = 0;
 
@@ -1448,6 +1453,7 @@ float measure_line_max_font_height(Buffer *buffer, size_t line_start,
 }
 
 void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
+    TRACE_SCOPE(TRACE_BUFFER_DRAW);
     Face *default_face = get_face(FACE_DEFAULT);
     Font *default_font = default_face ? get_face_font(default_face) : NULL;
     if (!default_font) return;
@@ -1458,6 +1464,9 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                                                    selected_frame->right_fringe_width));
     size_t buf_len = rope_char_length(buffer->rope);
 
+    TraceScope _cfg_scope = { TRACE_SCONFIG, false };
+    if (trace_enabled) _cfg_scope.active = trace_push(TRACE_SCONFIG);
+
     SCM truncate_lines_val = buffer_local_value(g_sym.truncate_lines, buffer);
     bool truncate_lines    = scm_is_true(truncate_lines_val);
 
@@ -1465,15 +1474,17 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
     int   tab_width       = scm_to_int(tab_width_val);
     float tab_pixel_width = tab_width * selected_frame->column_width;
 
-    bool stretch_cursor         = scm_get_bool("stretch-cursor", false);
-    bool blink_cursor_mode      = scm_get_bool("blink-cursor-mode", true);
-    bool cursor_in_non_selected = scm_get_bool("cursor-in-non-selected-windows", true);
-    bool transient_mark_mode    = scm_get_bool("transient-mark-mode", false);
-    bool visible_mark_mode      = scm_get_bool("visible-mark-mode", false);
-    bool crystal_point_mode     = scm_get_bool("crystal-point-mode", false);
-    size_t blink_cursor_blinks   = scm_get_size_t("blink-cursor-blinks", 0);
-    float  blink_cursor_interval = scm_get_float("blink-cursor-interval", 0.1f);
-    float  blink_cursor_delay    = scm_get_float("blink-cursor-delay", 0.1f);
+    if (_cfg_scope.active) trace_scope_exit(&_cfg_scope);
+
+    bool   stretch_cursor         = g_cd.stretch_cursor;
+    bool   blink_cursor_mode      = g_cd.blink_cursor_mode;
+    bool   cursor_in_non_selected = g_cd.cursor_in_non_selected;
+    bool   transient_mark_mode    = g_cd.transient_mark_mode;
+    bool   visible_mark_mode      = g_cd.visible_mark_mode;
+    bool   crystal_point_mode     = g_cd.crystal_point_mode;
+    size_t blink_cursor_blinks    = g_cd.blink_cursor_blinks;
+    float  blink_cursor_interval  = g_cd.blink_cursor_interval;
+    float  blink_cursor_delay     = g_cd.blink_cursor_delay;
 
     float window_bottom = win->y + (win->is_minibuffer ? 0 : line_height);
     float window_top    = win->y + win->height;
@@ -1553,11 +1564,17 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
     size_t face_run_end;
     int current_face_id = get_face_id_and_next_change(buffer, i, buf_len, &face_run_end);
 
+    /* Face and font are constant for the whole face run, so resolve them once
+     * per run rather than per character: get_face_font() otherwise walks the
+     * font registry (a strcmp per entry) for every character drawn. */
+    Face *face      = face_for_id(current_face_id, default_face);
+    Font *char_font = get_face_font(face);
+    if (!char_font) char_font = default_font;
+
     SCM    current_display_prop = get_text_property(buffer, i, g_sym.display);
     size_t display_run_end      = next_single_property_change(buffer, i, g_sym.display);
 
     size_t next_run_end = face_run_end < display_run_end ? face_run_end : display_run_end;
-    int    prev_face_id = current_face_id;
 
     rope_iter_t iter;
     rope_iter_init(&iter, buffer->rope, start_pos);
@@ -1566,19 +1583,18 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
     while (rope_iter_next_char(&iter, &ch)) {
 
         if (i >= next_run_end) {
-            if (i >= face_run_end)
+            if (i >= face_run_end) {
                 current_face_id = get_face_id_and_next_change(buffer, i, buf_len, &face_run_end);
+                face      = face_for_id(current_face_id, default_face);
+                char_font = get_face_font(face);
+                if (!char_font) char_font = default_font;
+            }
             if (i >= display_run_end) {
                 current_display_prop = get_text_property(buffer, i, g_sym.display);
                 display_run_end      = next_single_property_change(buffer, i, g_sym.display);
             }
             next_run_end = face_run_end < display_run_end ? face_run_end : display_run_end;
         }
-
-        Face *face = (current_face_id == FACE_DEFAULT) ? default_face : get_face(current_face_id);
-        if (!face) face = default_face;
-        Font *char_font = get_face_font(face);
-        if (!char_font) char_font = default_font;
 
         float font_height = char_font->ascent + char_font->descent;
 
@@ -1632,9 +1648,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
 
         if (y < window_bottom - current_line_height) break;
 
-        // ══════════════════════════════════════════════════════════════════════
         // NEWLINE
-        // ══════════════════════════════════════════════════════════════════════
         if (ch == '\n') {
             if (has_bg_span) {
                 draw_background_span(bg_span_start_x, bg_span_y, bg_span_width,
@@ -1645,7 +1659,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                 if (in_region && region_extend && region_face) {
                     float ext_width = max_x - x;
                     if (ext_width > 0)
-                        draw_background_span(x, y - current_line_height + (default_font->descent * 3.4f),
+                        draw_background_span(x, y - current_line_height + (default_font->descent * 3.4f) - 3.0f,
                                              ext_width, current_line_height, region_face->bg);
                 } else {
                     draw_face_extension(x, y, max_x, face, char_font,
@@ -1702,12 +1716,9 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                 cursor_height = line_max_font_height;
                 cursor_color  = get_face(FACE_CURSOR)->bg;
                 cursor_found  = true;
+                if (should_draw_filled && buffer->cursor.visible)
+                    quad2D((vec2){cursor_x, cursor_y}, (vec2){cursor_width, cursor_height}, cursor_color);
             }
-
-
-
-
-
 
             if (at_mark && y >= window_bottom && y <= window_top) {
                 float      mx = face->box ? x + box_line_thickness : x;
@@ -1783,7 +1794,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                     i += 2; continue;
                 }
                 if (x + char_width < start_x) {
-                    prev_face_id = current_face_id; x += char_width; i++; continue;
+                    x += char_width; i++; continue;
                 }
             } else {
                 if (x + char_width > max_x) {
@@ -1888,6 +1899,8 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
             if (at_cursor) {
                 cursor_x = draw_x;
                 cursor_y = draw_y - char_font->descent * 2;
+                if (should_draw_filled && buffer->cursor.visible)
+                    quad2D((vec2){cursor_x, cursor_y}, (vec2){cursor_width, cursor_height}, cursor_color);
             }
 
 
@@ -1912,12 +1925,9 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                         bg_h = font_height;
                         bg_w = char_width;
                     }
-                    // For region, always fill the full line height so the highlight
-                    // is uniform regardless of per-character font size (Emacs behavior)
                     if (in_region) {
-                        bg_y = base_y - line_max_font_height + (default_font->descent * 3.4);
+                        bg_y = base_y - line_max_font_height + (default_font->descent * 3.4) - 3.0f;
                         bg_h = line_max_font_height;
-
                         bg_w = char_width;
                     }
                     if (has_bg_span && color_equals(bg_color, bg_span_color) &&
@@ -1932,6 +1942,11 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                         bg_span_width   = bg_w; bg_span_height = bg_h;
                         bg_span_color   = bg_color; has_bg_span = true;
                     }
+                    // Flush immediately so the background quad is submitted
+                    // before the glyph draw below — backgrounds must precede text.
+                    draw_background_span(bg_span_start_x, bg_span_y, bg_span_width,
+                                         bg_span_height, bg_span_color);
+                    has_bg_span = false;
                 } else if (has_bg_span) {
                     draw_background_span(bg_span_start_x, bg_span_y, bg_span_width,
                                          bg_span_height, bg_span_color);
@@ -2064,7 +2079,6 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                 last_drawn_bg    = bg_color; last_face_had_box = face->box;
             }
         }
-        prev_face_id = current_face_id;
         i++;
     }
 
@@ -2106,6 +2120,8 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
         cursor_height = line_max_font_height;
         cursor_color  = get_face(FACE_CURSOR)->bg;
         cursor_found  = true;
+        if (should_draw_filled && buffer->cursor.visible)
+            quad2D((vec2){cursor_x, cursor_y}, (vec2){cursor_width, cursor_height}, cursor_color);
     }
 
     buffer->cursor.x = cursor_x;
@@ -2122,10 +2138,6 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                 buffer->cursor.last_blink = now;
                 if (buffer->cursor.visible) buffer->cursor.blink_count++;
             }
-            if (buffer->cursor.visible)
-                quad2D((vec2){cursor_x, cursor_y}, (vec2){cursor_width, cursor_height}, cursor_color);
-        } else {
-            quad2D((vec2){cursor_x, cursor_y}, (vec2){cursor_width, cursor_height}, cursor_color);
         }
     } else {
         if (is_selected) { buffer->cursor.visible = true; buffer->cursor.blink_count = 0; }

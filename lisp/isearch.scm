@@ -15,18 +15,16 @@
 
 ;;; State
 
-
-(defvar-local isearch-mode nil "Non-nil when isearch-mode is active in this buffer.")
-(defvar isearch-string "" "The current incremental search string.")
-(defvar isearch-forward? t "Non-nil means searching forward.")
-(defvar isearch-origin 0 "Buffer position where the search started.")
-(defvar isearch-current-match nil "Start position of current match, or nil.")
-(defvar isearch-success? t "Non-nil means the last search succeeded.")
-(defvar isearch-wrapped? nil "Non-nil means the search has wrapped around.")
-(defvar isearch-wrap-count 0 "Number of times search has wrapped.")
-(defvar isearch-overlay-start nil "Start of current match highlight.")
-(defvar isearch-overlay-end nil "End of current match highlight.")
-(defvar isearch-match-length 0 "Length of the last successful match prefix.")
+(defvar isearch-string         ""   "The current incremental search string.")
+(defvar isearch-forward?       t    "Non-nil means searching forward.")
+(defvar isearch-origin         0    "Buffer position where the search started.")
+(defvar isearch-current-match  nil  "Start position of current match, or nil.")
+(defvar isearch-success?       t    "Non-nil means the last search succeeded.")
+(defvar isearch-wrapped?       nil  "Non-nil means the search has wrapped around.")
+(defvar isearch-wrap-count     0    "Number of times search has wrapped.")
+(defvar isearch-overlay-start  nil  "Start of current match highlight.")
+(defvar isearch-overlay-end    nil  "End of current match highlight.")
+(defvar isearch-match-length   0    "Length of the last successful match prefix.")
 
 (defvar isearch-lazy-highlight-overlays '()
  "List of (start . end) ranges highlighted with lazy-highlight.")
@@ -246,10 +244,6 @@
 
 ;;; Entry / exit
 
-(defun isearch-mode (arg)
-  "Minor mode for incremental search."
-  (minor-mode-toggle 'isearch-mode arg nil))
-
 (defun isearch-start (forward?)
   "Initialise state and activate isearch-mode."
   (setq isearch-string        "")
@@ -335,6 +329,11 @@
 
 (define isearch-mode-map (make-sparse-keymap))
 
+(define-minor-mode isearch-mode
+  "Minor mode for incremental search."
+  :lighter " Isearch"
+  :keymap isearch-mode-map)
+
 (let loop ((code 32))
   (when (<= code 126)
     (define-key isearch-mode-map (string (integer->char code)) isearch-printing-char)
@@ -353,17 +352,6 @@
 (define-key isearch-mode-map "BS"          isearch-delete-char)
 (define-key isearch-mode-map "<backspace>" isearch-delete-char)
 ;; (define-key isearch-mode-map "C-h"         isearch-delete-char)
-
-;;; Minor mode registration
-
-(register-minor-mode
- 'isearch-mode
- (make-minor-mode-info
-  " Isearch"
-  isearch-mode-map
-  nil
-  nil
-  nil))
 
 ;;; Global entry points
 

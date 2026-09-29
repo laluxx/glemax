@@ -6,8 +6,10 @@
 #include "frame.h"
 #include "faces.h"
 #include "lisp.h"
+#include "glemax.h"
 #include <string.h>
 #include <ctype.h>
+#include <stdio.h>
 
 // Global completion state
 static SCM completion_collection = SCM_BOOL_F;
@@ -205,7 +207,7 @@ static void clear_original_input(SCM caller_func) {
     }
 }
 
-void minibuffer_previous_history_element(int n) {
+static void minibuffer_previous_history_element(int n) {
     if (!selected_frame->wm.minibuffer_active || !active_history_state) {
         message("Not in minibuffer");
         return;
@@ -285,7 +287,7 @@ void minibuffer_previous_history_element(int n) {
     free(history_value);
 }
 
-void minibuffer_next_history_element(int n) {
+static void minibuffer_next_history_element(int n) {
     if (!selected_frame->wm.minibuffer_active || !active_history_state) {
         message("Not in minibuffer");
         return;
@@ -498,7 +500,7 @@ char *get_minibuffer_contents() {
 // Helper: check if string starts with prefix (case-insensitive)
 static bool string_prefix_p(const char *str, const char *prefix) {
     while (*prefix) {
-        if (tolower(*str) != tolower(*prefix)) {
+        if (tolower((unsigned char)*str) != tolower((unsigned char)*prefix)) {
             return false;
         }
         str++;
@@ -518,20 +520,7 @@ static bool partial_completion_match(const char *pattern, const char *candidate)
         return false;
     }
 
-    // Check if pattern is a prefix of candidate (case-insensitive)
-    const char *p = pattern;
-    const char *c = candidate;
-
-    while (*p != '\0' && *c != '\0') {
-        if (tolower((unsigned char)*p) != tolower((unsigned char)*c)) {
-            return false;
-        }
-        p++;
-        c++;
-    }
-
-    // Pattern must be fully consumed
-    return (*p == '\0');
+    return string_prefix_p(candidate, pattern);
 }
 
 static SCM try_completion_internal(const char *string, SCM collection) {
@@ -663,6 +652,7 @@ static size_t common_prefix_length(const char *s1, const char *s2) {
 }
 
 static void display_completions(SCM completions, const char *input) {
+    (void)input;
     Buffer *completions_buf = get_buffer("*Completions*");
     if (!completions_buf) {
         completions_buf = buffer_create("*Completions*");
@@ -900,9 +890,8 @@ static void display_completions(SCM completions, const char *input) {
 
     // Display window
 
-    Window *leaves[256];
-    int window_count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &window_count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int window_count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
 
     Window *existing = NULL;
     for (int i = 0; i < window_count; i++) {
@@ -949,9 +938,8 @@ static void close_completion_window() {
     Buffer *completions_buf = get_buffer("*Completions*");
     if (!completions_buf) return;
 
-    Window *leaves[256];
-    int window_count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &window_count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int window_count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
 
     Window *completions_win = NULL;
     for (int i = 0; i < window_count; i++) {
@@ -1248,6 +1236,7 @@ void recursive_edit(void) {
     while (!minibuffer_exit_requested && !windowShouldClose()) {
         beginFrame();
         clear_background(face_cache->faces[FACE_DEFAULT]->bg);
+        refresh_draw_config();   // this loop bypasses main.c's frame body
         wm_draw(&selected_frame->wm);
         endFrame();
     }
@@ -1259,9 +1248,54 @@ void exit_recursive_edit(void) {
 }
 
 
+// Batch mode has no minibuffer UI.  Emacs echoes the prompt to stdout and
+// reads one line from stdin; EOF on stdin signals end-of-file, exactly as
+// Emacs --batch does.  Same history bookkeeping as the interactive path.
+static char *batch_read_from_stdin(const char *prompt,
+                                   const char *initial_contents,
+                                   SCM hist) {
+    (void)initial_contents;  // no editing UI to prefill
+
+    SCM history_symbol;
+    bool record_history = true;
+    if (SCM_UNBNDP(hist) || scm_is_false(hist)) {
+        history_symbol = scm_from_locale_symbol("minibuffer-history");
+    } else if (scm_is_eq(hist, SCM_BOOL_T)) {
+        history_symbol = scm_from_locale_symbol("minibuffer-history-no-record");
+        record_history = false;
+    } else if (scm_is_symbol(hist)) {
+        history_symbol = hist;
+    } else {
+        history_symbol = scm_from_locale_symbol("minibuffer-history");
+    }
+    get_history_variable(history_symbol);
+
+    if (prompt && *prompt) {
+        fputs(prompt, stdout);
+        fflush(stdout);
+    }
+
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n = getline(&line, &cap, stdin);
+    if (n < 0) {
+        free(line);
+        scm_error(scm_from_utf8_symbol("end-of-file"), "read-from-minibuffer",
+                  "Error reading from stdin", SCM_EOL, SCM_BOOL_F);
+    }
+    if (n > 0 && line[n - 1] == '\n') line[--n] = '\0';
+    if (n > 0 && line[n - 1] == '\r') line[--n] = '\0';
+
+    if (record_history && *line) add_to_history(history_symbol, line);
+    return line;
+}
+
 char *read_from_minibuffer_internal(const char *prompt,
                                     const char *initial_contents,
                                     SCM hist) {
+    if (batch_mode)
+        return batch_read_from_stdin(prompt, initial_contents, hist);
+
     SCM history_symbol;
     bool record_history = true;
 
@@ -1566,9 +1600,10 @@ static char* expand_tilde(const char *path) {
     } else {
         // ~username/...
         const char *slash = strchr(path, '/');
-        size_t username_len = slash ? (slash - path - 1) : strlen(path + 1);
+        size_t username_len = slash ? (size_t)(slash - path - 1) : strlen(path + 1);
         char username[256];
-        strncpy(username, path + 1, username_len);
+        if (username_len >= sizeof(username)) username_len = sizeof(username) - 1;
+        memcpy(username, path + 1, username_len);
         username[username_len] = '\0';
 
         struct passwd *pw = getpwnam(username);
@@ -1580,166 +1615,13 @@ static char* expand_tilde(const char *path) {
     }
 
     char *result = malloc(strlen(home) + strlen(rest) + 1);
-    sprintf(result, "%s%s", home, rest);
+    snprintf(result, strlen(home) + strlen(rest) + 1, "%s%s", home, rest);
     return result;
-}
-
-// Helper to abbreviate home directory to ~
-static char* abbreviate_home(const char *path) {
-    const char *home = getenv("HOME");
-    if (!home) {
-        struct passwd *pw = getpwuid(getuid());
-        home = pw ? pw->pw_dir : NULL;
-    }
-
-    if (!home) {
-        return strdup(path);
-    }
-
-    size_t home_len = strlen(home);
-    if (strncmp(path, home, home_len) == 0 &&
-        (path[home_len] == '/' || path[home_len] == '\0')) {
-        // Path starts with home directory
-        char *result = malloc(strlen(path) - home_len + 2);
-        sprintf(result, "~%s", path + home_len);
-        return result;
-    }
-
-    return strdup(path);
 }
 
 #include <dirent.h>
 
-static SCM build_file_completions(const char *typed_path) {
-    // Split into directory part and prefix to match against.
-    // "~/src/gl"  -> dir_part="~/src/"  prefix="gl"
-    // "~/src/"    -> dir_part="~/src/"  prefix=""
-    // "foo"       -> dir_part=""        prefix="foo"
-    char dir_part[PATH_MAX] = "";
-    char prefix[PATH_MAX]   = "";
-
-    const char *last_slash = strrchr(typed_path, '/');
-    if (last_slash) {
-        size_t dir_len = last_slash - typed_path + 1;
-        strncpy(dir_part, typed_path, dir_len);
-        dir_part[dir_len] = '\0';
-        strncpy(prefix, last_slash + 1, PATH_MAX - 1);
-    } else {
-        strncpy(prefix, typed_path, PATH_MAX - 1);
-    }
-
-    // Expand dir_part to a real path we can opendir()
-    char *expanded = expand_tilde(*dir_part ? dir_part : ".");
-    char abs_dir[PATH_MAX];
-    if (realpath(expanded, abs_dir) == NULL)
-        strncpy(abs_dir, expanded, PATH_MAX - 1);
-    free(expanded);
-
-    DIR *d = opendir(abs_dir);
-    if (!d) return SCM_EOL;
-
-    // Four buckets matching Emacs ordering:
-    //   0: "../"
-    //   1: "./"
-    //   2: hidden entries (start with '.' but not "." or "..")
-    //   3: normal entries
-    typedef struct Entry { char name[PATH_MAX + 1]; struct Entry *next; } Entry;
-    Entry *buckets[4] = {NULL, NULL, NULL, NULL};
-    int    counts[4]  = {0,    0,    0,    0};
-
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        const char *e = de->d_name;
-
-        // Build the display name: directories get a trailing '/'
-        char display[PATH_MAX + 2];
-        bool is_dotdot = (strcmp(e, "..") == 0);
-        bool is_dot    = (strcmp(e, ".")  == 0);
-
-        if (is_dot || is_dotdot) {
-            snprintf(display, sizeof(display), "%s/", e);
-        } else {
-            char full[PATH_MAX];
-            snprintf(full, sizeof(full), "%s/%s", abs_dir, e);
-            struct stat st;
-            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode))
-                snprintf(display, sizeof(display), "%s/", e);
-            else
-                snprintf(display, sizeof(display), "%s", e);
-        }
-
-        // Filter by prefix
-        if (!string_prefix_p(display, prefix))
-            continue;
-
-        // Assign bucket
-        int b;
-        if (is_dotdot)            b = 0;
-        else if (is_dot)          b = 1;
-        else if (e[0] == '.')     b = 2;
-        else                      b = 3;
-
-        Entry *entry = malloc(sizeof(Entry));
-        strncpy(entry->name, display, PATH_MAX);
-        entry->next  = buckets[b];
-        buckets[b]   = entry;
-        counts[b]++;
-    }
-    closedir(d);
-
-    // Sort each bucket alphabetically
-    for (int b = 0; b < 4; b++) {
-        if (counts[b] < 2) continue;
-
-        char **arr = malloc(counts[b] * sizeof(char *));
-        Entry *cur = buckets[b];
-        for (int i = 0; i < counts[b]; i++, cur = cur->next)
-            arr[i] = cur->name;
-
-        for (int i = 1; i < counts[b]; i++) {
-            char *key = arr[i];
-            int   j   = i - 1;
-            while (j >= 0 && strcmp(arr[j], key) > 0) {
-                arr[j+1] = arr[j];
-                j--;
-            }
-            arr[j+1] = key;
-        }
-
-        cur = buckets[b];
-        for (int i = 0; i < counts[b]; i++, cur = cur->next)
-            cur->name[0] = '\0',
-            strncpy(cur->name, arr[i], PATH_MAX);
-        free(arr);
-    }
-
-    // Build SCM list — bare names only, no dir_part prefix
-    SCM result = SCM_EOL;
-    // Walk buckets in reverse order so scm_cons builds the list forwards
-    for (int b = 3; b >= 0; b--) {
-        // Collect bucket into array for reverse-order consing
-        int cnt = counts[b];
-        if (cnt == 0) continue;
-        char **arr = malloc(cnt * sizeof(char *));
-        Entry *cur = buckets[b];
-        for (int i = 0; i < cnt; i++, cur = cur->next)
-            arr[i] = cur->name;
-
-        for (int i = cnt - 1; i >= 0; i--)
-            result = scm_cons(scm_from_locale_string(arr[i]), result);
-        free(arr);
-    }
-
-    // Free bucket lists
-    for (int b = 0; b < 4; b++) {
-        Entry *cur = buckets[b];
-        while (cur) { Entry *next = cur->next; free(cur); cur = next; }
-    }
-
-    return result;
-}
-
-Buffer *find_file(const char *filename) {
+static Buffer *find_file(const char *filename) {
     char *input = NULL;
     bool should_free_input = false;
 
@@ -1768,10 +1650,10 @@ Buffer *find_file(const char *filename) {
     } else {
         SCM dd_val = buffer_local_value(scm_from_locale_symbol("default-directory"),
                                         current_buffer);
-        const char *default_dir = scm_is_string(dd_val)
-                                  ? scm_to_locale_string(dd_val)
-                                  : "./";
+        char *dir_owned = scm_is_string(dd_val) ? scm_to_locale_string(dd_val) : NULL;
+        const char *default_dir = dir_owned ? dir_owned : "./";
         snprintf(full_path, PATH_MAX, "%s/%s", default_dir, expanded_input);
+        free(dir_owned);
     }
     free(expanded_input);
 
@@ -1812,12 +1694,16 @@ Buffer *find_file(const char *filename) {
 
     // Create a unique buffer name from the filename
     char *base_name = get_filename_from_path(absolute_path);
-    char *buffer_name = strdup(base_name);
+    if (!base_name) base_name = strdup(absolute_path);
+    char *buffer_name = base_name ? strdup(base_name) : NULL;
+    if (!buffer_name) { free(base_name); return NULL; }
     int suffix = 1;
     while (get_buffer(buffer_name)) {
         free(buffer_name);
-        buffer_name = malloc(strlen(base_name) + 20);
-        sprintf(buffer_name, "%s<%d>", base_name, suffix++);
+        size_t name_len = strlen(base_name) + 20;
+        buffer_name = malloc(name_len);
+        if (!buffer_name) { free(base_name); return NULL; }
+        snprintf(buffer_name, name_len, "%s<%d>", base_name, suffix++);
     }
 
     // Create the buffer
@@ -1951,7 +1837,6 @@ static size_t next_completion_position(Buffer *buf, size_t point, int n) {
     // Find where completions actually start (after help text)
     // Look for the line that says "N possible completion"
     size_t completions_start = 0;
-    bool found_count_line = false;
 
     for (size_t i = 0; i < len; i++) {
         char line[256];
@@ -1969,7 +1854,6 @@ static size_t next_completion_position(Buffer *buf, size_t point, int n) {
 
         // Check if this is the count line
         if (strstr(line, "possible completion") != NULL) {
-            found_count_line = true;
             // Skip to next line after the count line
             completions_start = i + line_len + 1;
 
@@ -2143,7 +2027,7 @@ static void insert_completion_into_minibuffer(const char *completion) {
     selected_frame->wm.minibuffer_window->point = mb->pt;
 }
 
-void minibuffer_next_completion(int n) {
+static void minibuffer_next_completion(int n) {
     // Get the *Completions* buffer
     Buffer *completions_buf = get_buffer("*Completions*");
     if (!completions_buf) {
@@ -2152,9 +2036,8 @@ void minibuffer_next_completion(int n) {
     }
 
     // Find the window showing completions
-    Window *leaves[256];
-    int window_count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &window_count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int window_count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
 
     Window *completions_window = NULL;
     for (int i = 0; i < window_count; i++) {
@@ -2197,11 +2080,11 @@ void minibuffer_next_completion(int n) {
     free(completion);
 }
 
-void minibuffer_previous_completion(int n) {
+static void minibuffer_previous_completion(int n) {
     minibuffer_next_completion(-n);
 }
 
-void minibuffer_choose_completion() {
+static void minibuffer_choose_completion() {
     // Get the *Completions* buffer
     Buffer *completions_buf = get_buffer("*Completions*");
     if (!completions_buf) {
@@ -2210,9 +2093,8 @@ void minibuffer_choose_completion() {
     }
 
     // Find the window showing completions
-    Window *leaves[256];
-    int window_count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &window_count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int window_count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
 
     Window *completions_window = NULL;
     for (int i = 0; i < window_count; i++) {

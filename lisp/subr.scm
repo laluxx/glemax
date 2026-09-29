@@ -74,21 +74,6 @@ Return the documentation property associated with `var'."
     ((_ name (args ... &rest rest-arg) body ...)
      (define (name args ... . rest-arg) body ...))))
 
-;; (define-syntax defun
-;;   (syntax-rules (&rest &optional)
-;;     ;; No special args
-;;     ((_ name (args ...) body ...)
-;;      (define (name args ...)
-;;        body ...))
-
-;;     ;; With &rest: (defun name (arg1 arg2 &rest rest-args) body ...)
-;;     ((_ name (args ... &rest rest-arg) body ...)
-;;      (define (name args ... . rest-arg)
-;;        body ...))
-
-;;     ;; TODO: &optional is more complex, would need a different approach
-;;     ))
-
 (define-syntax defvar
   (syntax-rules ()
     ((_ name)
@@ -175,9 +160,6 @@ one will be removed."
                        (delq function hook-val))))))
 
 
-;; (defvar ctl-x-map (make-sparse-keymap)
-;;   "Keymap for C-x prefix commands.")
-
 (defvar ctl-x-map (make-sparse-keymap)
   "Keymap for C-x prefix commands.")
 
@@ -186,3 +168,50 @@ one will be removed."
 
 (defvar ctl-x-5-map (make-sparse-keymap)
   "Keymap for C-x 5 prefix commands.")
+
+;;; Core buffer/region API — loaded in every mode, including --batch
+;;; (which runs without an init file).  Moved out of init.scm.
+
+(define prefix-arg 1)
+(define raw-prefix-arg #f)
+
+
+(define (point-min)
+  "Return the minimum permissible value of point in the current buffer.
+This is 0, unless narrowing is in effect."
+  0)
+
+(define (point-max)
+  "Return the maximum permissible value of point in the current buffer.
+This is (buffer-size), unless narrowing is in effect,
+in which case it is less."
+  (buffer-size))
+
+(define (bob?)
+  "Return #t if point is at beginning of buffer."
+  (= (point) (point-min)))
+
+(define (eob?)
+  "Return #t if point is at end of buffer."
+  (= (point) (point-max)))
+
+(define (bol?)
+  "Return #t if point is at beginning of line."
+  (= (point) (line-beginning-position)))
+
+(define (eol?)
+  "Return #t if point is at end of line.
+`End of a line' includes point being at the end of the buffer."
+  (= (point) (line-end-position)))
+
+(define (region-beginning)
+  "Return the integer value of point or mark, whichever is smaller."
+  (min (point) (mark)))
+
+(define (region-end)
+  "Return the integer value of point or mark, whichever is larger."
+  (max (point) (mark)))
+
+(define (region-active?)
+  "Return t if Transient Mark mode is enabled and the mark is active."
+  (mark-active?))

@@ -20,12 +20,20 @@ int clip_to_bounds(int lower, int num, int upper);
 
 void lisp_init();
 
+// Interpret every file in ./etc/themes (deftheme registrations).  Idempotent
+// and lazy: runs on the first load-theme call, not at startup.
+void preload_themes(void);
+extern bool glemax_themes_preloaded;
+
 void lisp_cleanup();
 void lisp_interrupt();
 
 void eval_last_sexp();
 void eval_region();
 void eval_buffer();
+
+// Evaluate a command-line expression and print its value (--eval support).
+void scm_eval_and_print(const char *expr);
 
 
 const char* scm_proc_name(SCM proc);
@@ -41,6 +49,12 @@ char* scm_get_string(const char *name, const char *default_value);
 
 SCM get_or_make_window_object(Window *win);
 SCM scm_setq_impl(SCM symbol, SCM value);
+
+/* Interned symbol, cached in the caller-provided static slot and GC-protected
+ * on first use. Replaces the repeated
+ *   static SCM s = 0; if (!s) { s = scm_from_utf8_symbol(..); scm_gc_protect_object(s); }
+ * pattern at hot call sites. */
+SCM scm_cached_symbol(SCM *slot, const char *name);
 
 /// Arg
 

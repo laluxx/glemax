@@ -1,0 +1,15 @@
+# Cases listed here are surveys, not assertions.
+#
+# A survey is expected to differ from Emacs: it exists to report the
+# current state of the port (which builtins are bound, whether positions
+# are 0- or 1-based).  Their diffs are printed but they do not fail the
+# run -- otherwise `make test` could never go green.
+#
+# A case should live here only while its divergence is understood.  When
+# a survey starts matching, the runner reports XPASS and asks for the
+# entry to be removed, so this file cannot quietly outlive its purpose.
+#
+# Anything NOT listed is an assertion: glemax must match Emacs exactly,
+# and any difference fails the run.  That is where new cases belong.
+api-present
+indexing

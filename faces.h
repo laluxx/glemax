@@ -152,6 +152,13 @@ Face *get_face(int id);
 // Never returns NULL as long as at least one font could be loaded.
 Font *get_face_font(Face *face);
 
+// Resolve a face id to its Face, falling back to `default_face` for an unknown
+// id. Hot render paths use this instead of open-coding the same two checks.
+static inline Face *face_for_id(int id, Face *default_face) {
+    Face *f = (id == FACE_DEFAULT) ? default_face : get_face(id);
+    return f ? f : default_face;
+}
+
 void  resolve_face_inheritance(void);
 Face *get_named_face(const char *name);
 int   face_id_from_name(const char *name);

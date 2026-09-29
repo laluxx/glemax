@@ -1,4 +1,5 @@
 #include "wm.h"
+#include "trace.h"
 #include "buffer.h"
 #include "frame.h"
 #include <stdlib.h>
@@ -10,6 +11,24 @@
 
 
 #define DEFAULT_SPLIT_RATIO 0.5f
+#define SPLIT_RATIO_MIN 0.1f
+#define SPLIT_RATIO_MAX 0.9f
+
+// Clamp a split ratio to the range the layout code is willing to render.
+// Written with negated comparisons so that NaN (which fails every ordinary
+// comparison) collapses to the minimum instead of poisoning the geometry.
+static float clamp_split_ratio(float r) {
+    if (!(r >= SPLIT_RATIO_MIN)) return SPLIT_RATIO_MIN;
+    if (r > SPLIT_RATIO_MAX) return SPLIT_RATIO_MAX;
+    return r;
+}
+
+// Fraction of `total` that `part` should occupy, clamped and safe to call
+// with a zero/degenerate total (returns the 50/50 default).
+static float part_ratio(float part, float total) {
+    if (!(total > 0.0f)) return DEFAULT_SPLIT_RATIO;
+    return clamp_split_ratio(part / total);
+}
 
 static bool debug_them_windows = false;
 
@@ -90,75 +109,64 @@ void wm_cleanup(WindowManager *wm) {
     wm->window_count = 0;
 }
 
-// Collect all leaf windows in left-to-right, top-to-bottom order
-// EXCLUDES minibuffer unless it's active
-void collect_leaf_windows(Window *win, Window **leaves, int *count) {
-    if (!win) return;
+// Collect all leaf windows in left-to-right, top-to-bottom order.
+// Never includes the minibuffer; see gather_leaf_windows() for that.
+int collect_leaf_windows(Window *win, Window **leaves, int max) {
+    if (!win || max <= 0) return 0;
 
     if (is_leaf_window(win)) {
-        leaves[(*count)++] = win;
-    } else {
-        collect_leaf_windows(win->left, leaves, count);
-        collect_leaf_windows(win->right, leaves, count);
+        leaves[0] = win;
+        return 1;
     }
+    int n = collect_leaf_windows(win->left, leaves, max);
+    if (n < max) n += collect_leaf_windows(win->right, leaves + n, max - n);
+    return n;
+}
+
+// Same as collect_leaf_windows() on the selected frame's root, plus the
+// minibuffer when it is active.
+static int gather_leaf_windows(Window **leaves, int max) {
+    if (!selected_frame || !selected_frame->wm.root) return 0;
+    int count = collect_leaf_windows(selected_frame->wm.root, leaves, max);
+    if (selected_frame->wm.minibuffer_active &&
+        selected_frame->wm.minibuffer_window && count < max)
+        leaves[count++] = selected_frame->wm.minibuffer_window;
+    return count;
 }
 
 int count_windows() {
     if (!selected_frame->wm.root) return 0;
 
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
-    return count;
+    Window *leaves[MAX_LEAF_WINDOWS];
+    return collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
 }
 
-
-Window* next_window(Window *current) {
+// Step `delta` leaves around the cycle; delta may be negative.
+static Window* cycle_window(Window *current, int delta) {
     if (!current || !selected_frame->wm.root) return NULL;
 
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
-
-    // If minibuffer is active, include it at the end
-    if (selected_frame->wm.minibuffer_active && selected_frame->wm.minibuffer_window) {
-        leaves[count++] = selected_frame->wm.minibuffer_window;
-    }
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = gather_leaf_windows(leaves, MAX_LEAF_WINDOWS);
 
     if (count <= 1) return current;
 
     // Find current window in the list
     for (int i = 0; i < count; i++) {
         if (leaves[i] == current) {
-            return leaves[(i + 1) % count];  // Wrap
+            int next = (i + delta) % count;
+            return leaves[next < 0 ? next + count : next];  // Wrap
         }
     }
 
     return leaves[0];  // Fallback
+}
+
+Window* next_window(Window *current) {
+    return cycle_window(current, 1);
 }
 
 Window* previous_window(Window *current) {
-    if (!current || !selected_frame->wm.root) return NULL;
-
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
-
-    // If minibuffer is active, include it at the end
-    if (selected_frame->wm.minibuffer_active && selected_frame->wm.minibuffer_window) {
-        leaves[count++] = selected_frame->wm.minibuffer_window;
-    }
-
-    if (count <= 1) return current;
-
-    // Find current window in the list
-    for (int i = 0; i < count; i++) {
-        if (leaves[i] == current) {
-            return leaves[(i - 1 + count) % count];  // Wrap
-        }
-    }
-
-    return leaves[0];  // Fallback
+    return cycle_window(current, -1);
 }
 
 void other_window() {
@@ -168,16 +176,14 @@ void other_window() {
     Window *target = selected_frame->wm.selected;
 
     int arg = get_prefix_arg();
-    int count = abs(arg);
+    // An absent prefix reads back as 0, which used to walk zero windows and
+    // always report "No other window to select". Treat 0 as a single forward
+    // step; an explicit N still walks N windows in that direction.
+    int count = arg == 0 ? 1 : abs(arg);
+    bool forward = arg >= 0;
 
-    if (arg > 0) {
-        for (int i = 0; i < count; i++) {
-            target = next_window(target);
-        }
-    } else {
-        for (int i = 0; i < count; i++) {
-            target = previous_window(target);
-        }
+    for (int i = 0; i < count; i++) {
+        target = forward ? next_window(target) : previous_window(target);
     }
 
     if (target == original) {
@@ -196,6 +202,12 @@ void other_window() {
     }
 
     if (debug_them_windows) debug_print_windows();
+}
+
+static int count_window_nodes(Window *win) {
+    if (!win) return 0;
+    if (is_leaf_window(win)) return 1;
+    return 1 + count_window_nodes(win->left) + count_window_nodes(win->right);
 }
 
 static void save_window_recursive(Window *win, WindowSnapshot *snapshots, int *count, int my_index) {
@@ -229,8 +241,12 @@ static void save_window_recursive(Window *win, WindowSnapshot *snapshots, int *c
 WindowConfiguration save_window_configuration() {
     WindowConfiguration config = {0};
 
-    // Allocate space for maximum possible windows (should be enough)
-    config.windows = (WindowSnapshot*)calloc(32, sizeof(WindowSnapshot));
+    // Size the snapshot array to the actual tree: a split window contributes
+    // three nodes, so a fixed-size array can overflow on deep trees.
+    int needed = count_window_nodes(selected_frame->wm.root);
+    if (needed < 1) needed = 1;
+    config.windows = (WindowSnapshot*)calloc((size_t)needed, sizeof(WindowSnapshot));
+    if (!config.windows) return config;
     config.count = 1;  // Start with root at index 0
     config.root_index = 0;
 
@@ -286,9 +302,8 @@ void restore_window_configuration(WindowConfiguration *config) {
     selected_frame->wm.root->height = config->root_height;
 
     // Find selected window
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
 
     selected_frame->wm.selected = NULL;
     for (int i = 0; i < count; i++) {
@@ -370,9 +385,8 @@ void wm_recalculate_layout() {
 }
 
 void debug_print_windows() {
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = gather_leaf_windows(leaves, MAX_LEAF_WINDOWS);
 
     printf("=== Window Order (count=%d) ===\n", count);
     for (int i = 0; i < count; i++) {
@@ -506,35 +520,18 @@ Window* split_root_window_below(int size) {
 
     // Calculate split ratio
     // In SPLIT_HORIZONTAL: left=top gets (1-ratio), right=bottom gets ratio
+    // A positive size is a line count; a negative size is a line count in
+    // "content-fit" mode. Either way the bottom pane gets |size| text lines
+    // plus one extra line so the modeline/last line isn't clipped.
     float split_ratio;
     float total_height = root->height;
 
     if (size == 0) {
-        split_ratio = 0.5f;  // 50/50
-    } else if (size > 0) {
-        // Positive: caller specifies exact line count; add 1 for the modeline
-        float bottom_height = ((float)size + 1.0f) * selected_frame->line_height;
-        split_ratio = bottom_height / total_height;
+        split_ratio = DEFAULT_SPLIT_RATIO;  // 50/50
     } else {
-        // Negative: content-fit mode — |size| is the exact pixel-counted line
-        // count; no modeline fudge because display_completions already counted
-        // real lines. We still add 1 line so the last line isn't clipped.
-        float bottom_height = ((float)(-size) + 1.0f) * selected_frame->line_height;
-        split_ratio = bottom_height / total_height;
+        float bottom_height = (fabsf((float)size) + 1.0f) * selected_frame->line_height;
+        split_ratio = part_ratio(bottom_height, total_height);
     }
-
-    /* if (size == 0) { */
-    /*     split_ratio = 0.5f;  // 50/50 */
-    /* } else { */
-    /*     // Bottom window gets 'size' lines PLUS modeline */
-    /*     // Size is the number of text lines, but window also needs space for modeline */
-    /*     float bottom_height = ((float)size + 1.0f) * selected_frame->line_height; */
-    /*     split_ratio = bottom_height / total_height; */
-    /* } */
-
-    // Clamp split ratio
-    if (split_ratio < 0.1f) split_ratio = 0.1f;
-    if (split_ratio > 0.9f) split_ratio = 0.9f;
 
     root->split_type = SPLIT_HORIZONTAL;
     root->left = top_wrapper;
@@ -580,10 +577,7 @@ void fit_window_to_buffer(Window *win) {
     if (!parent || parent->split_type != SPLIT_HORIZONTAL) return;
 
     float total_height = parent->height;
-    float split_ratio = desired_height / total_height;
-
-    if (split_ratio < 0.1f) split_ratio = 0.1f;
-    if (split_ratio > 0.9f) split_ratio = 0.9f;
+    float split_ratio = part_ratio(desired_height, total_height);
 
     // In SPLIT_HORIZONTAL: right=bottom gets split_ratio, left=top gets (1-split_ratio)
     // So if win is the TOP (left) child, we need to invert
@@ -669,8 +663,9 @@ Window* split_window_sensibly() {
     bool try_horizontal_first = false;  // horizontal = top/bottom
 
     if (scm_is_symbol(direction)) {
-        SCM horizontal_sym = scm_from_utf8_symbol("horizontal");
-        SCM longest_sym = scm_from_utf8_symbol("longest");
+        static SCM s_horizontal = 0, s_longest = 0;
+        SCM horizontal_sym = scm_cached_symbol(&s_horizontal, "horizontal");
+        SCM longest_sym    = scm_cached_symbol(&s_longest, "longest");
 
         if (scm_is_eq(direction, horizontal_sym)) {
             try_horizontal_first = true;  // Try top/bottom first
@@ -725,9 +720,8 @@ Window* display_buffer(Buffer *buffer) {
     if (!buffer) return NULL;
 
     // 1. If buffer is already displayed in a window, return that window
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
 
     for (int i = 0; i < count; i++) {
         if (leaves[i]->buffer == buffer) {
@@ -792,9 +786,8 @@ void delete_window() {
 
     Window *new_selected = is_leaf_window(sibling) ? sibling : NULL;
     if (!new_selected) {
-        Window *leaves[256];
-        int count = 0;
-        collect_leaf_windows(sibling, leaves, &count);
+        Window *leaves[MAX_LEAF_WINDOWS];
+        int count = collect_leaf_windows(sibling, leaves, MAX_LEAF_WINDOWS);
         if (count > 0) new_selected = leaves[0];
     }
 
@@ -880,9 +873,9 @@ void enlarge_window() {
     float delta = 0.1f;
 
     if (parent->left == selected_frame->wm.selected) {
-        parent->split_ratio = fminf(0.9f, parent->split_ratio + delta);
+        parent->split_ratio = clamp_split_ratio(parent->split_ratio + delta);
     } else {
-        parent->split_ratio = fmaxf(0.1f, parent->split_ratio - delta);
+        parent->split_ratio = clamp_split_ratio(parent->split_ratio - delta);
     }
 
     wm_recalculate_layout();
@@ -897,9 +890,9 @@ void shrink_window() {
     float delta = 0.1f;
 
     if (parent->left == selected_frame->wm.selected) {
-        parent->split_ratio = fmaxf(0.1f, parent->split_ratio - delta);
+        parent->split_ratio = clamp_split_ratio(parent->split_ratio - delta);
     } else {
-        parent->split_ratio = fminf(0.9f, parent->split_ratio + delta);
+        parent->split_ratio = clamp_split_ratio(parent->split_ratio + delta);
     }
 
     wm_recalculate_layout();
@@ -911,6 +904,7 @@ void shrink_window() {
 // TODO it doesn't draw the right edge of the box
 // when there is at least one vertical split
 static void draw_modeline(Window *win) {
+    TRACE_SCOPE(TRACE_MODE_LINE);
     if (!win) return;
 
     // TODO Use cached selected_frame->line_height...
@@ -961,7 +955,8 @@ static void draw_modeline(Window *win) {
     }
 
     // Get formatted mode-line text
-    char *mode_line_text = format_mode_line(win);
+    char *mode_line_text;
+    { TRACE_SCOPE(TRACE_MODELINE_FMT); mode_line_text = format_mode_line(win); }
 
     // Draw mode-line text with clipping
     float text_x = win->x;  // Start at window edge, not after fringe
@@ -1000,6 +995,7 @@ static void draw_modeline(Window *win) {
 }
 
 void update_window_scroll(Window *win) {
+    TRACE_SCOPE(TRACE_SCROLL);
     if (win->is_minibuffer) return;  // Don't scroll minibuffer
 
     Buffer *buffer = win->buffer;
@@ -1007,8 +1003,9 @@ void update_window_scroll(Window *win) {
     float line_height = font->ascent + font->descent;
 
     // Get truncate-lines buffer-local variable
-    SCM truncate_lines_sym = scm_from_utf8_symbol("truncate-lines");
-    SCM truncate_lines_val = buffer_local_value(truncate_lines_sym, buffer);
+    static SCM s_truncate_lines = 0;
+    SCM truncate_lines_val = buffer_local_value(
+        scm_cached_symbol(&s_truncate_lines, "truncate-lines"), buffer);
     bool truncate_lines = scm_is_true(truncate_lines_val);
 
     // Account for modeline at bottom (1 line high)
@@ -1104,9 +1101,8 @@ void update_window_scroll(Window *win) {
 }
 
 void update_windows_scroll() {
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
 
 
     // Update all leaf windows
@@ -1123,6 +1119,7 @@ void update_windows_scroll() {
 }
 
 static void draw_window(Window *win) {
+    TRACE_SCOPE(TRACE_WINDOW_DRAW);
     if (!win) return;
 
     if (is_leaf_window(win)) {
@@ -1167,8 +1164,9 @@ static void draw_dividers_recursive(Window *win) {
     draw_dividers_recursive(win->right);
 }
 
-void draw_window_dividers(WindowManager wm) {
-    draw_dividers_recursive(wm.root);
+static void draw_window_dividers(const WindowManager *wm) {
+    TRACE_SCOPE(TRACE_DIVIDERS);
+    draw_dividers_recursive(wm->root);
 }
 
 float calculate_minibuffer_height() {
@@ -1180,7 +1178,6 @@ float calculate_minibuffer_height() {
     // t (#t) = resize to fit text (can grow and shrink freely)
     // 'grow-only (default) = grow to fit, but never shrink (until closed/empty)
     SCM resize_var = scm_c_lookup("resize-mini-windows");
-    bool should_resize = true;
     bool grow_only = true;  // Default is 'grow-only
 
     if (!scm_is_false(resize_var)) {
@@ -1194,8 +1191,9 @@ float calculate_minibuffer_height() {
             grow_only = false;
         } else if (scm_is_symbol(resize_val)) {
             // Check if it's 'grow-only
-            SCM grow_only_symbol = scm_from_utf8_symbol("grow-only");
-            if (scm_is_true(scm_equal_p(resize_val, grow_only_symbol))) {
+            static SCM s_grow_only = 0;
+            if (scm_is_true(scm_equal_p(resize_val,
+                                        scm_cached_symbol(&s_grow_only, "grow-only")))) {
                 grow_only = true;
             }
         }
@@ -1220,27 +1218,36 @@ float calculate_minibuffer_height() {
 
     size_t buf_len = rope_char_length(buf->rope);
     float box_extra = 0.0f;  // extra pixels from box borders (top + bottom)
+    float default_char_width = selected_frame->column_width;
     size_t char_pos = 0;
+
+    // The face is constant over [char_pos, face_end), so only re-query it when
+    // leaving that range instead of once per character.
+    size_t face_end = 0;
+    Face  *face     = NULL;
 
     rope_iter_t iter;
     rope_iter_init(&iter, buf->rope, 0);
 
     uint32_t ch;
     while (rope_iter_next_char(&iter, &ch)) {
-        // Check face at this position for box
-        int fid = get_face_id_and_next_change(buf, char_pos, buf_len, &(size_t){0});
-        Face *face = get_face(fid);
-        if (face && face->box) {
-            float thickness = 1.0f;  // box_line_thickness
-            float candidate = thickness * 2.0f;
-            if (candidate > box_extra) box_extra = candidate;
+        if (char_pos >= face_end) {
+            size_t next_change = buf_len;
+            int fid = get_face_id_and_next_change(buf, char_pos, buf_len, &next_change);
+            face_end = next_change > char_pos ? next_change : char_pos + 1;
+            face = get_face(fid);
+            if (face && face->box) {
+                float thickness = 1.0f;  // box_line_thickness
+                float candidate = thickness * 2.0f;
+                if (candidate > box_extra) box_extra = candidate;
+            }
         }
 
         if (ch == '\n') {
             visual_line_count++;
             x = 0;
         } else {
-            float char_width = selected_frame->column_width;
+            float char_width = default_char_width;
             if (face) {
                 Font *font = get_face_font(face);
                 if (font) {
@@ -1346,6 +1353,7 @@ float calculate_minibuffer_height() {
 // TODO When minibuffer window height changes we should onliy
 // change the height of windows that touch the bottom of the frame
 void wm_draw(WindowManager *wm) {
+    TRACE_SCOPE(TRACE_WM_DRAW);
     // Calculate minibuffer height dynamically each frame
     float minibuffer_height = calculate_minibuffer_height();
 
@@ -1375,7 +1383,7 @@ void wm_draw(WindowManager *wm) {
     }
 
     draw_window(wm->root);
-    draw_window_dividers(*wm);
+    draw_window_dividers(wm);
     draw_window(wm->minibuffer_window);
 }
 
@@ -1617,6 +1625,10 @@ void scroll_up_command() {
 
     // Try to scroll
     float new_scroll = selected_frame->wm.selected->scrolly + (lines_to_scroll * line_height);
+
+    // A negative argument must not produce a negative scroll offset; the
+    // upward path already clamps at 0, so mirror that here.
+    if (new_scroll < 0.0f) new_scroll = 0.0f;
 
     // Check if we can scroll
     if (new_scroll > max_scroll) {
@@ -1996,7 +2008,6 @@ void move_to_window_line_top_bottom() {
 
     // Save current arg state
     int saved_arg = get_prefix_arg();
-    bool saved_raw_prefix = get_raw_prefix_arg();
     bool saved_manually_set = argument_manually_set;
 
     // Set appropriate arg for move_to_window_line based on cycle state
@@ -2068,6 +2079,8 @@ Window* window_at_pos(float x, float y) {
 
 size_t point_at_window_pos(Window *win, float click_x, float click_y) {
     Buffer *buffer = win->buffer;
+    static SCM s_display = 0;
+    SCM display_sym = scm_cached_symbol(&s_display, "display");
 
     // Get default face font
     Face *default_face = get_face(FACE_DEFAULT);
@@ -2078,13 +2091,15 @@ size_t point_at_window_pos(Window *win, float click_x, float click_y) {
     float max_x = win->width - (selected_frame->left_fringe_width + selected_frame->right_fringe_width);
 
     // Get truncate-lines setting
-    SCM truncate_lines_sym = scm_from_utf8_symbol("truncate-lines");
-    SCM truncate_lines_val = buffer_local_value(truncate_lines_sym, buffer);
+    static SCM s_truncate_lines = 0;
+    SCM truncate_lines_val = buffer_local_value(
+        scm_cached_symbol(&s_truncate_lines, "truncate-lines"), buffer);
     bool truncate_lines = scm_is_true(truncate_lines_val);
 
     // Get tab width from Scheme
-    SCM tab_width_sym = scm_from_utf8_symbol("tab-width");
-    SCM tab_width_val = buffer_local_value(tab_width_sym, buffer);
+    static SCM s_tab_width = 0;
+    SCM tab_width_val = buffer_local_value(
+        scm_cached_symbol(&s_tab_width, "tab-width"), buffer);
     int tab_width = scm_to_int(tab_width_val);
     float tab_pixel_width = tab_width * selected_frame->column_width;
 
@@ -2125,11 +2140,18 @@ size_t point_at_window_pos(Window *win, float click_x, float click_y) {
     while (rope_iter_next_char(&iter, &ch)) {
         // Get face and font for this character
         int face_id = get_text_property_face(buffer, i);
-        Face *face = (face_id == FACE_DEFAULT) ? default_face : get_face(face_id);
-        if (!face) face = default_face;
+        Face *face = face_for_id(face_id, default_face);
 
-        Font *char_font = get_face_font(face);
-        if (!char_font) char_font = default_font;
+        // Memoise the last (face_id -> font) resolution: face runs are long, so
+        // this turns a font-registry walk per character into one per run.
+        static int memo_face_id = -1;
+        static Font *memo_font  = NULL;
+        if (face_id != memo_face_id) {
+            memo_face_id = face_id;
+            memo_font    = get_face_font(face);
+            if (!memo_font) memo_font = default_font;
+        }
+        Font *char_font = memo_font;
 
         // Track maximum line height
         float font_height = char_font->ascent + char_font->descent;
@@ -2170,7 +2192,7 @@ size_t point_at_window_pos(Window *win, float click_x, float click_y) {
             float char_advance;
             if (ch == '\t') {
                 // Check for display property override (space :align-to N)
-                SCM display_prop = get_text_property(buffer, i, scm_from_utf8_symbol("display"));
+                SCM display_prop = get_text_property(buffer, i, display_sym);
                 if (scm_is_pair(display_prop) &&
                     scm_is_symbol(scm_car(display_prop))) {
                     char *head_str = scm_to_locale_string(scm_symbol_to_string(scm_car(display_prop)));
@@ -2323,9 +2345,8 @@ void mouse_set_point(Window *window, int x, int y) {
 Window* get_buffer_window(Buffer *buffer) {
     if (!buffer || !selected_frame->wm.root) return NULL;
 
-    Window *leaves[256];
-    int count = 0;
-    collect_leaf_windows(selected_frame->wm.root, leaves, &count);
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
 
     for (int i = 0; i < count; i++) {
         if (leaves[i]->buffer == buffer) {
@@ -2346,6 +2367,7 @@ Window* get_buffer_window(Buffer *buffer) {
 
 // Get minimum window width in pixels (columns + fringes)
 SCM scm_window_min_pixel_width(SCM window_obj) {
+    (void)window_obj;
     // Get window-min-width in columns
     size_t min_cols = scm_get_size_t("window-min-width", 9);
 
@@ -2362,6 +2384,7 @@ SCM scm_window_min_pixel_width(SCM window_obj) {
 
 // Get minimum window height in pixels (lines)
 SCM scm_window_min_pixel_height(SCM window_obj) {
+    (void)window_obj;
     // Get window-min-height in lines
     size_t min_lines = scm_get_size_t("window-min-height", 4);
 

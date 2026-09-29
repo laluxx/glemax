@@ -1,2 +1,5 @@
 *.o
 glemax
+glemax_asan
+*.d
+tests/monad-host
