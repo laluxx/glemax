@@ -1,10 +1,10 @@
 #include <libguile.h>
-#include <obsidian/context.h>
-#include <obsidian/font.h>
-#include <obsidian/input.h>
-#include <obsidian/obsidian.h>
-#include <obsidian/renderer.h>
-#include <obsidian/window.h>
+#include "context.h"
+#include "font.h"
+#include "input.h"
+#include "obsidian.h"
+#include "renderer.h"
+#include "window.h"
 #include <sys/select.h>
 #include <unistd.h>
 #include "buffer.h"
@@ -17,9 +17,15 @@
 #include "fringe.h"
 #include "glemax.h"
 #include "trace.h"
+#include "util.h"
 
 #define ROPE_IMPLEMENTATION
 #include "rope.h"
+
+// The frame whose OS window produced the current input event, if any.
+static Frame *event_frame(void) {
+    return frame_from_oswin(obs_current_event_window());
+}
 
 uint32_t sw = 500;
 uint32_t sh = 500;
@@ -156,16 +162,7 @@ static void after_keychord_hook(const char *notation, KeyChordBinding *binding) 
                           || is_scm_proc(binding->action.scheme_proc, "undo-only");
 
     // Run post-command-hook
-    SCM hook_var = scm_c_lookup("post-command-hook");
-    if (scm_is_true(hook_var)) {
-        SCM hook_list = scm_variable_ref(hook_var);
-        while (scm_is_pair(hook_list)) {
-            SCM fn = scm_car(hook_list);
-            if (scm_is_true(scm_procedure_p(fn)))
-                scm_call_0(fn);
-            hook_list = scm_cdr(hook_list);
-        }
-    }
+    run_scheme_hook("post-command-hook");
 }
 
 
@@ -258,15 +255,20 @@ static bool is_descendant_of(Window *node, Window *target) {
 static Window* find_horizontal_split_parent(Window *root, Window *target) {
     if (!root || is_leaf_window(root)) return NULL;
 
-    // Check if this is a horizontal split with target in left (top) subtree
+    // Search children first so nested C-x 2 layouts select the nearest
+    // horizontal ancestor. Checking root first would make a modeline in the
+    // top pane of an inner split resize the outer split below it.
+    Window *result = find_horizontal_split_parent(root->left, target);
+    if (result) return result;
+    result = find_horizontal_split_parent(root->right, target);
+    if (result) return result;
+
+    // This is the nearest matching parent only after no deeper split owns the
+    // target. The modeline is draggable only for a top/left child.
     if (root->split_type == SPLIT_HORIZONTAL && is_descendant_of(root->left, target)) {
         return root;
     }
-
-    // Recursively search in children
-    Window *result = find_horizontal_split_parent(root->left, target);
-    if (result) return result;
-    return find_horizontal_split_parent(root->right, target);
+    return NULL;
 }
 
 
@@ -399,11 +401,16 @@ static bool restore_divider_positions() {
 static void mouse_button_callback(int button, int action, int mods) {
     (void)mods;
     if (button == MOUSE_BUTTON_LEFT) {
+        GLFWwindow *ew = obs_window_glfw(obs_current_event_window());
+        Frame *ef = event_frame();
+        if (!ef) return;
+        if (ef != selected_frame) select_frame(ef);   // click-to-select frames
+
         double xpos, ypos;
-        getCursorPos(context.window, &xpos, &ypos);
+        getCursorPos(ew, &xpos, &ypos);
 
         float x = (float)xpos;
-        float y = (float)(context.swapChainExtent.height - ypos);
+        float y = (float)ef->height - (float)ypos;
 
         if (action == PRESS) {
             // Check if clicking on a vertical divider first (higher priority)
@@ -453,10 +460,7 @@ static void mouse_button_callback(int button, int action, int mods) {
 
             // Check if we clicked on minibuffer (bottom line of frame)
             if (!selected_frame->wm.minibuffer_active && y < line_height) {
-                SCM update_gcs_func = scm_c_lookup("view-echo-area-messages");
-                if (scm_is_true(scm_variable_bound_p(update_gcs_func))) {
-                    scm_call_0(scm_variable_ref(update_gcs_func));
-                }
+                call_scheme_procedure("view-echo-area-messages");
                 return;
             }
 
@@ -566,12 +570,16 @@ static void mouse_button_callback(int button, int action, int mods) {
 static void scroll_callback(double xoffset, double yoffset) {
     (void)xoffset;
     // Get mouse position
+    Frame *ef = event_frame();
+    if (!ef) return;
+    if (ef != selected_frame) select_frame(ef);
+
     double xpos, ypos;
-    getCursorPos(context.window, &xpos, &ypos);
+    getCursorPos(obs_window_glfw(obs_current_event_window()), &xpos, &ypos);
 
     // Convert to screen coordinates
     float x = (float)xpos;
-    float y = (float)(context.swapChainExtent.height - ypos);
+    float y = (float)ef->height - (float)ypos;
 
     // Find window at this position
     Window *scroll_window = window_at_pos(x, y);
@@ -669,8 +677,10 @@ static void cursor_pos_callback(double xpos, double ypos) {
         scm_c_define("pointer-visible", SCM_BOOL_T);
     }
 
+    Frame *ef = event_frame();
+    if (!ef) return;
     float x = (float)xpos;
-    float y = (float)(context.swapChainExtent.height - ypos);
+    float y = (float)ef->height - (float)ypos;
 
     // Handle divider dragging
     if (is_dragging_divider && dragging_divider_parent) {
@@ -828,31 +838,36 @@ static void cursor_pos_callback(double xpos, double ypos) {
 
 
 static void window_resize_callback(int width, int height) {
-    sw = width;
-    sh = height;
+    // Route to the frame whose OS window was resized (this may not be the
+    // selected frame).
+    Frame *f = event_frame();
+    if (!f) f = selected_frame;
 
-    selected_frame->height = height;
-    selected_frame->width = width;
+    f->height = height;
+    f->width = width;
 
-    // Calculate minibuffer height to properly size root window
-    float minibuffer_height = calculate_minibuffer_height();
+    // This callback belongs to one native window.  Its layout must not read
+    // selected_frame, which may be a different frame while events are
+    // drained.
+    float minibuffer_height = f->line_height;
 
-    selected_frame->wm.root->x = 0;
-    selected_frame->wm.root->y = minibuffer_height;
-    selected_frame->wm.root->width = width;
-    selected_frame->wm.root->height = height - minibuffer_height;
+    f->wm.root->x = 0;
+    f->wm.root->y = minibuffer_height;
+    f->wm.root->width = width;
+    f->wm.root->height = height - minibuffer_height;
 
-    selected_frame->wm.minibuffer_window->width = width;
-    selected_frame->wm.minibuffer_window->height = minibuffer_height;
+    f->wm.minibuffer_window->width = width;
+    f->wm.minibuffer_window->height = minibuffer_height;
 
     // Only recalculate if there are splits
-    if (!is_leaf_window(selected_frame->wm.root)) {
-        wm_recalculate_layout();
+    if (!is_leaf_window(f->wm.root)) {
+        recalculate_window_geometry(f->wm.root);
     }
 
     // We might make the modeline bump
     // into the cursor while resizing
-    update_windows_scroll();
+    if (f == selected_frame)
+        update_windows_scroll();
     bool inhibit_cursor_blink_on_frame_resize = scm_get_bool("inhibit-cursor-blink-on-frame-resize", true);
     if (inhibit_cursor_blink_on_frame_resize) reset_cursor_blink(current_buffer);
 
@@ -862,17 +877,25 @@ static void window_resize_callback(int width, int height) {
 }
 
 static void window_focus_callback(int focused) {
+    Frame *ef = event_frame();
+    if (!ef) ef = selected_frame;
+
     if (focused) {
-        selected_frame->focused = true;
+        ef->focused = true;
+        // Keyboard input follows OS focus: make the focused frame the
+        // selected one, like Emacs does.
+        if (ef != selected_frame) select_frame(ef);
     } else {
-        selected_frame->focused = false;
+        ef->focused = false;
     }
 }
 
 // NOTE This won’t work on Wayland (Future of Desktop btw)
 static void window_pos_callback(int xpos, int ypos) {
-    selected_frame->x = xpos;
-    selected_frame->y = ypos;
+    Frame *f = event_frame();
+    if (!f) f = selected_frame;
+    f->x = xpos;
+    f->y = ypos;
     printf("Frame position: %i %i\n", xpos, ypos);
 }
 
@@ -1035,20 +1058,12 @@ static SCM batch_error_handler(void *data, SCM key, SCM args) {
     (void)data;
     SCM printable = args;
 
-    // Guile reports Scheme `error' as (misc-error #f "~A" (args) #f) and C
-    // scm_error as (subr message fmt-args data): reduce both to the formatted
-    // message, wrapped as a one-element list like Emacs's (signal key args).
-    if (scm_is_pair(args) && scm_is_pair(scm_cdr(args)) &&
-        scm_is_string(scm_cadr(args)) && scm_is_pair(scm_cddr(args))) {
-        SCM msg   = scm_cadr(args);
-        SCM fargs = scm_is_pair(scm_cddr(args)) ? scm_caddr(args) : SCM_EOL;
-        SCM inner = scm_open_output_string();
-        if (scm_is_true(scm_null_p(fargs)) || scm_is_false(fargs))
-            scm_display(msg, inner);
-        else
-            scm_simple_format(inner, msg, fargs);
-        printable = scm_list_1(scm_get_output_string(inner));
-        scm_close_port(inner);
+    // Emacs prints the formatted message wrapped in a one-element list:
+    // Error: error ("boom").  Unrecognized throw shapes print the raw args.
+    char *msg = scm_error_message(args);
+    if (msg) {
+        printable = scm_list_1(scm_from_locale_string(msg));
+        free(msg);
     }
 
     SCM port = scm_open_output_string();
@@ -1114,36 +1129,16 @@ static SCM batch_ops_body(void *data) {
             break;
         }
         case OP_INSERT: {
-            FILE *f = fopen(op->arg, "rb");
-            if (!f)
+            size_t file_len = 0;
+            char *buf = read_entire_file(op->arg, &file_len);
+            if (!buf)
                 scm_error(scm_from_utf8_symbol("file-missing"), "insert",
                           "Opening input file: No such file or directory, ~a",
                           scm_list_1(scm_from_locale_string(op->arg)), SCM_BOOL_F);
-            fseek(f, 0, SEEK_END);
-            long size = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            if (size < 0) {
-                fclose(f);
-                scm_error(scm_from_utf8_symbol("file-missing"), "insert",
-                          "Opening input file: Cannot size, ~a",
-                          scm_list_1(scm_from_locale_string(op->arg)), SCM_BOOL_F);
-            }
-            char *buf = malloc((size_t)size + 1);
-            if (!buf) {
-                fclose(f);
-                scm_misc_error("insert", "Memory allocation failed", SCM_EOL);
-            }
-            size_t got = fread(buf, 1, (size_t)size, f);
-            fclose(f);
-            if ((long)got != size) {
-                free(buf);
-                scm_error(scm_from_utf8_symbol("file-missing"), "insert",
-                          "Opening input file: Read failed, ~a",
-                          scm_list_1(scm_from_locale_string(op->arg)), SCM_BOOL_F);
-            }
-            buf[got] = '\0';
+            char *text = buf;
+            buf[file_len] = '\0';  // read_entire_file already terminates
             scm_call_1(scm_variable_ref(scm_c_lookup("insert")),
-                       scm_from_locale_string(buf));
+                       scm_from_locale_string(text));
             free(buf);
             break;
         }
@@ -1177,20 +1172,7 @@ static SCM batch_ops_body(void *data) {
 }
 
 static void run_kill_glemax_hook(void) {
-    // Tolerate an unbound hook (nothing ever added one), unlike scm_c_lookup
-    // which throws.
-    SCM var = scm_module_variable(scm_current_module(),
-                                  scm_from_utf8_symbol("kill-glemax-hook"));
-    if (scm_is_false(var)) return;
-
-    SCM hook_val = scm_variable_ref(var);
-    while (scm_is_pair(hook_val)) {
-        SCM func = scm_car(hook_val);
-        if (scm_is_true(scm_procedure_p(func))) {
-            scm_call_0(func);
-        }
-        hook_val = scm_cdr(hook_val);
-    }
+    run_scheme_hook("kill-glemax-hook");
 }
 
 // The headless startup path: same editor state as the GUI — buffers, faces,
@@ -1287,6 +1269,77 @@ static int batch_main(void) {
     return should_quit ? batch_exit_code : 0;
 }
 
+bool glemax_render_frames_once(void) {
+    Frame *head = frame_ring_head();
+    if (!head) return false;
+
+    // Close requests are handled before recording another frame.  Delete at
+    // most one frame per tick because deletion mutates the ring we collected.
+    Frame *f = head;
+    do {
+        if (f->oswin && obs_window_should_close(f->oswin)) {
+            if (live_frame_count() <= 1) {
+                should_quit = true;
+                return false;
+            }
+            delete_frame(f);
+            return live_frame_count() > 0;
+        }
+        f = f->next_frame;
+    } while (f && f != head);
+
+    f = head;
+    do {
+        if (!f->oswin || obs_window_should_close(f->oswin)) {
+            f = f->next_frame;
+            continue;
+        }
+
+        Frame *saved_frame = selected_frame;
+        Buffer *saved_buf = current_buffer;
+        size_t saved_pt = current_buffer->pt;
+        ObsWindow *saved_oswin = saved_frame ? saved_frame->oswin : NULL;
+
+        selected_frame = f;
+        current_buffer = f->wm.selected->buffer;
+        current_buffer->pt = f->wm.selected->point;
+        obs_window_set_current(f->oswin);
+
+        if (f->message_expiry > 0.0 && getTime() > f->message_expiry) {
+            f->message_expiry = 0.0;
+            message("");
+        }
+
+        TRACE_SCOPE(TRACE_FRAME);
+        {
+            TRACE_SCOPE(TRACE_BEGIN_FRAME);
+            obs_begin_frame(f->oswin);
+        }
+        {
+            TRACE_SCOPE(TRACE_CLEAR_BG);
+            clear_background(face_cache->faces[FACE_DEFAULT]->bg);
+        }
+        {
+            TRACE_SCOPE(TRACE_REFRESH_CFG);
+            refresh_draw_config();
+        }
+        wm_draw(&selected_frame->wm);
+        {
+            TRACE_SCOPE(TRACE_END_FRAME);
+            obs_end_frame(f->oswin);
+        }
+        trace_frame_done();
+
+        f->wm.selected->point = current_buffer->pt;
+        selected_frame = saved_frame;
+        current_buffer = saved_buf;
+        current_buffer->pt = saved_pt;
+        obs_window_set_current(saved_oswin);
+        f = f->next_frame;
+    } while (f && f != head);
+    return true;
+}
+
 static void inner_main (void *data, int argc, char **argv) {
     (void)data;
     (void)argc;
@@ -1300,6 +1353,10 @@ static void inner_main (void *data, int argc, char **argv) {
     }
 
     trace_init();
+    // Glemax supplies the editor; Obsidian supplies the window and renderer.
+    // Set this before initWindow so the engine does not initialize its own
+    // editor assets, input handlers, or draw path.
+    obs_set_editor_enabled(false);
     initWindow(sw, sh, "Glemax");
     init_cursors();
     registerMouseButtonCallback(mouse_button_callback);
@@ -1319,13 +1376,14 @@ static void inner_main (void *data, int argc, char **argv) {
     Buffer *messages = buffer_create("*Messages*");
     (void)messages;
 
-    sh = context.swapChainExtent.height; // TODO move into
-    sw = context.swapChainExtent.width;  // Resize callback
+    sh = context.drawExtent.height;
+    sw = context.drawExtent.width;
     printf("sw: %u, sh: %u\n", sw, sh);
 
     // Create the one and only frame (for now)
     init_faces();
     selected_frame = create_frame(0, 0, 800, 600);
+    selected_frame->oswin = context.primary;
     wm_init(&selected_frame->wm, scratch_buffer, minibuf, 0, 0, sw, sh, selected_frame->line_height);
 
     fringe_init();
@@ -1349,59 +1407,30 @@ static void inner_main (void *data, int argc, char **argv) {
 
 
     bool resize_pixelwise = scm_get_bool("frame-resize-pixelwise", false);
-    if (!resize_pixelwise) {
-        setWindowResizeIncrements(selected_frame->column_width,
-                                  selected_frame->line_height,
-                                  selected_frame->left_fringe_width + selected_frame->right_fringe_width + selected_frame->column_width,
-                                  selected_frame->line_height);
+    if (!resize_pixelwise && selected_frame->oswin) {
+        obs_window_set_resize_increments(selected_frame->oswin,
+                                         selected_frame->column_width,
+                                         selected_frame->line_height,
+                                         selected_frame->left_fringe_width + selected_frame->right_fringe_width + selected_frame->column_width,
+                                         selected_frame->line_height);
     }
 
     // Timer tracking - call timer-event-handler periodically
     double last_timer_check = getTime();
 
-    while (!windowShouldClose() && !should_quit) {
-        // Clear timed messages
-        if (selected_frame->message_expiry > 0.0 &&
-            getTime() > selected_frame->message_expiry)
-            {selected_frame->message_expiry = 0.0; message("");}
+    while (!should_quit && live_frame_count() > 0) {
+        // GLFW queues input and window-management callbacks.  Drain that
+        // queue once per editor tick before observing close state or drawing;
+        // otherwise the application renders but appears completely frozen.
+        obs_poll_events();
 
-        TRACE_SCOPE(TRACE_FRAME);
-        {
-            TRACE_SCOPE(TRACE_BEGIN_FRAME);
-            beginFrame();
-        }
-        {
-            TRACE_SCOPE(TRACE_CLEAR_BG);
-            clear_background(face_cache->faces[FACE_DEFAULT]->bg);
-        }
-        {
-            TRACE_SCOPE(TRACE_REFRESH_CFG);
-            refresh_draw_config();   // once per frame — reads g_ul underline flags
-        }
-
-        /* fps(get_face_font(get_face(FACE_DEFAULT)), sw - 400, 200, face_cache->faces[FACE_ERROR]->fg); */
-        fps(get_face_font(get_face(FACE_DEFAULT)), sw - 400, 200, get_face(FACE_ERROR)->fg);
-
-        wm_draw(&selected_frame->wm);
-        {
-            TRACE_SCOPE(TRACE_END_FRAME);
-            endFrame();
-        }
-        trace_frame_done();
+        if (!glemax_render_frames_once()) break;
 
         // Process timers every second
         double now = getTime();
         if (now - last_timer_check >= 1.0) {
             last_timer_check = now;
-
-            // Call timer-event-handler if it exists
-            SCM timer_handler = scm_c_lookup("timer-event-handler");
-            if (scm_is_true(timer_handler)) {
-                SCM func = scm_variable_ref(timer_handler);
-                if (scm_is_true(scm_procedure_p(func))) {
-                    scm_call_0(func);
-                }
-            }
+            call_scheme_procedure("timer-event-handler");
         }
     }
 
@@ -1410,8 +1439,16 @@ static void inner_main (void *data, int argc, char **argv) {
 
     trace_report();
 
-    destroy_frame(selected_frame);
+    // Every frame tears down its own OS window; batch frames have none.
+    while (live_frame_count() > 0) {
+        Frame *f = frame_ring_head();
+        destroy_frame(f);
+    }
     destroy_all_buffers();
+    // Font atlases submit asynchronous uploads too.  Drain those submissions
+    // before free_faces destroys their VkImages; otherwise the later cleanup
+    // pump can submit command buffers that reference already-dead images.
+    texture_pool_wait_for_uploads(&context);
     free_faces();
     cleanup(&context);
 }

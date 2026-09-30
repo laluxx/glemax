@@ -7,9 +7,13 @@
 #include "faces.h"
 #include "lisp.h"
 #include "glemax.h"
+#include "textprop.h"
+#include "util.h"
+#include "window.h"
 #include <string.h>
 #include <ctype.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 // Global completion state
 static SCM completion_collection = SCM_BOOL_F;
@@ -25,6 +29,11 @@ bool frame_resized_since_last_complete = false;
 static int last_completion_column_count = 0;
 static int last_completion_count = 0;
 static size_t last_completion_max_len = 0;
+static bool completion_face_samples = false;
+
+void minibuffer_set_completion_face_samples(bool enabled) {
+    completion_face_samples = enabled;
+}
 
 #define DEFAULT_HISTORY_LENGTH 100
 
@@ -431,6 +440,7 @@ void deactivate_minibuffer() {
 
     // Force minibuffer to recalculate and reset to single line height
     selected_frame->wm.minibuffer_window->height = selected_frame->line_height;
+    selected_frame->wm.last_minibuffer_height = -1.0f;
     wm_recalculate_layout();
 
     selected_frame->wm.minibuffer_window->is_selected = false;
@@ -651,6 +661,37 @@ static size_t common_prefix_length(const char *s1, const char *s2) {
     return len;
 }
 
+static char *face_completion_description(const char *name) {
+    const char *document = face_description(name);
+    if (!document) {
+        size_t length = strlen(name) + 18;
+        char *fallback = malloc(length);
+        if (!fallback) return strdup("Face used for this purpose.");
+        snprintf(fallback, length, "Face used for %s.", name);
+        return fallback;
+    }
+
+    size_t length = strlen(document);
+    if (length <= 96) return strdup(document);
+
+    char *short_document = malloc(100);
+    if (!short_document) return strdup("Face description unavailable.");
+    memcpy(short_document, document, 93);
+    memcpy(short_document + 93, "...", 4);
+    return short_document;
+}
+
+static size_t completion_char_count(const char *text, size_t byte_length) {
+    size_t chars = 0;
+    for (size_t i = 0; i < byte_length;) {
+        size_t width = utf8_char_len((uint8_t)text[i]);
+        if (width == 0 || width > byte_length - i) width = 1;
+        i += width;
+        chars++;
+    }
+    return chars;
+}
+
 static void display_completions(SCM completions, const char *input) {
     (void)input;
     Buffer *completions_buf = get_buffer("*Completions*");
@@ -674,7 +715,8 @@ static void display_completions(SCM completions, const char *input) {
     int first_diff_face = face_id_from_name("completions-first-difference");
     int highlight_face = face_id_from_name("completions-highlight");
 
-    bool show_help_text = scm_get_bool("completion-show-help", true);
+    bool show_help_text = !completion_face_samples &&
+                          scm_get_bool("completion-show-help", true);
 
     // Show help text if enabled
     if (show_help_text) {
@@ -776,6 +818,8 @@ static void display_completions(SCM completions, const char *input) {
     typedef struct {
         char *str;
         size_t len;
+        int face_id;
+        char *description;
     } CompletionItem;
 
     CompletionItem *items = malloc(count * sizeof(CompletionItem));
@@ -791,6 +835,12 @@ static void display_completions(SCM completions, const char *input) {
         if (scm_is_string(item)) {
             items[item_idx].str = scm_to_locale_string(item);
             items[item_idx].len = strlen(items[item_idx].str);
+            items[item_idx].face_id = completion_face_samples
+                ? face_id_from_name(items[item_idx].str) : -1;
+            items[item_idx].description = completion_face_samples
+                ? face_completion_description(items[item_idx].str) : NULL;
+            if (completion_face_samples && !items[item_idx].description)
+                items[item_idx].description = strdup("Face description unavailable.");
             if (items[item_idx].len > max_len) {
                 max_len = items[item_idx].len;
             }
@@ -806,7 +856,7 @@ static void display_completions(SCM completions, const char *input) {
 
     int tab_width = 8;
     int column_width = max_len + tab_width;
-    int num_columns = window_width / column_width;
+    int num_columns = completion_face_samples ? 1 : window_width / column_width;
     if (num_columns < 1) num_columns = 1;
     if (num_columns > count) num_columns = count;
 
@@ -829,19 +879,77 @@ static void display_completions(SCM completions, const char *input) {
             first_completion_end = pos + items[i].len;
         }
 
-        // Apply faces for common part and first difference
-        if (common_len > 0 && common_len <= items[i].len) {
-            put_text_property(completions_buf, start_pos, start_pos + common_len,
-                             face_sym, scm_from_int(common_part_face));
-        }
+        if (!completion_face_samples) {
+            // Apply faces for common part and first difference
+            if (common_len > 0 && common_len <= items[i].len) {
+                put_text_property(completions_buf, start_pos, start_pos + common_len,
+                                 face_sym, scm_from_int(common_part_face));
+            }
 
-        if (common_len > 0 && common_len < items[i].len) {
-            put_text_property(completions_buf, start_pos + common_len,
-                             start_pos + common_len + 1,
-                             face_sym, scm_from_int(first_diff_face));
+            if (common_len > 0 && common_len < items[i].len) {
+                put_text_property(completions_buf, start_pos + common_len,
+                                 start_pos + common_len + 1,
+                                 face_sym, scm_from_int(first_diff_face));
+            }
         }
 
         pos += items[i].len;
+
+        if (completion_face_samples) {
+            /* Keep the face name as the only logical completion.  The two
+             * tabs are physical separators whose display properties align a
+             * rendered sample and its documentation in Emacs-style columns;
+             * completion navigation treats the whole row as one candidate. */
+            completions_buf->rope = rope_insert_chars(completions_buf->rope, pos,
+                                                       "\t", 1);
+            int sample_pixel = (int)((max_len + 3) * selected_frame->column_width);
+            SCM sample_space = scm_list_3(
+                scm_from_utf8_symbol("space"),
+                scm_from_utf8_symbol(":align-to"),
+                scm_from_int(sample_pixel));
+            put_text_property(completions_buf, pos, pos + 1,
+                              scm_from_utf8_symbol("display"), sample_space);
+            pos++;
+
+            const char *sample = "Cwm fjord bank glyphs vext quiz.";
+            size_t sample_start = pos;
+            completions_buf->rope = rope_insert_chars(completions_buf->rope, pos,
+                                                       sample, strlen(sample));
+            size_t sample_chars = completion_char_count(sample, strlen(sample));
+            if (items[i].face_id >= 0)
+                put_text_property(completions_buf, sample_start,
+                                  sample_start + sample_chars, face_sym,
+                                  scm_from_int(items[i].face_id));
+            pos += sample_chars;
+
+            completions_buf->rope = rope_insert_chars(completions_buf->rope, pos,
+                                                       "\t", 1);
+            int description_pixel = (int)((max_len + strlen(sample) + 6) *
+                                          selected_frame->column_width);
+            SCM description_space = scm_list_3(
+                scm_from_utf8_symbol("space"),
+                scm_from_utf8_symbol(":align-to"),
+                scm_from_int(description_pixel));
+            put_text_property(completions_buf, pos, pos + 1,
+                              scm_from_utf8_symbol("display"), description_space);
+            pos++;
+
+            size_t description_start = pos;
+            size_t description_length = strlen(items[i].description);
+            size_t description_chars = completion_char_count(items[i].description,
+                                                              description_length);
+            completions_buf->rope = rope_insert_chars(completions_buf->rope, pos,
+                                                       items[i].description,
+                                                       description_length);
+            put_text_property(completions_buf, description_start,
+                              description_start + description_chars, face_sym,
+                              scm_from_int(shadow_face));
+            pos += description_chars;
+            completions_buf->rope = rope_insert_chars(completions_buf->rope, pos,
+                                                       "\n", 1);
+            pos++;
+            continue;
+        }
 
         // Determine row position
         int col = i % num_columns;
@@ -875,11 +983,17 @@ static void display_completions(SCM completions, const char *input) {
     // Cleanup
     for (int i = 0; i < item_idx; i++) {
         free(items[i].str);
+        free(items[i].description);
     }
     free(items);
 
-    // Highlight first completion
-    if (first_completion_end > first_completion_start) {
+    // Highlight first completion.  Face-preview completions deliberately keep
+    // the candidate's actual face so its colors/background remain visible.
+    if (completion_face_samples && first_completion_end > first_completion_start) {
+        put_text_property(completions_buf, first_completion_start,
+                          first_completion_end, face_sym,
+                          scm_from_int(highlight_face));
+    } else if (first_completion_end > first_completion_start) {
         put_text_property(completions_buf, first_completion_start, first_completion_end,
                          face_sym, scm_from_int(highlight_face));
     }
@@ -1232,13 +1346,11 @@ char *read_from_minibuffer_with_completion(const char *prompt, const char *initi
 // Recursive edit - runs event loop until minibuffer exits
 void recursive_edit(void) {
     minibuffer_exit_requested = false; // reset at entry, not just exit
-    // Run the event loop until minibuffer_exit_requested becomes true
-    while (!minibuffer_exit_requested && !windowShouldClose()) {
-        beginFrame();
-        clear_background(face_cache->faces[FACE_DEFAULT]->bg);
-        refresh_draw_config();   // this loop bypasses main.c's frame body
-        wm_draw(&selected_frame->wm);
-        endFrame();
+    // M-x is a nested event loop.  Use the same all-frames tick as the outer
+    // loop so the active frame and every other native frame keep rendering.
+    while (!minibuffer_exit_requested && !should_quit && live_frame_count() > 0) {
+        obs_poll_events();
+        if (!glemax_render_frames_once()) break;
     }
     minibuffer_exit_requested = false;
 }
@@ -1537,29 +1649,6 @@ static bool file_exists(const char *path) {
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-// Helper to read file contents
-static char* read_file_contents(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    char *contents = malloc(size + 1);
-    if (!contents) {
-        fclose(f);
-        return NULL;
-    }
-
-    size_t read = fread(contents, 1, size, f);
-    contents[read] = '\0';
-    fclose(f);
-
-    if (out_len) *out_len = read;
-    return contents;
-}
-
 // Helper to extract directory from path
 static char* get_directory_from_path(const char *path) {
     char *path_copy = strdup(path);
@@ -1729,7 +1818,7 @@ static Buffer *find_file(const char *filename) {
     // Read file contents if the file exists
     if (file_exists(absolute_path)) {
         size_t file_len;
-        char *contents = read_file_contents(absolute_path, &file_len);
+        char *contents = read_entire_file(absolute_path, &file_len);
         if (contents) {
             buf->rope = rope_insert_chars(buf->rope, 0, contents, file_len);
             buf->modified = false;
@@ -1748,20 +1837,168 @@ static Buffer *find_file(const char *filename) {
     buf->pt = 0;
 
     // Run find-file-hook
-    SCM find_file_hook = scm_c_lookup("find-file-hook");
-    if (!scm_is_false(scm_variable_bound_p(find_file_hook))) {
-        SCM hooks = scm_variable_ref(find_file_hook);
-        if (scm_is_true(scm_list_p(hooks))) {
-            while (!scm_is_null(hooks)) {
-                SCM hook = scm_car(hooks);
-                if (scm_is_true(scm_procedure_p(hook)))
-                    scm_call_0(hook);
-                hooks = scm_cdr(hooks);
-            }
-        }
-    }
+    run_scheme_hook("find-file-hook");
 
     return buf;
+}
+
+// ─── Echo area ───────────────────────────────────────────────────────────────
+
+// Append text to the *Messages* buffer, moving window points that sit at the
+// old end along with the insertion, so a window showing *Messages* follows
+// the log instead of drifting behind it.
+static void log_to_messages(const char *text) {
+    Buffer *buf = get_buffer("*Messages*");
+    if (!buf || !text) return;
+    size_t text_len = strlen(text);
+    if (text_len == 0) return;
+    size_t old_end_pos = rope_char_length(buf->rope);
+    size_t end_pos = old_end_pos;
+    size_t chars_added = 0;
+    bool prepend_newline = old_end_pos > 0;
+    if (prepend_newline) {
+        buf->rope = rope_insert_chars(buf->rope, end_pos, "\n", 1);
+        end_pos++;
+        chars_added++;
+    }
+    buf->rope = rope_insert_chars(buf->rope, end_pos, text, text_len);
+    for (size_t i = 0; i < text_len; ) {
+        size_t bytes_read;
+        utf8_decode(&text[i], text_len - i, &bytes_read);
+        if (bytes_read == 0) break;
+        i += bytes_read;
+        chars_added++;
+    }
+    if (buf->pt == old_end_pos)
+        buf->pt = old_end_pos + chars_added;
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
+    for (int i = 0; i < count; i++) {
+        Window *win = leaves[i];
+        if (win->buffer == buf && win->point == old_end_pos)
+            win->point = old_end_pos + chars_added;
+    }
+    buf->modified = true;
+}
+
+// Show `formatted` in the echo area (stderr in batch mode) and log it to
+// *Messages*.  Returns false when vsnprintf rejected the format string —
+// callers decide whether that leaves the echo area untouched or clears it.
+static bool message_v(const char *format, va_list args) {
+    va_list args_copy;
+    va_copy(args_copy, args);
+    int needed = vsnprintf(NULL, 0, format, args_copy) + 1;
+    va_end(args_copy);
+
+    if (needed <= 0) return false;
+
+    char *formatted = malloc(needed);
+    if (!formatted) return false;
+
+    vsnprintf(formatted, needed, format, args);
+
+    if (batch_mode) {
+        // Emacs routes `message` to stderr in batch mode; stdout belongs to
+        // the script.
+        fprintf(stderr, "%s\n", formatted);
+        free(formatted);
+        return true;
+    }
+
+    Buffer *minibuf = selected_frame->wm.minibuffer_window->buffer;
+
+    if (selected_frame->wm.minibuffer_active) {
+        // Clear any existing echo area message first
+        if (selected_frame->wm.minibuffer_message_start > 0) {
+            size_t current_len = rope_char_length(minibuf->rope);
+            if (current_len > selected_frame->wm.minibuffer_message_start) {
+                size_t msg_len = current_len - selected_frame->wm.minibuffer_message_start;
+                remove_text_properties(minibuf, selected_frame->wm.minibuffer_message_start, current_len);
+                minibuf->rope = rope_delete_chars(minibuf->rope,
+                                                  selected_frame->wm.minibuffer_message_start,
+                                                  msg_len);
+            }
+        }
+
+        // Append new message in brackets
+        size_t original_len = rope_char_length(minibuf->rope);
+        selected_frame->wm.minibuffer_message_start = original_len;  // Track where message starts
+
+        // " [" + text + "]" + NUL.  Messages are short in practice, so format
+        // into a stack buffer and only touch the heap for unusually long ones.
+        size_t msg_len      = strlen(formatted);
+        size_t bracket_size = msg_len + 4;
+        char   stackbuf[512];
+        char  *bracketed    = stackbuf;
+        if (bracket_size > sizeof(stackbuf)) {
+            bracketed = malloc(bracket_size);
+            if (!bracketed) { free(formatted); return true; }
+        }
+        memcpy(bracketed, " [", 2);
+        memcpy(bracketed + 2, formatted, msg_len);
+        bracketed[2 + msg_len] = ']';
+        bracketed[3 + msg_len] = '\0';
+        size_t bracket_len = msg_len + 3;
+
+        minibuf->rope = rope_insert_chars(minibuf->rope, original_len,
+                                          bracketed, bracket_len);
+
+        // Make the message read-only
+        put_text_property(minibuf, original_len, original_len + bracket_len,
+                          scm_from_locale_symbol("read-only"),
+                          SCM_BOOL_T);
+
+        // Set the face
+        int msg_face = face_id_from_name("minibuffer-prompt");
+        put_text_property(minibuf, original_len, original_len + bracket_len,
+                          scm_from_locale_symbol("face"),
+                          scm_from_int(msg_face));
+
+        if (bracketed != stackbuf) free(bracketed);
+    } else {
+        // Minibuffer is not active - replace content
+        selected_frame->wm.minibuffer_message_start = 0;  // Reset tracking
+        size_t len = rope_char_length(minibuf->rope);
+        if (len > 0) {
+            clear_text_properties(minibuf);
+            minibuf->rope = rope_delete_chars(minibuf->rope, 0, len);
+        }
+
+        size_t msg_len = strlen(formatted);
+        minibuf->rope = rope_insert_chars(minibuf->rope, 0, formatted, msg_len);
+        selected_frame->wm.minibuffer_window->point = 0;
+    }
+
+    // Log to *Messages* buffer
+    Buffer *messages_buf = get_buffer("*Messages*");
+    if (messages_buf) {
+        log_to_messages(formatted);
+    }
+
+    free(formatted);
+    return true;
+}
+
+void message(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    message_v(format, args);
+    va_end(args);
+}
+
+void message_for(double seconds, const char *format, ...) {
+    if (!format) return;
+    va_list args;
+    va_start(args, format);
+    if (!message_v(format, args)) {
+        // Encoding error: historically message_for cleared the echo area.
+        va_end(args);
+        message("%s", "");
+        return;
+    }
+    va_end(args);
+
+    selected_frame->message_expiry = getTime() + seconds;
 }
 
 void clear_minibuffer_message() {
@@ -1794,6 +2031,19 @@ void clear_minibuffer_message() {
 // Helper to find the start of a completion item at or before point
 static size_t find_completion_start(Buffer *buf, size_t point) {
     if (point == 0) return 0;
+
+    if (completion_face_samples) {
+        /* Face previews contain two tab-separated annotation columns, but
+         * the whole row is one logical candidate. */
+        size_t pos = point;
+        while (pos > 0) {
+            char c;
+            rope_copy_chars(buf->rope, pos - 1, 1, &c, 1);
+            if (c == '\n') break;
+            pos--;
+        }
+        return pos;
+    }
 
     // Skip backwards over the current completion until we hit:
     // - start of buffer
@@ -1879,6 +2129,50 @@ static size_t next_completion_position(Buffer *buf, size_t point, int n) {
 
     // Move n times
     for (int i = 0; i < abs(n); i++) {
+        if (completion_face_samples) {
+            if (n > 0) {
+                /* Skip the sample and description columns to the next row. */
+                pos = find_completion_end(buf, pos);
+                while (pos < len) {
+                    char c;
+                    rope_copy_chars(buf->rope, pos, 1, &c, 1);
+                    if (c == '\n') {
+                        pos++;
+                        break;
+                    }
+                    pos++;
+                }
+                while (pos < len) {
+                    char c;
+                    rope_copy_chars(buf->rope, pos, 1, &c, 1);
+                    if (c != ' ' && c != '\t' && c != '\n') break;
+                    pos++;
+                }
+                if (pos >= len) pos = completions_start;
+            } else {
+                pos = find_completion_start(buf, pos);
+                if (pos <= completions_start) {
+                    size_t last = len;
+                    if (last > completions_start) {
+                        char trailing;
+                        rope_copy_chars(buf->rope, last - 1, 1, &trailing, 1);
+                        if (trailing == '\n') last--;
+                    }
+                    pos = find_completion_start(buf, last);
+                } else {
+                    size_t previous = pos - 1;
+                    while (previous > completions_start) {
+                        char c;
+                        rope_copy_chars(buf->rope, previous - 1, 1, &c, 1);
+                        if (c == '\n') break;
+                        previous--;
+                    }
+                    pos = previous;
+                }
+            }
+            continue;
+        }
+
         if (n > 0) {
             // Move forward
             // Skip to end of current completion

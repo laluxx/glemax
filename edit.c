@@ -5,7 +5,7 @@
 #include "frame.h"
 #include "minibuf.h"
 #include <ctype.h>
-#include <obsidian/keychords.h>
+#include "keychords.h"
 #include <regex.h>
 
 const char *last_notation = NULL;
@@ -16,17 +16,7 @@ void read_only_mode() {
 }
 
 static void run_post_self_insert_hook() {
-    SCM hook_sym = scm_from_utf8_symbol("post-self-insert-hook");
-    SCM var = scm_module_variable(scm_current_module(), hook_sym);
-    if (scm_is_false(var) || !scm_is_true(scm_variable_bound_p(var))) return;
-    SCM hook = scm_variable_ref(var);
-    while (scm_is_pair(hook)) {
-        SCM fn = scm_car(hook);
-        if (scm_is_true(scm_procedure_p(fn))) {
-            scm_call_0(fn);
-        }
-        hook = scm_cdr(hook);
-    }
+    run_scheme_hook("post-self-insert-hook");
 }
 
 /* Number of UTF-8 characters in the first `len` bytes of `str`. */
@@ -40,6 +30,51 @@ static size_t utf8_char_count_in(const char *str, size_t len) {
         count++;
     }
     return count;
+}
+
+#define FACE_SHADER_EVENT_GLYPH_LIMIT 512
+static uint32_t next_face_shader_event_serial = 1;
+
+static uint32_t next_face_shader_serial(void) {
+    uint32_t serial = next_face_shader_event_serial++;
+    if (next_face_shader_event_serial == 0) next_face_shader_event_serial = 1;
+    return serial ? serial : next_face_shader_serial();
+}
+
+static void record_shader_insert_event(Buffer *buffer, size_t start, size_t count) {
+    buffer_shader_event_clear(&buffer->shader_insert_event);
+    FaceShaderEditEvent *event = calloc(1, sizeof(*event));
+    if (!event) return;
+    event->start = start;
+    event->count = count;
+    event->glyph_count = 0;
+    event->serial = next_face_shader_serial();
+    event->time = getTime();
+    buffer->shader_insert_event = event;
+}
+
+static void record_shader_delete_event(Buffer *buffer, size_t start, size_t count) {
+    buffer_shader_event_clear(&buffer->shader_delete_event);
+    size_t glyph_count = count < FACE_SHADER_EVENT_GLYPH_LIMIT
+                       ? count : FACE_SHADER_EVENT_GLYPH_LIMIT;
+    FaceShaderEditEvent *event = calloc(1, sizeof(*event));
+    if (!event) return;
+    event->codepoints = calloc(glyph_count, sizeof(*event->codepoints));
+    event->face_ids = calloc(glyph_count, sizeof(*event->face_ids));
+    if ((glyph_count && !event->codepoints) || (glyph_count && !event->face_ids)) {
+        buffer_shader_event_clear(&event);
+        return;
+    }
+    event->start = start;
+    event->count = count;
+    event->glyph_count = glyph_count;
+    event->serial = next_face_shader_serial();
+    event->time = getTime();
+    for (size_t i = 0; i < glyph_count; i++) {
+        event->codepoints[i] = rope_char_at(buffer->rope, start + i);
+        event->face_ids[i] = get_text_property_face(buffer, start + i);
+    }
+    buffer->shader_delete_event = event;
 }
 
 /* Tree-sitter bookkeeping for inserting `text` repeated `count` times at
@@ -132,6 +167,7 @@ void insert(const char *text) {
 
     // Lazily shift ONLY visible properties.
     textprop_adjust_insert(current_buffer, insert_pos, total_char_count);
+    record_shader_insert_event(current_buffer, insert_pos, total_char_count);
 
     ts_insert_end(&ts, len, insert_count);
 
@@ -406,6 +442,8 @@ static size_t delete_impl(size_t pos, size_t count) {
         ts_old_tree = ts_tree_copy(current_buffer->ts_state->tree);
     }
 
+    if (deleted_text)
+        record_shader_delete_event(current_buffer, pos, count);
     free(deleted_text);
 
     // Region mark
@@ -680,6 +718,22 @@ size_t line_end_position(int n) {
 size_t current_column() {
     size_t line_start = line_beginning_position(1);
     return current_buffer->pt - line_start;
+}
+
+// Freeze the current column in `goal-column' so vertical motion keeps it
+// (get_effective_goal_column below reads it).  An explicit prefix argument N
+// freezes column N instead.  dired uses this after moving point to the
+// filename column, so up/down stay aligned with the names.
+void set_goal_column() {
+    if (argument_manually_set) {
+        SCM sym = scm_from_utf8_symbol("goal-column");
+        scm_setq_impl(sym, scm_from_int(get_prefix_arg()));
+        argument_manually_set = false;
+        set_raw_prefix_arg(false);
+        return;
+    }
+    SCM sym = scm_from_utf8_symbol("goal-column");
+    scm_setq_impl(sym, scm_from_size_t(current_column()));
 }
 
 static size_t get_effective_goal_column() {

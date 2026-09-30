@@ -3,7 +3,7 @@
 #include "textprop.h"
 #include "treesit.h"
 #include "undo.h"
-#include <obsidian/obsidian.h>
+#include "obsidian.h"
 #include <sys/types.h>
 
 typedef struct {
@@ -36,6 +36,18 @@ typedef struct {
     float   cached_window_width;
 } WrapCache;
 
+typedef struct FaceShaderEditEvent {
+    size_t start;
+    size_t count;
+    size_t glyph_count;
+    uint32_t serial;
+    double time;
+    uint32_t *codepoints;
+    int *face_ids;
+} FaceShaderEditEvent;
+
+#define GLEMAX_FACE_SHADER_EVENT_DURATION 0.85
+
 typedef struct Buffer {
     struct Buffer *next; // Next buffer in circular list
     struct Buffer *prev; // Previous buffer in circular list
@@ -52,12 +64,15 @@ typedef struct Buffer {
     SCM local_var_alist;       // Alist of (SYMBOL . VALUE) pairs
     SCM active_minor_modes;    // List of active minor mode symbols
     KeyChordMap *keymap;       // Buffer-local keymap (can be NULL)
+    SCM keymap_owner;           // Protected Scheme keymap object, if any
     TreeSitterState *ts_state; // (NULL if not using tree-sitter)
     UndoState *undo_state;     // Undo information for this buffer
     bool read_only;
     bool modified;
     NewlineCache newline_cache;
     WrapCache wrap_cache;
+    FaceShaderEditEvent *shader_insert_event;
+    FaceShaderEditEvent *shader_delete_event;
 } Buffer;
 
 extern Buffer *all_buffers;
@@ -73,6 +88,7 @@ extern bool argument_manually_set;
 
 Buffer* buffer_create(const char *name);
 void buffer_destroy(Buffer *buffer);
+void buffer_shader_event_clear(FaceShaderEditEvent **event);
 void destroy_all_buffers(void);
 Buffer *get_buffer(const char *name);
 Buffer *get_buffer_create(const char *name);
@@ -171,6 +187,3 @@ void adjust_all_window_points_after_modification(size_t pos, int delta);
 
 /* void append_to_buffer(Buffer *buf, const char *text, bool prepend_newline); */
 void append_to_buffer(Buffer *target, size_t start, size_t end);
-void message(const char *format, ...);
-void message_for(double seconds, const char *format, ...);
-

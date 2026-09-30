@@ -132,11 +132,14 @@ ensure that the function is not re-added if the function is
 edited, and using lambda forms may also have a negative
 performance impact when running `add-hook' and `remove-hook'."
   (let ((var (module-variable (current-module) hook)))
-    (when var
-      (let ((hook-val (variable-ref var)))
-        (unless (memq function hook-val)
-          (module-define! (current-module) hook
-                         (cons function hook-val)))))))
+    (if var
+        (let ((hook-val (variable-ref var)))
+          (unless (memq function hook-val)
+            (module-define! (current-module) hook
+                            (cons function hook-val))))
+        ;; A void hook is an empty hook: define it rather than silently
+        ;; dropping the function (this is what Emacs does).
+        (module-define! (current-module) hook (list function)))))
 
 (define (remove-hook hook function)
   "Remove FUNCTION from HOOK's functions.

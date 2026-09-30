@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <libguile.h>
-#include <obsidian/renderer.h>
+#include "renderer.h"
 
 /// Alignment
 

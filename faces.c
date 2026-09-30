@@ -1,9 +1,12 @@
 #include "faces.h"
 #include "trace.h"
 #include "buffer.h"
+#include "minibuf.h"
+#include "wm.h"
 #include "x11_colors.h"
 #include "glemax.h"
 #include <fontconfig/fontconfig.h>
+#include <stdarg.h>
 
 // TODO Make it dynamic without a limit in size.
 #define DYNFACE_INIT_CAP 64
@@ -400,6 +403,161 @@ static struct { const char *name; int id; } face_names[] = {
 
 FaceCache *face_cache = NULL;
 
+static SCM scm_face_names(void) {
+    SCM result = SCM_EOL;
+
+    for (int i = 0; face_names[i].name; i++)
+        result = scm_cons(scm_from_utf8_symbol(face_names[i].name), result);
+
+    for (size_t i = 0; i < dynface_cap; i++) {
+        if (dynface_table[i].name)
+            result = scm_cons(scm_from_utf8_symbol(dynface_table[i].name), result);
+    }
+
+    return scm_reverse(result);
+}
+
+static const char *face_shader_target_name(uint32_t target) {
+    if (target == OBS_FACE_SHADER_TARGET_BACKGROUND) return "background";
+    if (target == (OBS_FACE_SHADER_TARGET_FOREGROUND |
+                   OBS_FACE_SHADER_TARGET_BACKGROUND))
+        return "foreground-background";
+    return "foreground";
+}
+
+static float linear_to_srgb(float value) {
+    value = value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value;
+    return value <= 0.0031308f
+        ? value * 12.92f
+        : 1.055f * powf(value, 1.0f / 2.4f) - 0.055f;
+}
+
+static void color_to_hex(Color color, char out[10]) {
+    int r = (int)(linear_to_srgb(color.r) * 255.0f + 0.5f);
+    int g = (int)(linear_to_srgb(color.g) * 255.0f + 0.5f);
+    int b = (int)(linear_to_srgb(color.b) * 255.0f + 0.5f);
+    int a = (int)(color.a * 255.0f + 0.5f);
+    if (a < 255)
+        snprintf(out, 10, "#%02X%02X%02X%02X", r, g, b, a);
+    else
+        snprintf(out, 10, "#%02X%02X%02X", r, g, b);
+}
+
+static bool report_append(char **text, size_t *length, size_t *capacity,
+                          const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    va_list copy;
+    va_copy(copy, args);
+    int needed = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    if (needed < 0) {
+        va_end(args);
+        return false;
+    }
+
+    size_t required = *length + (size_t)needed + 1;
+    if (required > *capacity) {
+        size_t next = *capacity ? *capacity : 1024;
+        while (next < required) next *= 2;
+        char *grown = realloc(*text, next);
+        if (!grown) {
+            va_end(args);
+            return false;
+        }
+        *text = grown;
+        *capacity = next;
+    }
+    vsnprintf(*text + *length, *capacity - *length, format, args);
+    *length += (size_t)needed;
+    va_end(args);
+    return true;
+}
+
+static void replace_buffer_text(Buffer *buffer, const char *text) {
+    size_t old_length = rope_char_length(buffer->rope);
+    clear_text_properties(buffer);
+    if (old_length)
+        buffer->rope = rope_delete_chars(buffer->rope, 0, old_length);
+    if (text && *text)
+        buffer->rope = rope_insert_chars(buffer->rope, 0, text, strlen(text));
+    buffer->pt = 0;
+    buffer->modified = false;
+}
+
+void describe_face(void) {
+    minibuffer_set_completion_face_samples(true);
+    char *name = read_from_minibuffer_with_completion(
+        "Describe face: ", NULL, scm_face_names(), SCM_BOOL_F,
+        scm_from_utf8_symbol("face-name-history"));
+    minibuffer_set_completion_face_samples(false);
+    if (!name || !*name) {
+        free(name);
+        return;
+    }
+
+    Face *face = get_named_face(name);
+    if (!face) {
+        message("No face named %s", name);
+        free(name);
+        return;
+    }
+
+    char fg[10], bg[10];
+    color_to_hex(face->fg, fg);
+    color_to_hex(face->bg, bg);
+
+    const char *family = face->family ? face->family : g_default_family;
+    const char *weight = face->bold ? "bold" : "normal";
+    const char *slant = face->italic ? "italic" : "normal";
+    const char *sample = "Cwm fjord bank glyphs vext quiz.";
+
+    char *report = NULL;
+    size_t report_length = 0, report_capacity = 0;
+    bool ok = report_append(&report, &report_length, &report_capacity,
+                            "Face: %s\n\nSample:\n", name);
+    if (ok) {
+        Buffer *buffer = get_buffer("*Face*");
+        if (!buffer) buffer = buffer_create("*Face*");
+        if (buffer) {
+            replace_buffer_text(buffer, report);
+            size_t sample_start = rope_char_length(buffer->rope);
+            buffer->rope = rope_insert_chars(buffer->rope, sample_start,
+                                             sample, strlen(sample));
+            size_t sample_end = rope_char_length(buffer->rope);
+            put_text_property(buffer, sample_start, sample_end,
+                              scm_from_utf8_symbol("face"), scm_from_int(face->id));
+
+            char details[2048];
+            snprintf(details, sizeof(details),
+                     "\n\nForeground: %s\nBackground: %s\n"
+                     "Family: %s\nHeight: %d\nWeight: %s\nSlant: %s\n"
+                     "Underline: %s\nStrike-through: %s\nBox: %s\n"
+                     "Shader: %u\nInsert shader: %u\nDelete shader: %u\n"
+                     "Shader target: %s\nShader params: (%.3g %.3g %.3g %.3g)\n",
+                     fg, bg, family ? family : "default", face->height,
+                     weight, slant, face->underline ? "yes" : "no",
+                     face->strike_through ? "yes" : "no", face->box ? "yes" : "no",
+                     face->shader_id, face->shader_on_insert, face->shader_on_delete,
+                     face_shader_target_name(face->shader_target),
+                     face->shader_params[0], face->shader_params[1],
+                     face->shader_params[2], face->shader_params[3]);
+            size_t details_start = rope_char_length(buffer->rope);
+            buffer->rope = rope_insert_chars(buffer->rope, details_start,
+                                             details, strlen(details));
+            buffer->read_only = true;
+            buffer->modified = false;
+            if (!batch_mode) {
+                Window *window = display_buffer(buffer);
+                if (window) window->point = 0;
+            }
+        }
+    }
+
+    free(report);
+    free(name);
+}
+
 static Face *create_face(int id) {
     Face *face = calloc(1, sizeof(Face));
     if (!face) return NULL;
@@ -418,9 +576,11 @@ static Face *create_face(int id) {
     face->inherit_from = -1;
     face->family       = NULL;
     face->height       = 0;
+    face->description  = NULL;
     face->underline_color    = (Color){0, 0, 0, 1};
     face->strike_through_color = (Color){0, 0, 0, 1};
     face->box_color          = (Color){0, 0, 0, 1};
+    face->shader_target      = OBS_FACE_SHADER_TARGET_FOREGROUND;
     return face;
 }
 
@@ -471,6 +631,30 @@ void resolve_face_inheritance(void) {
             face->box_color.r == 0 && face->box_color.g == 0 &&
             face->box_color.b == 0)
             face->box_color = face->fg;
+
+        if (!face->shader_set) {
+            Face *iface = face;
+            int depth = 0;
+            while (!iface->shader_set && iface->inherit_from >= 0 && depth < MAX_DEPTH) {
+                iface = get_face(iface->inherit_from);
+                if (!iface) break;
+                depth++;
+            }
+            face->shader_id = (iface && iface->shader_set) ? iface->shader_id : default_face->shader_id;
+        }
+        if (!face->shader_params_set) {
+            Face *iface = face;
+            int depth = 0;
+            while (!iface->shader_params_set && iface->inherit_from >= 0 && depth < MAX_DEPTH) {
+                iface = get_face(iface->inherit_from);
+                if (!iface) break;
+                depth++;
+            }
+            if (iface && iface->shader_params_set)
+                memcpy(face->shader_params, iface->shader_params, sizeof(face->shader_params));
+            else
+                memcpy(face->shader_params, default_face->shader_params, sizeof(face->shader_params));
+        }
     }
 }
 
@@ -695,6 +879,7 @@ void free_faces(void) {
     for (int i = 0; i < face_cache->count; i++) {
         if (face_cache->faces[i]) {
             free(face_cache->faces[i]->family);
+            free(face_cache->faces[i]->description);
             free(face_cache->faces[i]);
         }
     }
@@ -723,6 +908,28 @@ int face_id_from_name(const char *name) {
         if (strcmp(name, face_names[i].name) == 0)
             return face_names[i].id;
     return dynface_lookup(name);
+}
+
+const char *face_description(const char *name) {
+    Face *face = name ? get_named_face(name) : NULL;
+    if (!face) return NULL;
+    if (face->description) return face->description;
+
+    switch (face->id) {
+        case FACE_DEFAULT: return "The basic face used for ordinary text.";
+        case FACE_BOLD: return "Basic bold face.";
+        case FACE_ITALIC: return "Basic italic face.";
+        case FACE_BOLD_ITALIC: return "Basic bold-italic face.";
+        case FACE_ERROR: return "Face used for errors.";
+        case FACE_WARNING: return "Face used for warnings.";
+        case FACE_SUCCESS: return "Face used for successful results.";
+        case FACE_CURSOR: return "Face used for the cursor.";
+        case FACE_MODE_LINE: return "Face used for mode lines.";
+        case FACE_MINIBUFFER_PROMPT: return "Face used for minibuffer prompts.";
+        case FACE_SHADOW: return "Face used for less important text.";
+        case FACE_HIGHLIGHT: return "Face used for highlighted text.";
+        default: return NULL;
+    }
 }
 
 Face *get_named_face(const char *name) {
@@ -757,6 +964,7 @@ int register_dynamic_face(const char *name, int inherit_from) {
     face_cache->count++;
 
     if (!dynface_register(name, id)) {
+        free(face->description);
         free(face);
         face_cache->faces[id] = NULL;
         face_cache->count--;
@@ -867,6 +1075,128 @@ static SCM scm_face_id_from_name(SCM name) {
     return scm_from_int(id);
 }
 
+static uint32_t face_shader_name_id(const char *name) {
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        hash ^= *p;
+        hash *= 16777619u;
+    }
+    return hash ? hash : 1u;
+}
+
+static bool face_shader_id_from_scm(SCM value, uint32_t *out) {
+    if (scm_is_false(value)) {
+        *out = 0;
+        return true;
+    }
+    if (scm_is_integer(value)) {
+        uint64_t id = scm_to_uint64(value);
+        if (id > UINT32_MAX) return false;
+        *out = (uint32_t)id;
+        return true;
+    }
+    if (scm_is_symbol(value) || scm_is_string(value)) {
+        char *name = scm_to_c_string(value);
+        if (!name) return false;
+        *out = face_shader_name_id(name);
+        free(name);
+        return true;
+    }
+    return false;
+}
+
+static bool face_shader_target_from_scm(SCM value, uint32_t *out) {
+    if (scm_is_symbol(value) || scm_is_string(value)) {
+        char *name = scm_to_c_string(value);
+        if (!name) return false;
+        if (strcmp(name, "foreground") == 0)
+            *out = OBS_FACE_SHADER_TARGET_FOREGROUND;
+        else if (strcmp(name, "background") == 0)
+            *out = OBS_FACE_SHADER_TARGET_BACKGROUND;
+        else if (strcmp(name, "foreground-background") == 0 ||
+                 strcmp(name, "both") == 0)
+            *out = OBS_FACE_SHADER_TARGET_FOREGROUND | OBS_FACE_SHADER_TARGET_BACKGROUND;
+        else { free(name); return false; }
+        free(name);
+        return true;
+    }
+    return false;
+}
+
+static SCM face_shader_target_to_scm(uint32_t target) {
+    if (target == OBS_FACE_SHADER_TARGET_BACKGROUND)
+        return scm_from_utf8_symbol("background");
+    if (target == (OBS_FACE_SHADER_TARGET_FOREGROUND | OBS_FACE_SHADER_TARGET_BACKGROUND))
+        return scm_from_utf8_symbol("foreground-background");
+    return scm_from_utf8_symbol("foreground");
+}
+
+static bool face_shader_params_from_scm(SCM value, float out[4]) {
+    for (int i = 0; i < 4; i++) out[i] = 0.0f;
+    if (scm_is_false(value)) return true;
+
+    size_t count = 0;
+    SCM item = value;
+    while (scm_is_pair(item) && count < 4) {
+        SCM number = scm_car(item);
+        if (!scm_is_number(number)) return false;
+        out[count++] = (float)scm_to_double(number);
+        item = scm_cdr(item);
+    }
+    return scm_is_null(item) && count > 0;
+}
+
+static SCM face_shader_params_to_scm(const Face *face) {
+    return scm_list_4(scm_from_double(face->shader_params[0]),
+                      scm_from_double(face->shader_params[1]),
+                      scm_from_double(face->shader_params[2]),
+                      scm_from_double(face->shader_params[3]));
+}
+
+static SCM scm_face_shader_id(SCM name) {
+    if (scm_is_integer(name)) return scm_from_uint32((uint32_t)scm_to_uint64(name));
+    char *shader_name = scm_to_c_string(name);
+    if (!shader_name) scm_wrong_type_arg("face-shader-id", 1, name);
+    uint32_t id = face_shader_name_id(shader_name);
+    free(shader_name);
+    return scm_from_uint32(id);
+}
+
+static SCM scm_face_shader(SCM name) {
+    char *face_name = scm_to_c_string(name);
+    Face *face = face_name ? get_named_face(face_name) : NULL;
+    free(face_name);
+    return face ? scm_from_uint32(face->shader_id) : SCM_BOOL_F;
+}
+
+static SCM scm_face_shader_on_insert(SCM name) {
+    char *face_name = scm_to_c_string(name);
+    Face *face = face_name ? get_named_face(face_name) : NULL;
+    free(face_name);
+    return face ? scm_from_uint32(face->shader_on_insert) : SCM_BOOL_F;
+}
+
+static SCM scm_face_shader_on_delete(SCM name) {
+    char *face_name = scm_to_c_string(name);
+    Face *face = face_name ? get_named_face(face_name) : NULL;
+    free(face_name);
+    return face ? scm_from_uint32(face->shader_on_delete) : SCM_BOOL_F;
+}
+
+static SCM scm_face_shader_target(SCM name) {
+    char *face_name = scm_to_c_string(name);
+    Face *face = face_name ? get_named_face(face_name) : NULL;
+    free(face_name);
+    return face ? face_shader_target_to_scm(face->shader_target) : SCM_BOOL_F;
+}
+
+static SCM scm_face_shader_params(SCM name) {
+    char *face_name = scm_to_c_string(name);
+    Face *face = face_name ? get_named_face(face_name) : NULL;
+    free(face_name);
+    return face ? face_shader_params_to_scm(face) : SCM_BOOL_F;
+}
+
 // ── set-face-attribute ────────────────────────────────────────────────────────
 //
 // (set-face-attribute FACE FRAME &rest PLIST)
@@ -882,6 +1212,11 @@ static SCM scm_face_id_from_name(SCM name) {
 //   :strike-through t | nil
 //   :box        t | nil
 //   :inherit    FACE-NAME
+//   :shader     INTEGER, SYMBOL, STRING, or nil (0 disables)
+//   :shader-on-insert SHADER-ID used for recently inserted glyphs
+//   :shader-on-delete SHADER-ID used for transient deleted glyphs
+//   :shader-target 'foreground | 'background | 'foreground-background
+//   :shader-params LIST of up to four numbers
 //
 // FRAME is ignored (we have a single frame).
 // Unknown attributes are silently skipped for forward compatibility.
@@ -1007,6 +1342,32 @@ static SCM scm_set_face_attribute(SCM name, SCM frame, SCM rest) {
         } else if (strcmp(k, "box") == 0) {
             face->box = scm_is_true(val);
 
+        } else if (strcmp(k, "shader") == 0) {
+            uint32_t shader_id;
+            if (face_shader_id_from_scm(val, &shader_id)) {
+                face->shader_id = shader_id;
+                face->shader_set = true;
+            }
+
+        } else if (strcmp(k, "shader-on-insert") == 0) {
+            uint32_t shader_id;
+            if (face_shader_id_from_scm(val, &shader_id))
+                face->shader_on_insert = shader_id;
+
+        } else if (strcmp(k, "shader-on-delete") == 0) {
+            uint32_t shader_id;
+            if (face_shader_id_from_scm(val, &shader_id))
+                face->shader_on_delete = shader_id;
+
+        } else if (strcmp(k, "shader-target") == 0) {
+            uint32_t target;
+            if (face_shader_target_from_scm(val, &target))
+                face->shader_target = target;
+
+        } else if (strcmp(k, "shader-params") == 0) {
+            if (face_shader_params_from_scm(val, face->shader_params))
+                face->shader_params_set = true;
+
         } else if (strcmp(k, "inherit") == 0) {
             char *iname = scm_to_c_string(val);
             if (iname) {
@@ -1052,7 +1413,7 @@ static SCM defface_spec_to_plist(SCM spec) {
             SCM rest    = scm_cdr(entry);
             // rest IS the plist: (:foreground "x" :background "y" ...)
             if (scm_is_true(display) && scm_is_pair(rest))
-                return rest;           // <-- was scm_car(rest)
+                return scm_car(rest);
         }
         iter = scm_cdr(iter);
     }
@@ -1060,8 +1421,6 @@ static SCM defface_spec_to_plist(SCM spec) {
 }
 
 static SCM scm_defface_impl(SCM name, SCM spec, SCM docstring) {
-    (void)docstring;
-
     char *face_name = scm_to_c_string(name);
     if (!face_name) return SCM_BOOL_F;
 
@@ -1070,6 +1429,12 @@ static SCM scm_defface_impl(SCM name, SCM spec, SCM docstring) {
     int   inherit_from  = -1;
     bool  has_fg = false, has_bg = false;
     bool  bold = false, italic = false, underline = false, strike_through = false;
+    uint32_t shader_id = 0;
+    bool has_shader = false, has_shader_params = false;
+    uint32_t shader_on_insert = 0, shader_on_delete = 0, shader_target = 0;
+    bool has_shader_on_insert = false, has_shader_on_delete = false;
+    bool has_shader_target = false;
+    float shader_params[4] = {0};
     Color fg = {0}, bg = {0};
 
     SCM pl = plist;
@@ -1100,6 +1465,16 @@ static SCM scm_defface_impl(SCM name, SCM spec, SCM docstring) {
             underline = scm_is_true(val);
         } else if (strcmp(k, "strike-through") == 0) {
             strike_through = scm_is_true(val);
+        } else if (strcmp(k, "shader") == 0) {
+            has_shader = face_shader_id_from_scm(val, &shader_id);
+        } else if (strcmp(k, "shader-on-insert") == 0) {
+            has_shader_on_insert = face_shader_id_from_scm(val, &shader_on_insert);
+        } else if (strcmp(k, "shader-on-delete") == 0) {
+            has_shader_on_delete = face_shader_id_from_scm(val, &shader_on_delete);
+        } else if (strcmp(k, "shader-target") == 0) {
+            has_shader_target = face_shader_target_from_scm(val, &shader_target);
+        } else if (strcmp(k, "shader-params") == 0) {
+            has_shader_params = face_shader_params_from_scm(val, shader_params);
         }
         free(k);
     }
@@ -1114,6 +1489,21 @@ static SCM scm_defface_impl(SCM name, SCM spec, SCM docstring) {
             if (italic)         { face->italic = true; face->font = NULL; }
             if (underline)      { face->underline = true; }
             if (strike_through) { face->strike_through = true; }
+            if (has_shader) {
+                face->shader_id = shader_id;
+                face->shader_set = true;
+            }
+            if (has_shader_on_insert) face->shader_on_insert = shader_on_insert;
+            if (has_shader_on_delete) face->shader_on_delete = shader_on_delete;
+            if (has_shader_target) face->shader_target = shader_target;
+            if (has_shader_params) {
+                memcpy(face->shader_params, shader_params, sizeof(shader_params));
+                face->shader_params_set = true;
+            }
+            if (scm_is_string(docstring)) {
+                free(face->description);
+                face->description = scm_to_locale_string(docstring);
+            }
             resolve_face_inheritance();
         }
     }
@@ -1129,6 +1519,13 @@ void init_face_bindings(void) {
     scm_c_define_gsubr("face-foreground",       1, 0, 0, scm_face_foreground);
     scm_c_define_gsubr("face-background",       1, 0, 0, scm_face_background);
     scm_c_define_gsubr("face-id-from-name",     1, 0, 0, scm_face_id_from_name);
+    scm_c_define_gsubr("face-names",            0, 0, 0, scm_face_names);
+    scm_c_define_gsubr("face-shader-id",        1, 0, 0, scm_face_shader_id);
+    scm_c_define_gsubr("face-shader",           1, 0, 0, scm_face_shader);
+    scm_c_define_gsubr("face-shader-on-insert", 1, 0, 0, scm_face_shader_on_insert);
+    scm_c_define_gsubr("face-shader-on-delete", 1, 0, 0, scm_face_shader_on_delete);
+    scm_c_define_gsubr("face-shader-target",    1, 0, 0, scm_face_shader_target);
+    scm_c_define_gsubr("face-shader-params",    1, 0, 0, scm_face_shader_params);
     scm_c_define_gsubr("%defface",              2, 1, 1, scm_defface_impl);
     // 2 required args (face, frame), rest = plist of attributes
     scm_c_define_gsubr("set-face-attribute",    2, 0, 1, scm_set_face_attribute);

@@ -21,6 +21,7 @@ size_t line_beginning_position(int n);
 size_t line_end_position(int n);
 
 size_t current_column();
+void set_goal_column();
 void update_goal_column();
 
 void read_only_mode();

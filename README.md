@@ -112,6 +112,12 @@ Glemax includes a complete face and text property system with a powerful theming
 Built-in faces include: `default`, `cursor`, `mode-line`, `mode-line-active`, `mode-line-inactive`, `fringe`, `window-divider`, `bold`, `italic`, `bold-italic`, and `visible-mark`.
 Many more are expected to be added over time.
 
+`describe-face` (also available as `C-h C-f`) completes over every built-in
+and dynamically defined face. Its completion candidates are rendered with
+the candidate face, and the resulting `*Face*` buffer includes a real sample
+text property using the selected face plus its color, font, decoration, and
+shader attributes.
+
 
 ### Text Properties
 
@@ -136,6 +142,46 @@ Glemax has a proper text properties implementation. Apply faces to specific regi
 ```
 
 Text properties automatically adjust when you insert or delete text, maintaining correct highlighting as the buffer changes. The implementation handles all edge cases: splitting properties, merging adjacent properties, and efficient updates during editing.
+
+### Face shaders
+
+Faces can select a shader branch in Obsidian's 2D fragment shader. The shader
+receives a live logical text coordinate, so effects remain attached to the
+face when text is inserted, deleted, wrapped, or scrolled:
+
+```scheme
+;; Shader id 1 is the built-in animated example.
+(set-face-attribute 'font-lock-keyword nil
+  :shader 1
+  :shader-on-insert 2
+  :shader-on-delete 3
+  :shader-target 'foreground-background
+  :shader-params '(1.5 0.12 0.25 0.0))
+
+;; Names are stable ids, useful when sharing a shader source.
+(face-shader-id 'my-effect)
+```
+
+The startup file ships three opt-in examples: `glemax-shader-wave` uses the
+animated face shader, `glemax-shader-insert` is visibly green and pulses newly
+inserted text, and `glemax-shader-delete` is visibly red and fades deleted
+text. The steady-state shader ids are intentional: face completion previews
+are static and cannot show an insert/delete event. The default face has no
+deletion hook, so ordinary editing is not animated.
+
+The GLSL ABI is documented at the top of `../obsidian/shaders/2D.frag`:
+`fragFaceData0` contains shader id, buffer position, logical line, and
+column; `fragFaceData1` contains face-run offset, codepoint, and flags;
+`fragFaceEventData` contains event offset, count, serial, and anchor;
+`fragFaceEvent.x`/`.y` contain event time and duration; `fragFaceParams`
+contains four face parameters; and `pc.frame.x` is time in seconds. The event
+kind is `0` (none), `1` (insert), or `2` (delete). Delete events retain up to
+512 deleted glyphs for the duration, so a delete shader can animate the actual
+removed characters. Add a dispatch case for a custom id, rebuild Obsidian, and
+apply that id with `:shader`, `:shader-on-insert`, or `:shader-on-delete`.
+`:shader-target 'foreground` affects glyph textures only; `background` affects
+face background quads; `foreground-background` enables both, including the
+transient background quad for deletion ghosts.
 
 ### Defining and Loading Themes
 
@@ -270,6 +316,20 @@ Operations are natural:
 Geometry is calculated recursively from the root. When you resize or delete, we recalculate the tree. Fast enough to be imperceptible.
 
 Each window tracks its own point. Split a window and both start with the same point, but they diverge as you edit. The selected window's point syncs with `current-buffer->pt`. This matches Emacs exactly.
+
+### Frames
+
+Frames are editor objects exactly like Emacs: each has its own window tree and minibuffer window, buffers are shared between them, and `make-frame` inherits the selected frame's size. `frame-list` is most-recently-selected first and `next-frame`/`other-frame` cycle in that order, as in Emacs.
+
+**C-x 5 bindings** (matching `ctl-x-5-map`): `5 2` make-frame-command, `5 0` delete-frame, `5 1` delete-other-frames, `5 o` other-frame, `5 b` switch-to-buffer-other-frame, `5 f` find-file-other-frame, `5 d` dired-other-frame, `5 r` find-file-read-only-other-frame, `5 C-o` display-buffer-other-frame.
+
+**API**: `frame-list`, `framep`, `frame-live-p`, `frame-visible-p`, `frame-parameters`/`frame-parameter` (width in columns, height in lines, left/top in pixels), `frame-selected-window`, `frame-root-window`, `window-frame`, `select-frame`, `set-frame-selected-window`, `set-frame-size`, `raise-frame`, plus the `after-make-frame-functions` and `delete-frame-functions` hooks. The frame commands are real commands — interactive specs and docstrings included, so they are `M-x`-discoverable and `describe-function`-friendly.
+
+Each GUI frame owns an Obsidian native window and is rendered independently;
+selection changes the editor's logical focus while the main tick continues to
+service every live frame. Obsidian's built-in editor is disabled for Glemax,
+so the engine provides only windows, Vulkan resources, input delivery, and
+rendering primitives.
 
 ### Extension Language: Guile Scheme
 

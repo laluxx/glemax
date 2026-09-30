@@ -7,6 +7,65 @@
 
 ThemeCache *theme_cache = NULL;
 
+static uint32_t theme_shader_name_id(const char *name) {
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        hash ^= *p;
+        hash *= 16777619u;
+    }
+    return hash ? hash : 1u;
+}
+
+static bool theme_shader_id(SCM value, uint32_t *out) {
+    if (scm_is_false(value)) { *out = 0; return true; }
+    if (scm_is_integer(value)) {
+        uint64_t id = scm_to_uint64(value);
+        if (id > UINT32_MAX) return false;
+        *out = (uint32_t)id;
+        return true;
+    }
+    if (scm_is_symbol(value) || scm_is_string(value)) {
+        char *name = scm_is_symbol(value)
+            ? scm_to_locale_string(scm_symbol_to_string(value))
+            : scm_to_locale_string(value);
+        if (!name) return false;
+        *out = theme_shader_name_id(name);
+        free(name);
+        return true;
+    }
+    return false;
+}
+
+static bool theme_shader_params(SCM value, float out[4]) {
+    for (int i = 0; i < 4; i++) out[i] = 0.0f;
+    if (scm_is_false(value)) return true;
+    size_t count = 0;
+    while (scm_is_pair(value) && count < 4) {
+        SCM item = scm_car(value);
+        if (!scm_is_number(item)) return false;
+        out[count++] = (float)scm_to_double(item);
+        value = scm_cdr(value);
+    }
+    return scm_is_null(value) && count > 0;
+}
+
+static bool theme_shader_target(SCM value, uint32_t *out) {
+    if (!scm_is_symbol(value) && !scm_is_string(value)) return false;
+    char *name = scm_is_symbol(value)
+        ? scm_to_locale_string(scm_symbol_to_string(value))
+        : scm_to_locale_string(value);
+    if (!name) return false;
+    if (strcmp(name, "foreground") == 0)
+        *out = OBS_FACE_SHADER_TARGET_FOREGROUND;
+    else if (strcmp(name, "background") == 0)
+        *out = OBS_FACE_SHADER_TARGET_BACKGROUND;
+    else if (strcmp(name, "foreground-background") == 0 || strcmp(name, "both") == 0)
+        *out = OBS_FACE_SHADER_TARGET_FOREGROUND | OBS_FACE_SHADER_TARGET_BACKGROUND;
+    else { free(name); return false; }
+    free(name);
+    return true;
+}
+
 // Base theme face snapshot - saved at initialization
 typedef struct {
     Color fg;
@@ -22,6 +81,13 @@ typedef struct {
     Color strike_through_color;
     Color box_color;
     int inherit_from;
+    uint32_t shader_id;
+    bool shader_set;
+    uint32_t shader_on_insert;
+    uint32_t shader_on_delete;
+    uint32_t shader_target;
+    float shader_params[4];
+    bool shader_params_set;
 } BaseFace;
 
 static BaseFace *base_faces = NULL;
@@ -52,6 +118,14 @@ void init_themes(void) {
                 base_faces[i].strike_through_color = face->strike_through_color;
                 base_faces[i].box_color = face->box_color;
                 base_faces[i].inherit_from = face->inherit_from;
+                base_faces[i].shader_id = face->shader_id;
+                base_faces[i].shader_set = face->shader_set;
+                base_faces[i].shader_on_insert = face->shader_on_insert;
+                base_faces[i].shader_on_delete = face->shader_on_delete;
+                base_faces[i].shader_target = face->shader_target;
+                memcpy(base_faces[i].shader_params, face->shader_params,
+                       sizeof(base_faces[i].shader_params));
+                base_faces[i].shader_params_set = face->shader_params_set;
             }
         }
     }
@@ -173,6 +247,14 @@ static void reapply_all_themes(void) {
             face->strike_through_color = base_faces[i].strike_through_color;
             face->box_color            = base_faces[i].box_color;
             face->inherit_from         = base_faces[i].inherit_from;
+            face->shader_id            = base_faces[i].shader_id;
+            face->shader_set           = base_faces[i].shader_set;
+            face->shader_on_insert     = base_faces[i].shader_on_insert;
+            face->shader_on_delete     = base_faces[i].shader_on_delete;
+            face->shader_target        = base_faces[i].shader_target;
+            memcpy(face->shader_params, base_faces[i].shader_params,
+                   sizeof(face->shader_params));
+            face->shader_params_set    = base_faces[i].shader_params_set;
             face->extend               = false;
         } else {
             face->fg_set               = false;
@@ -184,6 +266,13 @@ static void reapply_all_themes(void) {
             face->box                  = false;
             face->extend               = false;
             face->inherit_from         = -1;
+            face->shader_id            = 0;
+            face->shader_set           = false;
+            face->shader_on_insert     = 0;
+            face->shader_on_delete     = 0;
+            face->shader_target        = OBS_FACE_SHADER_TARGET_FOREGROUND;
+            memset(face->shader_params, 0, sizeof(face->shader_params));
+            face->shader_params_set    = false;
         }
         /* face->font = get_font_variant(face->bold, face->italic); */
         face->font = NULL;  // resolved lazily by get_face_font() on next render
@@ -222,6 +311,13 @@ static void reapply_all_themes(void) {
                     face->box            = false;
                     face->extend         = false;
                     face->inherit_from   = -1;
+                    face->shader_id      = 0;
+                    face->shader_set     = false;
+                    face->shader_on_insert = 0;
+                    face->shader_on_delete = 0;
+                    face->shader_target = OBS_FACE_SHADER_TARGET_FOREGROUND;
+                    memset(face->shader_params, 0, sizeof(face->shader_params));
+                    face->shader_params_set = false;
 
                     if (spec->has_inherit)
                         face->inherit_from = spec->inherit_from;
@@ -252,6 +348,21 @@ static void reapply_all_themes(void) {
                         face->box = true;
                         if (spec->has_box_color)
                             face->box_color = spec->box_color;
+                    }
+                    if (spec->has_shader) {
+                        face->shader_id = spec->shader_id;
+                        face->shader_set = true;
+                    }
+                    if (spec->has_shader_on_insert)
+                        face->shader_on_insert = spec->shader_on_insert;
+                    if (spec->has_shader_on_delete)
+                        face->shader_on_delete = spec->shader_on_delete;
+                    if (spec->has_shader_target)
+                        face->shader_target = spec->shader_target;
+                    if (spec->has_shader_params) {
+                        memcpy(face->shader_params, spec->shader_params,
+                               sizeof(face->shader_params));
+                        face->shader_params_set = true;
                     }
                     if (spec->has_extend)
                         face->extend = spec->extend;
@@ -790,6 +901,25 @@ static SCM scm_custom_theme_set_faces(SCM theme_name, SCM rest) {
                                         free(color_str);
                                     }
                                 }
+                            }
+                            else if (strcmp(key_name, "shader") == 0) {
+                                fspec->has_shader = theme_shader_id(value, &fspec->shader_id);
+                            }
+                            else if (strcmp(key_name, "shader-on-insert") == 0) {
+                                fspec->has_shader_on_insert =
+                                    theme_shader_id(value, &fspec->shader_on_insert);
+                            }
+                            else if (strcmp(key_name, "shader-on-delete") == 0) {
+                                fspec->has_shader_on_delete =
+                                    theme_shader_id(value, &fspec->shader_on_delete);
+                            }
+                            else if (strcmp(key_name, "shader-target") == 0) {
+                                fspec->has_shader_target =
+                                    theme_shader_target(value, &fspec->shader_target);
+                            }
+                            else if (strcmp(key_name, "shader-params") == 0) {
+                                fspec->has_shader_params =
+                                    theme_shader_params(value, fspec->shader_params);
                             }
 
 

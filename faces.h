@@ -1,5 +1,5 @@
 #pragma once
-#include <obsidian/obsidian.h>
+#include "obsidian.h"
 #include <stdbool.h>
 typedef struct Buffer Buffer;
 typedef enum {
@@ -94,6 +94,16 @@ typedef struct Face {
     bool extend;
     int  inherit_from;  // face ID to inherit from, -1 for none
 
+    // Obsidian 2D shader contract.  shader_id 0 is the default path.
+    uint32_t shader_id;
+    bool shader_set;
+    uint32_t shader_on_insert;
+    uint32_t shader_on_delete;
+    uint32_t shader_target;
+    float shader_params[4];
+    bool shader_params_set;
+    char *description;      // Face documentation used by describe-face
+
     // Explicit font spec (set via set-face-attribute).
     // When family is non-NULL the face owns its own Font* rather than
     // sharing the global default variants.
@@ -162,6 +172,7 @@ static inline Face *face_for_id(int id, Face *default_face) {
 void  resolve_face_inheritance(void);
 Face *get_named_face(const char *name);
 int   face_id_from_name(const char *name);
+const char *face_description(const char *name);
 int   face_at_pos(Buffer *buf, size_t pos);
 
 Font  *fontconfig_load_font(const char *family, int size, bool bold, bool italic);
@@ -169,3 +180,4 @@ Color  parse_color(const char *str);
 int    register_dynamic_face(const char *name, int inherit_from);
 
 void   init_face_bindings(void);
+void   describe_face(void);

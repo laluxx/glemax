@@ -6,6 +6,7 @@
 #include <string.h>
 #include "lisp.h"
 #include "faces.h"
+#include "minibuf.h"
 #include "modeline.h"
 #include "edit.h"
 
@@ -55,6 +56,7 @@ void window_destroy(Window *win) {
     if (win->right) window_destroy(win->right);
 
     // NOTE: We don't destroy the buffer here
+    forget_window_object(win);
     free(win);
 }
 
@@ -93,6 +95,7 @@ void wm_init(WindowManager *wm, Buffer *initial_buffer, Buffer *minibuffer,
     wm->selected = wm->root;
     wm->window_count = 1;
     wm->minibuffer_active = false;
+    wm->last_minibuffer_height = minibuffer_height;
 }
 
 void wm_cleanup(WindowManager *wm) {
@@ -101,7 +104,9 @@ void wm_cleanup(WindowManager *wm) {
         wm->root = NULL;
     }
     if (wm->minibuffer_window) {
-        buffer_destroy(wm->minibuffer_window->buffer);
+        // The window is ours to free; its buffer is not.  Buffers are global
+        // objects shared between frames (two frames may both show *scratch*)
+        // and are torn down by destroy_all_buffers().
         free(wm->minibuffer_window);
         wm->minibuffer_window = NULL;
     }
@@ -295,11 +300,21 @@ void restore_window_configuration(WindowConfiguration *config) {
     // Restore from snapshot
     selected_frame->wm.root = restore_window_recursive(config->windows, config->root_index, NULL);
 
-    // Restore saved root geometry
-    selected_frame->wm.root->x = config->root_x;
-    selected_frame->wm.root->y = config->root_y;
-    selected_frame->wm.root->width = config->root_width;
-    selected_frame->wm.root->height = config->root_height;
+    /* The snapshot preserves topology and per-window state, but its root
+     * rectangle belongs to the moment the minibuffer was entered.  A native
+     * resize can happen while the minibuffer is active, so rebasing the
+     * restored tree on the frame's current client rectangle is essential. */
+    float minibuffer_height = selected_frame->line_height;
+    if (selected_frame->wm.minibuffer_window) {
+        selected_frame->wm.minibuffer_window->x = 0;
+        selected_frame->wm.minibuffer_window->y = 0;
+        selected_frame->wm.minibuffer_window->width = selected_frame->width;
+        selected_frame->wm.minibuffer_window->height = minibuffer_height;
+    }
+    selected_frame->wm.root->x = 0;
+    selected_frame->wm.root->y = minibuffer_height;
+    selected_frame->wm.root->width = selected_frame->width;
+    selected_frame->wm.root->height = selected_frame->height - minibuffer_height;
 
     // Find selected window
     Window *leaves[MAX_LEAF_WINDOWS];
@@ -1301,7 +1316,7 @@ float calculate_minibuffer_height() {
             if (scm_is_inexact(max_val)) {
                 // Inexact number (float): fraction of frame height
                 float fraction = (float)scm_to_double(max_val);
-                max_height = context.swapChainExtent.height * fraction;
+                max_height = context.drawExtent.height * fraction;
             } else {
                 // Exact number (integer): number of lines
                 int max_lines = scm_to_int(max_val);
@@ -1309,11 +1324,11 @@ float calculate_minibuffer_height() {
             }
         } else {
             // Invalid type, use default
-            max_height = context.swapChainExtent.height * 0.25f;
+            max_height = context.drawExtent.height * 0.25f;
         }
     } else {
         // Variable not found, use default (25% of frame)
-        max_height = context.swapChainExtent.height * 0.25f;
+        max_height = context.drawExtent.height * 0.25f;
     }
 
     // Apply max-mini-window-height constraint
@@ -1326,7 +1341,7 @@ float calculate_minibuffer_height() {
     float min_window_height = (float)min_lines * selected_frame->line_height;
 
     // Calculate maximum allowed minibuffer height without violating window-min-height
-    float frame_height = context.swapChainExtent.height;
+    float frame_height = context.drawExtent.height;
     float max_allowed_minibuffer_height = frame_height - min_window_height;
 
     // Ensure minibuffer doesn't push windows above their minimum
@@ -1357,23 +1372,22 @@ void wm_draw(WindowManager *wm) {
     // Calculate minibuffer height dynamically each frame
     float minibuffer_height = calculate_minibuffer_height();
 
-    // Check if minibuffer height changed
-    static float prev_minibuffer_height = -1.0f;
-
-    // Initialize on first call
-    if (prev_minibuffer_height < 0) {
-        prev_minibuffer_height = wm->minibuffer_window->height;
+    // Check if minibuffer height changed. This belongs to the window manager,
+    // not a process-global static: every frame has an independent minibuffer.
+    if (!(wm->last_minibuffer_height >= 0.0f)) {
+        wm->last_minibuffer_height = wm->minibuffer_window->height;
     }
 
-    bool minibuffer_height_changed = (minibuffer_height != prev_minibuffer_height);
+    bool minibuffer_height_changed =
+        (minibuffer_height != wm->last_minibuffer_height);
 
     // Only adjust layout if height actually changed
     if (minibuffer_height_changed) {
-        prev_minibuffer_height = minibuffer_height;
+        wm->last_minibuffer_height = minibuffer_height;
 
         wm->minibuffer_window->height = minibuffer_height;
 
-        float frame_height = context.swapChainExtent.height;
+        float frame_height = context.drawExtent.height;
         wm->root->y = wm->minibuffer_window->y + minibuffer_height;
         wm->root->height = frame_height - wm->root->y;
 

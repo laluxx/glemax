@@ -1,5 +1,6 @@
 #pragma once
-#include <obsidian/obsidian.h>
+#include <libguile.h>
+#include "obsidian.h"
 #include <stdbool.h>
 
 // Face specification for a theme
@@ -24,6 +25,16 @@ typedef struct FaceSpec {
     bool has_inherit;
     bool extend;
     bool has_extend;  // Track if extend was explicitly set
+    uint32_t shader_id;
+    bool has_shader;
+    uint32_t shader_on_insert;
+    bool has_shader_on_insert;
+    uint32_t shader_on_delete;
+    bool has_shader_on_delete;
+    uint32_t shader_target;
+    bool has_shader_target;
+    float shader_params[4];
+    bool has_shader_params;
     struct FaceSpec *next;
 } FaceSpec;
 

@@ -48,6 +48,17 @@
 (keymap-global-set "C-x 0" delete-window)
 (keymap-global-set "C-x 1" delete-other-windows)
 (keymap-global-set "C-x o" other-window)
+
+;; Frames -- the C-x 5 prefix, matching GNU Emacs's ctl-x-5 bindings
+(keymap-global-set "C-x 5 2" make-frame-command)
+(keymap-global-set "C-x 5 0" delete-frame)
+(keymap-global-set "C-x 5 1" delete-other-frames)
+(keymap-global-set "C-x 5 o" other-frame)
+(keymap-global-set "C-x 5 b" switch-to-buffer-other-frame)
+(keymap-global-set "C-x 5 f" find-file-other-frame)
+(keymap-global-set "C-x 5 d" dired-other-frame)
+(keymap-global-set "C-x 5 r" find-file-read-only-other-frame)
+(keymap-global-set "C-x 5 C-o" display-buffer-other-frame)
 (keymap-global-set "C-x +" balance-windows)
 (keymap-global-set "C-x w -" fit-window-to-buffer)
 (keymap-global-set "C-x ^" enlarge-window)
@@ -106,6 +117,7 @@
 (keymap-global-set "C-x l" count-lines-page)
 (keymap-global-set "C-h C-g" garbage-collect)
 (keymap-global-set "C-h c" describe-key-briefly)
+(keymap-global-set "C-h C-f" describe-face)
 (keymap-global-set "C-M-c" exit-recursive-edit)
 
 
@@ -963,6 +975,26 @@ INTERVAL-LENGTH specifies how many characters each face segment should be."
                    :height 200)
 
 (load-theme 'modus-vivendi-tritanopia)
+;; Deletion ghosts are opt-in.  Keep ordinary text free of transient effects;
+;; individual shader faces below demonstrate how to enable them deliberately.
+(set-face-attribute 'default nil :shader-on-delete nil)
+
+(defface glemax-shader-wave
+  '((t (:inherit default :shader 1 :shader-target foreground
+        :shader-params (1.2 0.12 0.22 0.0))))
+  "A cool animated wave driven by the face shader ABI.")
+
+(defface glemax-shader-insert
+  '((t (:inherit default :shader 2 :shader-on-insert 2 :shader-target foreground
+        :shader-params (1.0 0.0 0.0 0.0))))
+  "A green pulse applied to newly inserted characters.")
+
+(defface glemax-shader-delete
+  '((t (:inherit default :shader 3 :shader-on-delete 3
+        :shader-target foreground-background
+        :shader-params (0.85 0.0 0.0 0.0))))
+  "A red fading ghost for characters deleted through this face.")
+
 (setq frame-resize-pixelwise t)
 ;; (load-theme 'dark-one)
 ;; (rainbow-delimiters-mode)

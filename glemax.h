@@ -13,3 +13,7 @@ extern bool batch_mode;
 extern int batch_exit_code;
 
 void init_glemax_bindings(void);
+
+/* Render every live native frame once.  The minibuffer uses this in its
+ * nested recursive edit so M-x does not starve the other frames. */
+bool glemax_render_frames_once(void);

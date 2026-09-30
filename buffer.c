@@ -9,13 +9,21 @@
 #include "fringe.h"
 #include "minibuf.h"
 #include "glemax.h"
-#include <obsidian/window.h>
+#include "window.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <unistd.h>
 
 Buffer *all_buffers = NULL;
 Buffer *current_buffer = NULL;
+
+void buffer_shader_event_clear(FaceShaderEditEvent **event) {
+    if (!event || !*event) return;
+    free((*event)->codepoints);
+    free((*event)->face_ids);
+    free(*event);
+    *event = NULL;
+}
 
 bool argument_manually_set = false;
 
@@ -61,6 +69,8 @@ Buffer* buffer_create(const char *name) {
     buffer->wrap_cache.capacity          = 0;
     buffer->wrap_cache.valid             = false;
     buffer->wrap_cache.cached_window_width = 0.0f;
+    buffer->shader_insert_event = NULL;
+    buffer->shader_delete_event = NULL;
 
     undo_init(buffer);
 
@@ -94,6 +104,7 @@ Buffer* buffer_create(const char *name) {
 
     // Initialize keymap as NULL (will use global keymap)
     buffer->keymap = NULL;
+    buffer->keymap_owner = SCM_BOOL_F;
     buffer->filename = NULL;
     buffer->read_only = false;
     buffer->modified = false;
@@ -122,6 +133,8 @@ Buffer* buffer_create(const char *name) {
 void buffer_destroy(Buffer *buffer) {
     if (!buffer) return;
 
+    forget_buffer_object(buffer);  // drop the identity-cache reference
+
     // Remove from circular list
     if (buffer->next == buffer) {
         // Last buffer in list
@@ -147,12 +160,16 @@ void buffer_destroy(Buffer *buffer) {
     // Unprotect Minor Modes
     scm_gc_unprotect_object(buffer->active_minor_modes);
 
-    // Free buffer-local keymap if it exists
-    if (buffer->keymap) {
-        keymap_free(buffer->keymap);
-        free(buffer->keymap);
-        buffer->keymap = NULL;
+    /* Buffer-local maps are owned by their Scheme foreign object.  A buffer
+     * only borrows the pointer; freeing it here races the foreign-object
+     * finalizer and caused intermittent `free(): invalid pointer` failures
+     * when the last GUI frame was closed.  Keep the owner protected for the
+     * whole lifetime of the buffer, then release that protection. */
+    if (buffer->keymap_owner != SCM_BOOL_F) {
+        scm_gc_unprotect_object(buffer->keymap_owner);
+        buffer->keymap_owner = SCM_BOOL_F;
     }
+    buffer->keymap = NULL;
 
     if (buffer->ts_state) {
         treesit_parser_delete(buffer->ts_state);
@@ -165,6 +182,8 @@ void buffer_destroy(Buffer *buffer) {
 
     free(buffer->filename);
     free(buffer->name);
+    buffer_shader_event_clear(&buffer->shader_insert_event);
+    buffer_shader_event_clear(&buffer->shader_delete_event);
     rope_free(buffer->rope);
     clear_text_properties(buffer);
     free(buffer);
@@ -495,168 +514,6 @@ void append_to_buffer(Buffer *target, size_t start, size_t end) {
             win->point += char_len;
     }
     target->modified = true;
-}
-
-static void log_to_messages(const char *text) {
-    Buffer *buf = get_buffer("*Messages*");
-    if (!buf || !text) return;
-    size_t text_len = strlen(text);
-    if (text_len == 0) return;
-    size_t old_end_pos = rope_char_length(buf->rope);
-    size_t end_pos = old_end_pos;
-    size_t chars_added = 0;
-    bool prepend_newline = old_end_pos > 0;
-    if (prepend_newline) {
-        buf->rope = rope_insert_chars(buf->rope, end_pos, "\n", 1);
-        end_pos++;
-        chars_added++;
-    }
-    buf->rope = rope_insert_chars(buf->rope, end_pos, text, text_len);
-    for (size_t i = 0; i < text_len; ) {
-        size_t bytes_read;
-        utf8_decode(&text[i], text_len - i, &bytes_read);
-        if (bytes_read == 0) break;
-        i += bytes_read;
-        chars_added++;
-    }
-    if (buf->pt == old_end_pos)
-        buf->pt = old_end_pos + chars_added;
-    Window *leaves[MAX_LEAF_WINDOWS];
-    int count = collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
-    for (int i = 0; i < count; i++) {
-        Window *win = leaves[i];
-        if (win->buffer == buf && win->point == old_end_pos)
-            win->point = old_end_pos + chars_added;
-    }
-    buf->modified = true;
-}
-
-void message(const char *format, ...) {
-    va_list args;
-    va_start(args, format);
-
-    va_list args_copy;
-    va_copy(args_copy, args);
-    int needed = vsnprintf(NULL, 0, format, args_copy) + 1;
-    va_end(args_copy);
-
-    if (needed <= 0) {
-        va_end(args);
-        return;
-    }
-
-    char *formatted = malloc(needed);
-    if (!formatted) {
-        va_end(args);
-        return;
-    }
-
-    vsnprintf(formatted, needed, format, args);
-    va_end(args);
-
-    if (batch_mode) {
-        // Emacs routes `message` to stderr in batch mode; stdout belongs to
-        // the script.
-        fprintf(stderr, "%s\n", formatted);
-        free(formatted);
-        return;
-    }
-
-    Buffer *minibuf = selected_frame->wm.minibuffer_window->buffer;
-
-    if (selected_frame->wm.minibuffer_active) {
-        // Clear any existing echo area message first
-        if (selected_frame->wm.minibuffer_message_start > 0) {
-            size_t current_len = rope_char_length(minibuf->rope);
-            if (current_len > selected_frame->wm.minibuffer_message_start) {
-                size_t msg_len = current_len - selected_frame->wm.minibuffer_message_start;
-                remove_text_properties(minibuf, selected_frame->wm.minibuffer_message_start, current_len);
-                minibuf->rope = rope_delete_chars(minibuf->rope,
-                                                  selected_frame->wm.minibuffer_message_start,
-                                                  msg_len);
-            }
-        }
-
-        // Append new message in brackets
-        size_t original_len = rope_char_length(minibuf->rope);
-        selected_frame->wm.minibuffer_message_start = original_len;  // Track where message starts
-
-        // " [" + text + "]" + NUL.  Messages are short in practice, so format
-        // into a stack buffer and only touch the heap for unusually long ones.
-        size_t msg_len      = strlen(formatted);
-        size_t bracket_size = msg_len + 4;
-        char   stackbuf[512];
-        char  *bracketed    = stackbuf;
-        if (bracket_size > sizeof(stackbuf)) {
-            bracketed = malloc(bracket_size);
-            if (!bracketed) { free(formatted); return; }
-        }
-        memcpy(bracketed, " [", 2);
-        memcpy(bracketed + 2, formatted, msg_len);
-        bracketed[2 + msg_len] = ']';
-        bracketed[3 + msg_len] = '\0';
-        size_t bracket_len = msg_len + 3;
-
-        minibuf->rope = rope_insert_chars(minibuf->rope, original_len,
-                                          bracketed, bracket_len);
-
-        // Make the message read-only
-        put_text_property(minibuf, original_len, original_len + bracket_len,
-                          scm_from_locale_symbol("read-only"),
-                          SCM_BOOL_T);
-
-        // Set the face
-        int msg_face = face_id_from_name("minibuffer-prompt");
-        put_text_property(minibuf, original_len, original_len + bracket_len,
-                          scm_from_locale_symbol("face"),
-                          scm_from_int(msg_face));
-
-        if (bracketed != stackbuf) free(bracketed);
-    } else {
-        // Minibuffer is not active - replace content
-        selected_frame->wm.minibuffer_message_start = 0;  // Reset tracking
-        size_t len = rope_char_length(minibuf->rope);
-        if (len > 0) {
-            clear_text_properties(minibuf);
-            minibuf->rope = rope_delete_chars(minibuf->rope, 0, len);
-        }
-
-        size_t msg_len = strlen(formatted);
-        minibuf->rope = rope_insert_chars(minibuf->rope, 0, formatted, msg_len);
-        selected_frame->wm.minibuffer_window->point = 0;
-    }
-
-    // Log to *Messages* buffer
-    Buffer *messages_buf = get_buffer("*Messages*");
-    if (messages_buf) {
-        log_to_messages(formatted);
-    }
-
-    free(formatted);
-}
-
-void message_for(double seconds, const char *format, ...) {
-    if (!format) return;
-    va_list args;
-    va_start(args, format);
-    va_list args_copy;
-    va_copy(args_copy, args);
-    int needed = vsnprintf(NULL, 0, format, args_copy);
-    va_end(args_copy);
-    if (needed < 0) {           // encoding error: fall back to a safe minimum
-        va_end(args);
-        message("%s", "");
-        return;
-    }
-    needed++;
-    char *formatted = malloc((size_t)needed);
-    vsnprintf(formatted, (size_t)needed, format, args);
-    va_end(args);
-
-    message("%s", formatted);
-    free(formatted);
-
-    selected_frame->message_expiry = getTime() + seconds;
 }
 
 /// Newline cache
@@ -1241,6 +1098,90 @@ void refresh_draw_config(void) {
     g_cd.blink_cursor_delay     = scm_get_float("blink-cursor-delay", 0.1f);
 }
 
+static ObsFaceShaderData make_face_shader_data(
+    Buffer *buffer, Face *face, size_t pos, size_t face_run_start,
+    uint32_t codepoint, uint32_t extra_flags,
+    uint32_t event_kind, size_t event_offset,
+    const FaceShaderEditEvent *event)
+{
+    ObsFaceShaderData data = {
+        .shader_id = face ? face->shader_id : 0,
+        .buffer_pos = (uint32_t)(pos > UINT32_MAX ? UINT32_MAX : pos),
+        .line = (uint32_t)(line_number_at_pos(buffer, pos) - 1),
+        .column = (uint32_t)(pos - line_at_char(buffer, pos)),
+        .run_offset = (uint32_t)((pos - face_run_start) > UINT32_MAX
+                                  ? UINT32_MAX : pos - face_run_start),
+        .codepoint = codepoint,
+        .flags = extra_flags | (face ? face->shader_target : OBS_FACE_SHADER_TARGET_FOREGROUND),
+        .event_kind = event_kind,
+        .event_offset = (uint32_t)(event_offset > UINT32_MAX ? UINT32_MAX : event_offset),
+        .event_count = event ? (uint32_t)(event->count > UINT32_MAX ? UINT32_MAX : event->count) : 0,
+        .event_serial = event ? event->serial : 0,
+        .event_anchor = event ? (uint32_t)(event->start > UINT32_MAX ? UINT32_MAX : event->start) : 0,
+        .params = {0, 0, 0, 0},
+        .event = {0, GLEMAX_FACE_SHADER_EVENT_DURATION, 0, 0}
+    };
+    if (face) {
+        data.shader_id = face->shader_id;
+        if (event_kind == OBS_FACE_SHADER_EVENT_INSERT && face->shader_on_insert)
+            data.shader_id = face->shader_on_insert;
+        if (event_kind == OBS_FACE_SHADER_EVENT_DELETE && face->shader_on_delete)
+            data.shader_id = face->shader_on_delete;
+        memcpy(data.params, face->shader_params, sizeof(data.params));
+    }
+    if (event) data.event[0] = (float)event->time;
+    return data;
+}
+
+static ObsFaceShaderData make_live_face_shader_data(
+    Buffer *buffer, Face *face, size_t pos, size_t face_run_start,
+    uint32_t codepoint, uint32_t flags)
+{
+    const FaceShaderEditEvent *event = buffer->shader_insert_event;
+    if (event && pos >= event->start && pos - event->start < event->count)
+        return make_face_shader_data(buffer, face, pos, face_run_start, codepoint,
+                                     flags, OBS_FACE_SHADER_EVENT_INSERT,
+                                     pos - event->start, event);
+    return make_face_shader_data(buffer, face, pos, face_run_start, codepoint,
+                                 flags, OBS_FACE_SHADER_EVENT_NONE, 0, NULL);
+}
+
+static void draw_deleted_shader_event(
+    Buffer *buffer, const FaceShaderEditEvent *event, Face *default_face,
+    float x, float y, size_t face_run_start)
+{
+    if (!event || !event->glyph_count) return;
+    for (size_t offset = 0; offset < event->glyph_count; offset++) {
+        uint32_t cp = event->codepoints[offset];
+        if (cp == '\n' || cp < 32) continue;
+        Face *face = face_for_id(event->face_ids[offset], default_face);
+        Font *font = get_face_font(face);
+        if (!font) continue;
+        ObsFaceShaderData data = make_face_shader_data(
+            buffer, face, event->start, face_run_start, cp, 0u,
+            OBS_FACE_SHADER_EVENT_DELETE, offset, event);
+        Character *glyph = font_get_character(font, cp);
+        float advance = glyph ? glyph->ax : font->ascent;
+
+        /* A deletion effect can target the face background as well as the
+         * glyph texture.  Keep the background quad adjacent to its ghost
+         * glyph so the fragment shader sees the same event ABI on both
+         * paths, while still preserving the normal background-before-text
+         * painter order. */
+        if (face && (face->shader_target & OBS_FACE_SHADER_TARGET_BACKGROUND)) {
+            ObsFaceShaderData background_data = data;
+            background_data.flags &=
+                ~(OBS_FACE_SHADER_TARGET_FOREGROUND | OBS_FACE_SHADER_TARGET_BACKGROUND);
+            background_data.flags |= OBS_FACE_SHADER_TARGET_BACKGROUND;
+            quad2D_with_face((vec2){x, y - (font->descent * 2)},
+                             (vec2){advance, font->ascent + font->descent},
+                             face->bg, &background_data);
+        }
+
+        x += character_ex(font, cp, x, y, face->fg, &data);
+    }
+}
+
 // (no SCM calls — uses pre-resolved g_ul config)
 static float draw_character_with_face(
     uint32_t ch,
@@ -1248,10 +1189,11 @@ static float draw_character_with_face(
     Face *face, Font *font,
     Color fg_color,
     bool draw_underline,    Color underline_color,
-    bool draw_strike_through, Color strike_through_color)
+    bool draw_strike_through, Color strike_through_color,
+    const ObsFaceShaderData *shader_data)
 {
     (void)face;
-    float advance = character(font, ch, x, y, fg_color);
+    float advance = character_ex(font, ch, x, y, fg_color, shader_data);
 
     if (draw_underline) {
         Character *ci = font_get_character(font, ch);
@@ -1390,6 +1332,12 @@ static void flush_box_span(float box_span_start_x, float box_span_y,
 // Helper to draw a background span for multiple characters with same background
 static void draw_background_span(float x, float y, float width, float height, Color bg) {
     quad2D((vec2){x, y}, (vec2){width, height}, bg);
+}
+
+static void draw_background_span_with_face(float x, float y, float width,
+                                           float height, Color bg,
+                                           const ObsFaceShaderData *shader_data) {
+    quad2D_with_face((vec2){x, y}, (vec2){width, height}, bg, shader_data);
 }
 
 static void draw_face_extension(float x, float y, float max_x,
@@ -1563,6 +1511,14 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
 
     size_t face_run_end;
     int current_face_id = get_face_id_and_next_change(buffer, i, buf_len, &face_run_end);
+    size_t face_run_start = i;
+    double shader_now = getTime();
+    if (buffer->shader_insert_event &&
+        shader_now - buffer->shader_insert_event->time > GLEMAX_FACE_SHADER_EVENT_DURATION)
+        buffer_shader_event_clear(&buffer->shader_insert_event);
+    if (buffer->shader_delete_event &&
+        shader_now - buffer->shader_delete_event->time > GLEMAX_FACE_SHADER_EVENT_DURATION)
+        buffer_shader_event_clear(&buffer->shader_delete_event);
 
     /* Face and font are constant for the whole face run, so resolve them once
      * per run rather than per character: get_face_font() otherwise walks the
@@ -1579,12 +1535,22 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
     rope_iter_t iter;
     rope_iter_init(&iter, buffer->rope, start_pos);
     uint32_t ch;
+    bool deletion_event_drawn = false;
 
     while (rope_iter_next_char(&iter, &ch)) {
+
+        if (!deletion_event_drawn && buffer->shader_delete_event &&
+            i == buffer->shader_delete_event->start) {
+            draw_deleted_shader_event(buffer, buffer->shader_delete_event,
+                                      default_face, x, y,
+                                      buffer->shader_delete_event->start);
+            deletion_event_drawn = true;
+        }
 
         if (i >= next_run_end) {
             if (i >= face_run_end) {
                 current_face_id = get_face_id_and_next_change(buffer, i, buf_len, &face_run_end);
+                face_run_start = i;
                 face      = face_for_id(current_face_id, default_face);
                 char_font = get_face_font(face);
                 if (!char_font) char_font = default_font;
@@ -1911,6 +1877,15 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                        (vec2){mw, font_height}, get_face(FACE_VISIBLE_MARK)->bg);
             }
 
+            ObsFaceShaderData shader_data =
+                make_live_face_shader_data(buffer, face, i, face_run_start,
+                                           ch, is_control_char ? 1u : 0u);
+            ObsFaceShaderData background_shader_data = shader_data;
+            background_shader_data.flags &=
+                ~(OBS_FACE_SHADER_TARGET_FOREGROUND | OBS_FACE_SHADER_TARGET_BACKGROUND);
+            if (face->shader_target & OBS_FACE_SHADER_TARGET_BACKGROUND)
+                background_shader_data.flags |= OBS_FACE_SHADER_TARGET_BACKGROUND;
+
             if (y >= window_bottom && y <= window_top) {
 
                 if (needs_bg && (!at_cursor || !should_draw_filled || !buffer->cursor.visible)) {
@@ -1944,8 +1919,9 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                     }
                     // Flush immediately so the background quad is submitted
                     // before the glyph draw below — backgrounds must precede text.
-                    draw_background_span(bg_span_start_x, bg_span_y, bg_span_width,
-                                         bg_span_height, bg_span_color);
+                    draw_background_span_with_face(bg_span_start_x, bg_span_y,
+                                                   bg_span_width, bg_span_height,
+                                                   bg_span_color, &background_shader_data);
                     has_bg_span = false;
                 } else if (has_bg_span) {
                     draw_background_span(bg_span_start_x, bg_span_y, bg_span_width,
@@ -2001,15 +1977,19 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                             uint32_t vis = (ch == 0x7f) ? '?' : (ch + 64);
                             Color    cc  = (at_cursor && should_draw_filled && buffer->cursor.visible)
                                            ? face->bg : efg;
+                            shader_data.codepoint = '^';
+                            shader_data.flags |= 1u;
                             float a1 = draw_character_with_face('^', draw_x, draw_y, face, char_font,
-                                           cc, false, char_color, false, char_color);
+                                           cc, false, char_color, false, char_color, &shader_data);
+                            shader_data.codepoint = vis;
+                            shader_data.run_offset++;
                             draw_character_with_face(vis, draw_x + a1, draw_y, face, char_font,
                                            efg, face->underline, face->underline_color,
-                                           face->strike_through, face->strike_through_color);
+                                           face->strike_through, face->strike_through_color, &shader_data);
                         } else {
                             draw_character_with_face(ch, draw_x, draw_y, face, char_font,
                                            char_color, face->underline, face->underline_color,
-                                           face->strike_through, face->strike_through_color);
+                                           face->strike_through, face->strike_through_color, &shader_data);
                         }
                     } else if (face->underline || face->strike_through) {
                         if (face->underline)
@@ -2031,16 +2011,20 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                             uint32_t vis = (ch == 0x7f) ? '?' : (ch + 64);
                             Color    cc  = (at_cursor && should_draw_filled && buffer->cursor.visible)
                                            ? face->bg : efg;
+                            shader_data.codepoint = '^';
+                            shader_data.flags = 1u;
                             float a1 = draw_character_with_face('^', draw_x, draw_y, face, char_font,
-                                           cc, false, char_color, false, char_color);
+                                           cc, false, char_color, false, char_color, &shader_data);
+                            shader_data.codepoint = vis;
+                            shader_data.run_offset++;
                             float a2 = draw_character_with_face(vis, draw_x + a1, draw_y, face, char_font,
                                            efg, face->underline, face->underline_color,
-                                           face->strike_through, face->strike_through_color);
+                                           face->strike_through, face->strike_through_color, &shader_data);
                             x += a1 + a2;
                         } else {
                             x += draw_character_with_face(ch, draw_x, draw_y, face, char_font,
                                              char_color, face->underline, face->underline_color,
-                                             face->strike_through, face->strike_through_color);
+                                             face->strike_through, face->strike_through_color, &shader_data);
                         }
                     } else {
                         if (face->underline) {
@@ -2080,6 +2064,14 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
             }
         }
         i++;
+    }
+
+    if (!deletion_event_drawn && buffer->shader_delete_event &&
+        buffer->shader_delete_event->start == i) {
+        draw_deleted_shader_event(buffer, buffer->shader_delete_event,
+                                  default_face, x, y,
+                                  buffer->shader_delete_event->start);
+        deletion_event_drawn = true;
     }
 
     if (has_bg_span)

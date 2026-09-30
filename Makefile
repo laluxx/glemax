@@ -13,9 +13,14 @@ MONADC_LINK = $(MONADC_DEP_OBJECT) \
               $(MONADC_LIB)/libmonad-compiler.a $(MONADC_LIB)/libmonad-embed.a \
               -pthread -lgmp -lclang $(MONADC_LLVM_FLAGS)
 CFLAGS = -Wall -Wextra -std=c23 -g -Ofast -D_DEFAULT_SOURCE \
+         -I$(ENGINE_DIR) -I$(ENGINE_DIR)/editor -I$(ENGINE_DIR)/vendor \
          -MMD -MP \
          $(shell pkg-config --cflags freetype2 guile-3.0)
-LDFLAGS = -lobsidian -lX11 -lm -lfontconfig -ltree-sitter \
+# Prefer the in-tree engine build over the system install (no sudo needed);
+# the rpath makes the binary run against it directly.
+ENGINE_DIR ?= ../obsidian
+LDFLAGS = -L$(abspath $(ENGINE_DIR)) -Wl,-rpath,$(abspath $(ENGINE_DIR)) \
+          -lobsidian -lX11 -lm -lfontconfig -ltree-sitter \
           $(shell pkg-config --libs freetype2 guile-3.0) $(FAST_LD) \
           $(MONADC_LINK)
 
@@ -34,9 +39,16 @@ asan: $(ASAN_TARGET)
 # Differential test suite: runs each case under both glemax and GNU Emacs
 # and diffs the results.  Requires emacs on PATH; override with EMACS_BIN.
 test: $(TARGET)
+	@tests/contracts.sh
+	@tests/face-shader-api.sh
+	@tests/describe-face.sh
+	@tests/keymap-lifecycle.sh
 	@tests/run.sh
 
-.PHONY: all asan clean test test-monad-host
+test-gui: $(TARGET)
+	@tests/gui-frames.sh
+
+.PHONY: all asan clean test test-gui test-monad-host
 
 test-monad-host:
 	$(CC) -std=c23 -Wall -Wextra -Werror -g -rdynamic \

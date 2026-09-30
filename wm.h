@@ -63,6 +63,7 @@ typedef struct {
     Window *previous_window;   // NOTE Only tracked for the modeline we might want to change name
     bool minibuffer_active;
     size_t minibuffer_message_start;
+    float last_minibuffer_height;
     int window_count;
     WindowConfiguration saved_config;
 } WindowManager;

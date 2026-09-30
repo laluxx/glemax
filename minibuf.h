@@ -11,6 +11,10 @@ typedef struct HistoryState {
 
 extern bool frame_resized_since_last_complete;
 
+/* Temporarily render completion candidates using the face named by each
+ * candidate.  Used by describe-face to provide Emacs-style face previews. */
+void minibuffer_set_completion_face_samples(bool enabled);
+
 
 void add_to_history(SCM caller_func, const char *value);
 char* get_history_element(SCM caller_func, int offset);
@@ -35,6 +39,14 @@ void clear_minibuffer_message(void);
 void minibuffer_complete(void);
 void minibuffer_complete_and_exit(void);
 void init_minibuf_bindings(void);
+
+/* Show a formatted message in the echo area and log it to *Messages*.
+ * In batch mode messages go to stderr instead. */
+void message(const char *format, ...);
+
+/* Like message(), and set the frame's message expiry so the GUI clears it
+ * after `seconds`. */
+void message_for(double seconds, const char *format, ...);
 
 void recursive_edit(void);
 void exit_recursive_edit(void);

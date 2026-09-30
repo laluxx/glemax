@@ -1,7 +1,7 @@
 #include <libguile.h>
-#include <obsidian/input.h>
-#include <obsidian/theme.h>
-#include <obsidian/window.h>
+#include "input.h"
+#include "theme.h"
+#include "window.h"
 #include <stdbool.h>
 #include "lisp.h"
 #include "faces.h"
@@ -20,39 +20,40 @@
 #include "glemax.h"
 #include "trace.h"
 
+static char *buffer_substring_c(Buffer *buf, size_t start, size_t len);
+
+// Extract the human-readable message from Guile throw args.  Both Scheme
+// `error' and C scm_error carry a message template plus format arguments in
+// the same positions; anything else is not recognized and returns NULL.
+char *scm_error_message(SCM args) {
+    if (scm_is_pair(args) && scm_is_pair(scm_cdr(args)) &&
+        scm_is_string(scm_cadr(args))) {
+        SCM msg   = scm_cadr(args);
+        SCM fargs = scm_is_pair(scm_cddr(args)) ? scm_caddr(args) : SCM_EOL;
+
+        SCM port = scm_open_output_string();
+        if (scm_is_true(scm_null_p(fargs)) || scm_is_false(fargs))
+            scm_display(msg, port);
+        else
+            scm_simple_format(port, msg, fargs);
+        SCM str = scm_get_output_string(port);
+        scm_close_port(port);
+        return scm_to_locale_string(str);
+    }
+    return NULL;
+}
+
 // Error handler that captures error message with full details
 SCM error_handler(void *data, SCM key, SCM args) {
     (void)data; (void)key;
     SCM port = scm_open_output_string();
 
-    // args structure: (subr message (arg ...) (extra ...))
-
-    if (scm_is_pair(args)) {
-        SCM rest = scm_cdr(args);
-
-        if (scm_is_pair(rest)) {
-            SCM message_template = scm_car(rest);  // The error message template with ~A, ~S
-            SCM rest2 = scm_cdr(rest);
-
-            // Get the error arguments to fill into the template
-            SCM error_args = SCM_EOL;
-            if (scm_is_pair(rest2)) {
-                error_args = scm_car(rest2);
-            }
-
-            // Use scm_simple_format to properly format the message with arguments
-            // This will replace ~A, ~S with the actual values
-            if (!scm_is_null(error_args)) {
-                scm_simple_format(port, message_template, error_args);
-            } else {
-                scm_display(message_template, port);
-            }
-        } else {
-            // Fallback
-            scm_display(args, port);
-        }
+    char *msg = scm_error_message(args);
+    if (msg) {
+        scm_display(scm_from_locale_string(msg), port);
+        free(msg);
     } else {
-        // Simple fallback
+        // Fallback
         scm_display(args, port);
     }
 
@@ -291,14 +292,11 @@ void eval_last_sexp(void) {
         return;
     }
     size_t len = point - start;
-    char *expr = malloc(len + 1);
+    char *expr = buffer_substring_c(current_buffer, start, len);
     if (!expr) {
         message("Memory allocation failed");
         return;
     }
-    for (size_t i = 0; i < len; i++)
-        expr[i] = (char)rope_char_at(current_buffer->rope, start + i);
-    expr[len] = '\0';
     bool had_error = false;
     SCM result = safe_eval_string(expr, &had_error);
     free(expr);
@@ -375,16 +373,11 @@ void eval_region() {
     }
 
     size_t len = end - start;
-    char *code = malloc(len + 1);
+    char *code = buffer_substring_c(current_buffer, start, len);
     if (!code) {
         message("Memory allocation failed");
         return;
     }
-
-    for (size_t i = 0; i < len; i++) {
-        code[i] = (char)rope_char_at(current_buffer->rope, start + i);
-    }
-    code[len] = '\0';
 
     bool had_error = false;
     SCM result = safe_eval_string(code, &had_error);
@@ -421,16 +414,11 @@ void eval_buffer() {
         return;
     }
 
-    char *code = malloc(len + 1);
+    char *code = buffer_substring_c(current_buffer, 0, len);
     if (!code) {
         message("Memory allocation failed");
         return;
     }
-
-    for (size_t i = 0; i < len; i++) {
-        code[i] = (char)rope_char_at(current_buffer->rope, i);
-    }
-    code[len] = '\0';
 
     bool had_error = false;
     SCM result = safe_eval_string(code, &had_error);
@@ -976,6 +964,9 @@ DEFINE_SCM_COMMAND(scm_duplicate_dwim, duplicate_dwim,
 
 
 
+DEFINE_SCM_COMMAND(scm_set_goal_column, set_goal_column,
+"Freeze the current column in `goal-column', so vertical motion keeps that"
+"column.  With prefix argument N, freeze column N instead.");
 DEFINE_SCM_COMMAND(scm_read_only_mode, read_only_mode,
 "Change whether the current buffer is read-only.");
 
@@ -1324,6 +1315,11 @@ DEFINE_SCM_COMMAND(scm_describe_key_briefly, describe_key_briefly,
 "BUFFER is the buffer in which to lookup those keys; it defaults to the"
 "current buffer.");
 
+DEFINE_SCM_COMMAND(scm_describe_face, describe_face,
+"Display the properties of face FACE and a sample rendered with it."
+"Interactively, read the face name with completion and preview each"
+"candidate using that face.");
+
 DEFINE_SCM_COMMAND(scm_exit_recursive_edit, exit_recursive_edit,
 "Exit from the innermost recursive edit or minibuffer.");
 
@@ -1433,12 +1429,8 @@ static SCM scm_buffer_substring(SCM start, SCM end) {
     }
 
     size_t len = end_pos - start_pos;
-    char *str = malloc(len + 1);
-
-    for (size_t i = 0; i < len; i++) {
-        str[i] = (char)rope_char_at(current_buffer->rope, start_pos + i);
-    }
-    str[len] = '\0';
+    char *str = buffer_substring_c(current_buffer, start_pos, len);
+    if (!str) scm_out_of_range("buffer-substring", end);
 
     SCM result = scm_from_locale_string(str);
     free(str);
@@ -1707,35 +1699,77 @@ static SCM scm_keychord_bindings(void) {
 
 /// BUFFER
 
-static SCM buffer_type;
-static SCM buffer_object_cache;  // Hash table: Buffer* -> SCM
+DEFINE_FOREIGN_OBJECT(buffer, Buffer, get_or_make_buffer_object, NULL)
 
-SCM get_or_make_buffer_object(Buffer *buf) {
-    if (!buf) return SCM_BOOL_F;
+/* Unwrap a buffer foreign object, defaulting to current_buffer when the
+ * argument is omitted — the pattern of most buffer-* commands. */
+static Buffer *buffer_arg(const char *subr, int argno, SCM obj) {
+    if (SCM_UNBNDP(obj)) return current_buffer;
+    if (!scm_is_true(buffer_p(obj))) scm_wrong_type_arg(subr, argno, obj);
+    return scm_to_buffer(obj);
+}
 
-    // Use pointer as key (convert to integer)
-    SCM key = scm_from_uintptr_t((uintptr_t)buf);
-    SCM cached = scm_hashq_ref(buffer_object_cache, key, SCM_BOOL_F);
+/* Copy [start, start+len) characters of a buffer's rope into a
+ * NUL-terminated malloc'd string, preserving UTF-8 bytes.  Allocating by
+ * character count would truncate multibyte text, and copying character by
+ * character with rope_char_at() is O(n log n) — the rope walks to a leaf
+ * for every single character. */
+static char *buffer_substring_c(Buffer *buf, size_t start, size_t len) {
+    size_t char_len = rope_char_length(buf->rope);
+    if (start > char_len) start = char_len;
+    if (len > char_len - start) len = char_len - start;
 
-    if (scm_is_true(cached)) {
-        return cached;
+    size_t byte_start = rope_char_to_byte(buf->rope, start);
+    size_t nbytes     = rope_char_to_byte(buf->rope, start + len) - byte_start;
+
+    char *out = malloc(nbytes + 1);
+    if (!out) return NULL;
+    rope_copy_bytes(buf->rope, byte_start, nbytes, out, nbytes + 1);
+    out[nbytes] = '\0';
+    return out;
+}
+
+void run_scheme_hook(const char *name) {
+    SCM var = scm_module_variable(scm_current_module(),
+                                  scm_from_utf8_symbol(name));
+    if (scm_is_false(var)) return;
+    SCM list = scm_variable_ref(var);
+    while (scm_is_pair(list)) {
+        SCM fn = scm_car(list);
+        if (scm_is_true(scm_procedure_p(fn))) scm_call_0(fn);
+        list = scm_cdr(list);
     }
-
-    // Not cached - create new object and cache it
-    SCM obj = scm_make_foreign_object_1(buffer_type, buf);
-    scm_hashq_set_x(buffer_object_cache, key, obj);
-    return obj;
 }
 
-// Extract Buffer* from foreign object
-static Buffer* scm_to_buffer(SCM obj) {
-    scm_assert_foreign_object_type(buffer_type, obj);
-    return scm_foreign_object_ref(obj, 0);
+void run_scheme_hook1(const char *name, SCM arg) {
+    SCM var = scm_module_variable(scm_current_module(),
+                                  scm_from_utf8_symbol(name));
+    if (scm_is_false(var)) return;
+    SCM list = scm_variable_ref(var);
+    while (scm_is_pair(list)) {
+        SCM fn = scm_car(list);
+        if (scm_is_true(scm_procedure_p(fn))) scm_call_1(fn, arg);
+        list = scm_cdr(list);
+    }
 }
 
-// Type predicate
-static SCM buffer_p(SCM obj) {
-    return scm_from_bool(SCM_IS_A_P(obj, buffer_type));
+void finish_command(const char *name, const char *spec, const char *doc) {
+    SCM proc = scm_variable_ref(scm_c_lookup(name));
+    scm_set_procedure_property_x(proc,
+                                 scm_from_utf8_symbol("interactive-spec"),
+                                 scm_from_utf8_string(spec));
+    if (doc)
+        scm_set_procedure_property_x(proc,
+                                     scm_from_utf8_symbol("documentation"),
+                                     scm_from_utf8_string(doc));
+}
+
+void call_scheme_procedure(const char *name) {
+    SCM var = scm_module_variable(scm_current_module(),
+                                  scm_from_utf8_symbol(name));
+    if (scm_is_false(var)) return;
+    SCM fn = scm_variable_ref(var);
+    if (scm_is_true(scm_procedure_p(fn))) scm_call_0(fn);
 }
 
 static SCM scm_enable_minor_mode(SCM mode_symbol, SCM buffer_obj) {
@@ -1756,15 +1790,7 @@ static SCM scm_minor_mode_active_p(SCM mode_symbol, SCM buffer_obj) {
 }
 
 static SCM scm_buffer_size(SCM buffer_obj) {
-    Buffer *buf;
-
-    if (SCM_UNBNDP(buffer_obj)) {
-        buf = current_buffer;
-    } else if (SCM_IS_A_P(buffer_obj, buffer_type)) {
-        buf = scm_to_buffer(buffer_obj);
-    } else {
-        scm_wrong_type_arg("buffer-size", 1, buffer_obj);
-    }
+    Buffer *buf = buffer_arg("buffer-size", 1, buffer_obj);
 
     if (!buf) {
         return scm_from_size_t(0);
@@ -2177,10 +2203,6 @@ static SCM scm_automatically_buffer_local_p(SCM symbol) {
 
 /// WINDOW
 
-static SCM window_type;
-
-static SCM window_object_cache;  // Hash table: Window* -> SCM
-
 // NOTE This is so (eq? (next-window) (next-window)) => #t
 // Making Window objects have identity.
 // That's needed because every call to make_window_object()
@@ -2194,30 +2216,14 @@ SCM scm_cached_symbol(SCM *slot, const char *name) {
     return *slot;
 }
 
-SCM get_or_make_window_object(Window *win) {
-    if (!win) return SCM_BOOL_F;
+DEFINE_FOREIGN_OBJECT(window, Window, get_or_make_window_object, NULL)
 
-    // Use pointer as key (convert to integer)
-    SCM key = scm_from_uintptr_t((uintptr_t)win);
-    SCM cached = scm_hashq_ref(window_object_cache, key, SCM_BOOL_F);
-
-    if (scm_is_true(cached)) {
-        return cached;
-    }
-
-    // Not cached - create new object and cache it
-    SCM obj = scm_make_foreign_object_1(window_type, win);
-    scm_hashq_set_x(window_object_cache, key, obj);
-    return obj;
-}
-
-static Window* scm_to_window(SCM obj) {
-    scm_assert_foreign_object_type(window_type, obj);
-    return scm_foreign_object_ref(obj, 0);
-}
-
-static SCM window_p(SCM obj) {
-    return scm_from_bool(SCM_IS_A_P(obj, window_type));
+/* Unwrap a window foreign object, defaulting to the selected window when the
+ * argument is omitted — the pattern of nearly every window-* command. */
+Window *window_arg(const char *subr, int argno, SCM obj) {
+    if (SCM_UNBNDP(obj)) return selected_frame->wm.selected;
+    if (!scm_is_true(window_p(obj))) scm_wrong_type_arg(subr, argno, obj);
+    return scm_to_window(obj);
 }
 
 static SCM scm_selected_window(void) {
@@ -2229,32 +2235,13 @@ static SCM scm_minibuffer_window(void) {
 }
 
 static SCM scm_window_buffer(SCM window_obj) {
-    Window *win;
-
-    if (SCM_UNBNDP(window_obj)) {
-        win = selected_frame->wm.selected;
-    } else {
-        if (!scm_is_true(window_p(window_obj))) {
-            scm_wrong_type_arg("window-buffer", 1, window_obj);
-        }
-        win = scm_to_window(window_obj);
-    }
+    Window *win = window_arg("window-buffer", 1, window_obj);
 
     return get_or_make_buffer_object(win->buffer);
 }
 
 static SCM scm_window_point(SCM window_obj) {
-    Window *win;
-
-    if (SCM_UNBNDP(window_obj)) {
-        // No argument provided - use selected window
-        win = selected_frame->wm.selected;
-    } else {
-        if (!scm_is_true(window_p(window_obj))) {
-            scm_wrong_type_arg("window-point", 1, window_obj);
-        }
-        win = scm_to_window(window_obj);
-    }
+    Window *win = window_arg("window-point", 1, window_obj);
 
     return scm_from_size_t(win->point);
 }
@@ -2298,16 +2285,7 @@ static SCM scm_window_list(void) {
 
 static SCM scm_next_window(SCM window_obj, SCM minibuf_scm) {
     (void)minibuf_scm;
-    Window *win;
-
-    if (SCM_UNBNDP(window_obj)) {
-        win = selected_frame->wm.selected;
-    } else {
-        if (!scm_is_true(window_p(window_obj))) {
-            scm_wrong_type_arg("next-window", 1, window_obj);
-        }
-        win = scm_to_window(window_obj);
-    }
+    Window *win = window_arg("next-window", 1, window_obj);
 
     // TODO: handle minibuf argument (whether to include minibuffer in cycle)
     // For now, use your existing next_window() logic
@@ -2317,16 +2295,7 @@ static SCM scm_next_window(SCM window_obj, SCM minibuf_scm) {
 
 static SCM scm_previous_window(SCM window_obj, SCM minibuf_scm) {
     (void)minibuf_scm;
-    Window *win;
-
-    if (SCM_UNBNDP(window_obj)) {
-        win = selected_frame->wm.selected;
-    } else {
-        if (!scm_is_true(window_p(window_obj))) {
-            scm_wrong_type_arg("previous-window", 1, window_obj);
-        }
-        win = scm_to_window(window_obj);
-    }
+    Window *win = window_arg("previous-window", 1, window_obj);
 
     Window *prev = previous_window(win);
     return get_or_make_window_object(prev);
@@ -2359,46 +2328,19 @@ static SCM scm_select_window(SCM window_obj) {
 }
 
 static SCM scm_window_pixel_width(SCM window_obj) {
-    Window *win;
-
-    if (SCM_UNBNDP(window_obj)) {
-        win = selected_frame->wm.selected;
-    } else {
-        if (!scm_is_true(window_p(window_obj))) {
-            scm_wrong_type_arg("window-width", 1, window_obj);
-        }
-        win = scm_to_window(window_obj);
-    }
+    Window *win = window_arg("window-width", 1, window_obj);
 
     return scm_from_double(win->width);
 }
 
 static SCM scm_window_pixel_height(SCM window_obj) {
-    Window *win;
-
-    if (SCM_UNBNDP(window_obj)) {
-        win = selected_frame->wm.selected;
-    } else {
-        if (!scm_is_true(window_p(window_obj))) {
-            scm_wrong_type_arg("window-height", 1, window_obj);
-        }
-        win = scm_to_window(window_obj);
-    }
+    Window *win = window_arg("window-height", 1, window_obj);
 
     return scm_from_double(win->height);
 }
 
 static SCM scm_minibuffer_window_p(SCM window_obj) {
-    Window *win;
-
-    if (SCM_UNBNDP(window_obj)) {
-        win = selected_frame->wm.selected;
-    } else {
-        if (!scm_is_true(window_p(window_obj))) {
-            scm_wrong_type_arg("window-minibuffer-p", 1, window_obj);
-        }
-        win = scm_to_window(window_obj);
-    }
+    Window *win = window_arg("window-minibuffer-p", 1, window_obj);
 
     return scm_from_bool(is_minibuffer_window(win));
 }
@@ -2435,16 +2377,7 @@ static SCM scm_set_window_buffer(SCM window_obj, SCM buffer_obj) {
 }
 
 static SCM scm_window_try_horizontal_split(SCM window_obj) {
-    Window *win;
-
-    if (SCM_UNBNDP(window_obj)) {
-        win = selected_frame->wm.selected;
-    } else {
-        if (!scm_is_true(window_p(window_obj))) {
-            scm_wrong_type_arg("window-try-horizontal-split", 1, window_obj);
-        }
-        win = scm_to_window(window_obj);
-    }
+    Window *win = window_arg("window-try-horizontal-split", 1, window_obj);
 
     // Temporarily set selected window if different
     Window *original_selected = selected_frame->wm.selected;
@@ -2468,16 +2401,7 @@ static SCM scm_window_try_horizontal_split(SCM window_obj) {
 }
 
 static SCM scm_window_try_vertical_split(SCM window_obj) {
-    Window *win;
-
-    if (SCM_UNBNDP(window_obj)) {
-        win = selected_frame->wm.selected;
-    } else {
-        if (!scm_is_true(window_p(window_obj))) {
-            scm_wrong_type_arg("window-try-vertical-split", 1, window_obj);
-        }
-        win = scm_to_window(window_obj);
-    }
+    Window *win = window_arg("window-try-vertical-split", 1, window_obj);
 
     // Temporarily set selected window if different
     Window *original_selected = selected_frame->wm.selected;
@@ -2640,6 +2564,14 @@ static SCM scm_make_sparse_keymap(void) {
 
 static SCM scm_use_local_map(SCM keymap_scm) {
     KeyChordMap *map = scm_to_keymap(keymap_scm);
+    if (!current_buffer) return SCM_UNSPECIFIED;
+    if (current_buffer->keymap_owner != SCM_BOOL_F)
+        scm_gc_unprotect_object(current_buffer->keymap_owner);
+    current_buffer->keymap_owner = SCM_BOOL_F;
+    if (map && !scm_is_false(keymap_scm)) {
+        current_buffer->keymap_owner = keymap_scm;
+        scm_gc_protect_object(current_buffer->keymap_owner);
+    }
     use_local_map(map, current_buffer);
     return SCM_UNSPECIFIED;
 }
@@ -3124,25 +3056,12 @@ void lisp_init(void) {
 
     setup_load_paths();
 
-    // Initialize buffer foreign object type
-    SCM name = scm_from_utf8_symbol("buffer");
-    SCM slots = scm_list_1(scm_from_utf8_symbol("data"));
-    buffer_type = scm_make_foreign_object_type(name, slots, NULL);
+    // Foreign object types for the C objects exposed to Scheme; the macro
+    // in lisp.h generates type + identity cache + wrap/unwrap/predicate.
+    init_buffer_type("buffer");
+    init_window_type("window");
 
-    // Initialize buffer object cache
-    buffer_object_cache = scm_make_hash_table(scm_from_int(16));
-    scm_gc_protect_object(buffer_object_cache);
-
-
-    // Initialize window foreign object type
-    name = scm_from_utf8_symbol("window");
-    slots = scm_list_1(scm_from_utf8_symbol("data"));
-    window_type = scm_make_foreign_object_type(name, slots, NULL);
-
-    // Initialize window object cache
-    window_object_cache = scm_make_hash_table(scm_from_int(16));
-    scm_gc_protect_object(window_object_cache);
-
+    SCM name, slots;
     // Owned keymap type (Scheme called make-sparse-keymap, finalizer frees it)
     name = scm_from_utf8_symbol("keymap");
     slots = scm_list_1(scm_from_utf8_symbol("data"));
@@ -3731,6 +3650,7 @@ void lisp_init(void) {
         "Move point to the first non-whitespace character on this line.";
     REGISTER_COMMAND("back-to-indentation", scm_back_to_indentation, "p");
     REGISTER_COMMAND("read-only-mode",      scm_read_only_mode,      "p");
+REGISTER_COMMAND("set-goal-column",     scm_set_goal_column,     "p");
     REGISTER_COMMAND("save-buffer",         scm_save_buffer,         "p");
     REGISTER_COMMAND("newline",             my_scm_newline,          "p");
     REGISTER_COMMAND("beginning-of-defun",  scm_beginning_of_defun,  "p");
@@ -3867,6 +3787,7 @@ void lisp_init(void) {
     REGISTER_COMMAND("disable-theme", scm_disable_theme, "");
 
     REGISTER_COMMAND("describe-key-briefly", scm_describe_key_briefly, "");
+    REGISTER_COMMAND("describe-face", scm_describe_face, "");
 
 
 
