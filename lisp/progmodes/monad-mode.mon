@@ -1,0 +1,125 @@
+;;; monad-mode.mon --- Major mode for editing Monad source -*- mode: monad -*-
+
+(define monad-treesit-highlight-query
+  "
+
+  (line_comment) @comment
+  (block_comment) @comment
+
+
+  \"define\" @keyword
+  \"lambda\" @keyword
+  \"match\" @keyword
+  \"layout\" @keyword
+  \"type\" @keyword
+  \"data\" @keyword
+  \"deriving\" @keyword
+  \"let\" @keyword
+  \"letrec\" @keyword
+  \"let*\" @keyword
+  \"if\" @keyword
+  \"cond\" @keyword
+  \"case\" @keyword
+  \"else\" @keyword
+  \"begin\" @keyword
+  \"when\" @keyword
+  \"unless\" @keyword
+  \"error\" @keyword
+  \"instance\" @keyword
+  \"asm\" @keyword
+  \"module\" @keyword
+  \"import\" @keyword
+  \"qualified\" @keyword
+  \"hiding\" @keyword
+  \"tests\" @keyword
+  \"test\" @keyword
+  \"include\" @keyword
+  \"until\" @keyword
+  \"for\" @keyword
+  \"while\" @keyword
+  \"class\" @keyword
+  \"where\" @keyword
+  \"set!\" @keyword
+  \"set\" @keyword
+
+
+  \"::\" @operator
+  \"->\" @operator
+  \"'\" @operator
+  \"`\" @operator
+  \",\" @operator
+  \",@\" @operator
+
+
+  (string) @string
+  (character) @string
+  (escape_sequence) @string.escape
+  (number) @number
+  (hex_number) @number
+  (float) @number
+  (boolean) @constant.builtin
+
+
+  (include_expression (c_include) @string)
+
+
+  (type_name) @type
+  (module_name) @type
+
+
+  (function_definition
+    header: (function_header
+      name: (identifier) @function))
+
+
+  (variable_definition
+    name: (typed_annotation
+      name: (identifier) @variable))
+  (variable_definition
+    name: (identifier) @variable)
+
+
+  (typed_param
+    name: (identifier) @variable.parameter)
+
+
+  (wildcard) @variable.builtin
+
+
+  (feature_flag) @keyword
+  (feature_flag (identifier) @function.builtin)
+
+
+  (asm_label (identifier) @label)
+  (asm_instruction mnemonic: (identifier) @function.builtin)
+  (asm_register) @variable.builtin
+  (asm_immediate) @number
+
+
+  (infix_expression (identifier) @variable.parameter)
+
+
+  (call_expression
+    . (identifier) @function.call)
+  ")
+
+(define monad-mode-map (make-sparse-keymap))
+
+(define (monad-mode-setup-treesitter)
+  "Initialize tree-sitter for Monad mode."
+  (when (treesit-language-available? 'monad)
+    (if (treesit-parser-create 'monad)
+        (begin
+          (if (treesit-set-highlight-query! monad-treesit-highlight-query)
+              (begin
+                (treesit-apply-highlights)
+                )
+              ))
+        )))
+
+(define-derived-mode monad-mode prog-mode "Monad"
+  "Major mode for editing Monad code."
+  (use-local-map monad-mode-map)
+  (setq tab-width 2)
+  (monad-mode-setup-treesitter)
+  (run-hooks 'prog-mode-hook))

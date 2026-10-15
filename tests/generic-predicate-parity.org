@@ -1,0 +1,33 @@
+#+TITLE: Generic predicates and logical guard evaluation
+
+Context: [[file:../etc/TODO.org::#work-guile-embedding-restoration-research][restoration goal]],
+[[file:../docs/module-compatibility.md][module behavior audit]].
+
+An HM quantified parameter does not identify a concrete type. Folding a
+=String?=/=Number?=/=List?=/=Symbol?= check from =TYPE_VAR= made every generic
+wrapper return false, including =key-valid?='s guard on its string parameter.
+The compiler must retain runtime tag dispatch until specialization supplies a
+concrete type. This does not change closed scalar native-call representation.
+
+The strengthened regression then exposed eager =and=/=or= lowering: every
+operand executed even when an earlier operand decided the result. Real CFG
+branches now suppress those effects/errors while preserving the existing
+Boolean result ABI. This narrow repair does not provide Scheme operand-value
+return semantics; =sh tests/logical-value-return-gap.sh= remains an explicit
+failing contract expecting =42= from both =(or f 42)= and =(and t 42)=.
+The broader inference/return repair remains required by the restoration goal.
+
+Proof (2026-10-03):
+- Before the predicate guard change, =sh tests/generic-predicate-parity.sh=
+  failed with =generic type predicates were constant-folded from a quantified parameter=.
+- Before CFG short-circuiting, =sh tests/logical-short-circuit.sh= failed with
+  =index out of range=, and the standalone compiler fixture
+  =./make test --name 'logical.short-circuit-effects' --no-build --no-contracts=
+  printed effect counts =3=/=3= instead of =2=/=2=.
+- After =./make --jobs 4 debug= and =make -j4 glemax=,
+  =make test-monad-source= and =sh tests/key-validation.sh= — PASS.
+- =./make test --name 'logical.short-circuit-effects' --no-build --no-contracts=
+  — PASS; =./make test boolean-logic --no-build --no-contracts= — PASS18/18,
+  with one automatic worker. Source closure regression remains PASS.
+- Full public and affected sanitizer integration remain owned by the
+  coordinator. The Boolean-return gap is not converted into a passing claim.

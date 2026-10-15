@@ -1,4 +1,4 @@
-;;; Sanity check on the harness itself.  Mirrors cases/smoke.scm.
+;;; Sanity check on the harness itself.  Mirrors cases/smoke.mon.
 ;;;
 ;;; This case must stay green.  If it goes red the harness is broken and
 ;;; the other cases' results cannot be trusted.
@@ -35,6 +35,7 @@
 ;; (they are defsubsts).  So assert on chars, not on their codes.
 (t "char-eq" (char-equal ?a ?a))
 (t "char-lt" (< ?a ?b))
+(t "timer-clock" (numberp (float-time)))
 
 ;; A buffer round-trip that does not depend on any of the behaviour the
 ;; other cases are probing.

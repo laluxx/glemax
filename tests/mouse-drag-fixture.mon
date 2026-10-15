@@ -1,0 +1,33 @@
+(primitive-load "init.mon")
+
+(define mouse-drag-buffer (get-buffer-create "*Mouse-Drag*"))
+(define mouse-drag-window (selected-window))
+(define mouse-drag-erase-buffer
+  (module-ref (current-module) 'erase-buffer))
+(define mouse-drag-report-prefix "/tmp/glemax-mouse-drag-report")
+
+(set-window-buffer mouse-drag-window mouse-drag-buffer)
+(set-buffer mouse-drag-buffer)
+(mouse-drag-erase-buffer)
+
+(define mouse-drag-line 0)
+(while (< mouse-drag-line 5000)
+  (insert "mouse-drag profiling fixture line\n")
+  (set! mouse-drag-line (+ mouse-drag-line 1)))
+(goto-char 1)
+(keychord-process-key "C-v")
+
+(define (mouse-drag-report)
+  (with-output-to-file
+    (string-append mouse-drag-report-prefix ".before")
+    (lambda ()
+      (display (point))
+      (display " ")
+      (display (mark))
+      (display " ")
+      (display (if (mark-active?) 1 0))
+      (newline))))
+
+(mouse-drag-report)
+
+(display "ok: mouse drag fixture ready\n")

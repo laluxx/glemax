@@ -1,0 +1,8 @@
+undo-props-text => "abcdef"
+undo-props-left => left
+undo-props-inside-a => inside
+undo-props-inside-b => inside
+undo-props-after => false
+undo-props-gap-a => false
+undo-props-gap-b => false
+undo-multiword-command-unit => "one two"

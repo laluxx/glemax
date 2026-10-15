@@ -1,9 +1,2529 @@
-#+title: Stuff that I have TODO
-#+STARTUP: show2levels
+#+TITLE: Glemax Work Queue
+#+AUTHOR: human+Codex
+#+DATE: 2026-09-30
+#+STARTUP: overview
+#+OPTIONS: toc:3 num:nil
+#+TODO: DOING(g) NEXT(n) TODO(t) BLOCKED(b) RESEARCH(r) | DONE(d) SUPERSEDED(s)
+#+TAGS: editor(e) compat(c) guile(g) coords(k) rendering(r) windows(w) tests(t) build(b) docs(u) undo(o) hygiene(h) research(x)
+
+- we could attach :opacity metadata to faces, it would control the opacity of the window behind,
+  following the :extend too.
+
+  That's good for making trasparent rectangles, at the frame level.
 
 
-* Ideas
-** TODO Line numbers [0/2]
-   - [ ] display-line-numbers-mode
-   - [ ] if there is the same line N times show 1..N in the line numbers until the repetition ends (with a different face).
-     
+
+- Serve completion in a lazy way to make it appear sooner,
+  expose the semantic to allow strict collection or lazy.
+
+* Operating contract
+
+This file is the canonical *execution index* for humans and coding agents. It
+answers one question quickly: /what work is currently allowed to start, and
+what proves that work complete?/
+
+Durable semantics, proofs, architecture, and subsystem roadmaps belong in
+their canonical =context/= or subsystem documents. This file may summarize
+them and link to them, but should not become a second competing
+specification. The authoritative compatibility contract is
+=test s/README.md=; the differential harness is the oracle, not these
+headings.
+
+** Agent selection algorithm
+
+When a prompt does not name a specific task or subsystem:
+
+1. Read only [[*Execution queue][Execution queue]] first.
+2. Continue the first =DOING= task from top to bottom.
+3. If no =DOING= task exists, start the first =NEXT= task from top to bottom.
+4. Skip =BLOCKED= tasks.
+5. Never choose =TODO=, =RESEARCH=, Inbox, Incubator, Reference, or Archive
+   work as the next task unless the user explicitly asks for that area or
+   promotes it.
+6. A prompt naming a task/subsystem overrides queue selection, but does not
+   silently change lifecycle state.
+7. If a selected task lacks enough information to implement safely, improve
+   its contract or mark it =BLOCKED=; do not invent missing semantics.
+
+Multiple =DOING= entries are allowed for parallel human work. For an
+unscoped autonomous agent, their top-to-bottom order is the tie-breaker.
+
+** Lifecycle keywords
+
+- =DOING= — implementation is currently in progress.
+- =NEXT= — implementation-ready and explicitly ordered next.
+- =TODO= — accepted backlog; not scheduled.
+- =BLOCKED= — accepted work with a named missing dependency/fact.
+- =RESEARCH= — investigate/design only; no production implementation is
+  authorized by the heading alone.
+- =DONE= — the stated completion contract has passed.
+- =SUPERSEDED= — retained historical evidence with a named replacement.
+
+Only actionable headings carry lifecycle keywords. Roadmap/container headings
+must not carry a lifecycle keyword when their children are the actual tasks.
+
+** Task contract
+
+Every =DOING= and =NEXT= heading must contain:
+
+- a one-paragraph *Goal*;
+- a canonical =:CONTEXT:= property or explicit context link when one exists;
+- an observable *Completion contract* expressed as checkboxes;
+- enough acceptance evidence to distinguish completion from partial progress;
+- explicit dependencies/guardrails when violating them could change semantics.
+
+A =TODO= should be promoted to =NEXT= only after this contract is good enough
+that a fresh agent can begin without reconstructing intent from chat history.
+
+Checkboxes are evidence inside a task, not independent queue entries.
+
+** Definition of done
+
+Unless a task explicitly narrows this contract, =DONE= means:
+
+- user-visible/editor-visible behavior matches GNU Emacs where the task
+  claims compatibility (byte-for-byte differential output, not a hand-written
+  approximation);
+- focused regression coverage exists and passes in
+  =tests/cases/= (one =.mon=/.el= pair per behavior);
+- =make test= exits 0 — all assertion cases green; the two surveys
+  (=api-present=, =indexing=) report their known differences without failing;
+- the latest fix is verified under =make asan= with no sanitizer diagnostic
+  in the exercised paths;
+- documentation and this queue describe the behavior that actually ships;
+- no known failure is hidden by resetting/suppressing an error;
+- implementation is committed and pushed, and CI is green.
+
+Commit/push/CI remain separate milestones only when a task explicitly says so.
+
+** Editing rules
+
+- New raw ideas go to [[*Inbox][Inbox]] or [[*Incubator][Incubator]], not the
+  execution queue.
+- Do not duplicate a task because the same idea appears in another subsystem.
+  Link the canonical task instead.
+- Preserve design rationale, regressions, decisions, and unresolved questions.
+- Move completed/superseded material to [[*Archive][Archive]] so it cannot be
+  mistaken for live work.
+- Keep the execution queue short. It should be readable without unfolding the
+  rest of the file.
+- Keep progress cookies truthful. If a heading says =[x/y]=, =y= must equal
+  the number of contract checkboxes owned by that heading.
+- Prefer one semantic change per task. Split unrelated bugs before promotion.
+- Record the index-base and byte-vs-character constraints of the differential
+  harness next to any task that touches positions (see
+  [[*Coordinate reference][Coordinate reference]]).
+
+* Execution queue
+
+** DONE Drive redisplay CPU cost toward the floor [15/15] :editor:rendering:tests:perf:
+:PROPERTIES:
+:CUSTOM_ID: work-rendering-floor-cycle-4
+:CONTEXT: docs/CYCLE-2-REDISPLAY.md :: tests/render/README.md :: src/render_plan.[ch] :: ../obsidian/renderer.c :: ../obsidian/renderer2d_capacity.[ch]
+:END:
+CLOSED: [2026-10-07 Wed]
+
+Goal: use repeatable real-GUI measurements to reduce CPU work in Glemax's
+visible-buffer redisplay path, including Obsidian submission where profiles
+show material cost. Keep semantic invalidation correct for heavily
+property-fragmented buffers, organize the hot data and code around measured
+access patterns, and compare redisplay techniques in the local Emacs source.
+Mouse-wheel zoom must match Emacs modifier behavior: Control changes the buffer
+under the pointer, Control+Meta changes global text scale, and neither invokes
+the keyboard text-scale transient menu.
+The C-h v completion path must build candidates without quadratic scans and
+retain colored value/documentation marginalia for both broad and narrowed
+completion sets. Keep formatting efficient without dropping the information.
+
+Completion contract:
+- [X] Capture a reproducible baseline for idle, scrolling, editing, and highly
+      property-fragmented buffers with phase and frame latency data.
+- [X] Implement profile-supported renderer and C-h v hot-path improvements and add
+      behavioral or performance regression coverage for its contract.
+- [X] Inspect relevant Emacs redisplay and Obsidian renderer paths; record
+      applicable techniques and rejected changes with reasons.
+- [X] Match Ctrl/Ctrl+Meta wheel zoom scopes and remove the unwanted minibuffer
+      transient; cover both handlers and their message behavior.
+- [X] Run the focused and full required validation and record every failure.
+- [X] Fix the Monad primitive arity boundary so the `api-arity` differential
+      case and full `make test` pass.
+- [X] Run `make clean`, rebuild Obsidian, and install it to the user prefix;
+      relink Glemax against the rebuilt engine.
+- [X] Update this entry with proof, write the cycle report, and create
+      an incremental source tarball with a SHA-256 checksum.
+- [X] Keep `C-n`/`C-p` visibility and viewport start on the buffer's shared
+      newline/wrap index so wrapped visual rows count in scroll geometry.
+- [X] Preserve colored marginalia in broad and narrowed `C-h v` completion,
+      including no-init sessions where custom Marginalia faces are absent;
+      retain the indexed candidate collection path.
+- [X] Scope completion presentation to the active minibuffer read and pass
+      the marginalia mode explicitly from `describe-variable`.
+- [X] Replace Obsidian's oversized 2D staging array and per-frame payload copy
+      with bounded, geometrically grown per-frame mapped buffers; test capacity
+      growth and prevent the upload-copy path from returning.
+- [X] Remove avoidable interior padding from Obsidian's interleaved 2D vertex
+      record, assert its packed ABI, and compare real GUI payload/frame data.
+- [X] Reproduce broad `C-h v` completion under the Wayland compositor and
+      verify the freshly rebuilt `*Completions*` rows show Marginalia columns
+      and colors.
+- [X] Add an automated UI regression that checks completion-row text and face
+      spans for broad `C-h v` completion.
+
+Proof for the 2026-10-07 follow-up:
+- `make test` — PASS; 10 differential assertion cases pass, with only the
+  documented `api-present` and `indexing` survey differences.
+- `make asan` — PASS; `ASAN_OPTIONS=detect_leaks=0 GLEMAX_BIN=./glemax_asan
+  tests/run.sh api-arity` — PASS (11 assertions). Monad primitive arity
+  failures crossing the compiled callback boundary are restored to the active
+  `wrong-number-of-args` catch instead of becoming nil.
+- `make test-gui` — PASS; native Wayland-incompatible xdotool frame and wheel
+  tests skip as designed, while `tests/marginalia-ui.sh` drives the real C-h v
+  completion window through XWayland and verifies the row plus exact
+  `marginalia-type`, `marginalia-null`, and `marginalia-documentation` face IDs.
+- `tests/marginalia-ui.sh` loads a test-only audit command; its result is
+  written only after all row/text property assertions succeed.
+- A separate ASan GUI attempt did not produce the audit marker within its
+  timeout; the GUI test is validated in the normal build, and the changed
+  arity path is validated under ASan/UBSan above.
+
+Cycle 4 addendum and corrected proof: `docs/CYCLE-4-RENDERING.md` and
+`docs/perf/cycle4-valid-{before,after}.json`. The old Cycle 3 render snapshots
+were invalid: the benchmark scenarios called an unbound `erase-buffer`, and
+the runner accepted a clean process exit without proving the fixture loaded.
+Cycle 4 removes that call, waits for a populated buffer marker, rejects missing
+frame profiles, and records all frame scopes and Obsidian stage timings. The
+valid six-scenario comparison shows 5–18% lower median CPU frame time after
+direct-mapped 2D streaming, while `draw_buffer` is slightly slower in several
+cases; this is CPU submission data, not compositor-present FPS. Focused render,
+wrap-index, trace, completion, source-contract, and Obsidian capacity tests
+pass. The explicit completion-mode route and marginalia face spans are checked
+by the architecture contract. Full validation remains open; record known
+full-suite failures rather than suppressing them.
+The clean Obsidian rebuild and `/home/l/.local` install completed, Glemax
+relinked, and the focused variable-value, variable-documentation, and
+completion-cache fixtures pass under ASan/UBSan. The first full `make test`
+exposed the `api-arity` mismatch: zero-argument `delete-region` and
+`kill-region` crossed a compiled Monad callback as nil instead of a caught
+wrong-arity condition. That boundary now preserves the native arity details
+and re-raises them inside the surrounding Monad catch. The full gate passes;
+`api-present` and `indexing` remain documented survey differences. The
+Wayland broad `C-h v` check has an automated XWayland UI regression that
+checks both candidate-row text and its three Marginalia face spans.
+
+Cycle 5 renderer-layout comparison: `docs/CYCLE-5-RENDERING.md` and
+`docs/perf/cycle5-{glyph-stream-before,vertex-compact-after}.json`. The packed
+`Vertex2D` ABI drops from 192 to 176 bytes, reducing measured frame payload by
+8.3% at unchanged vertex counts. Per-scenario `draw_buffer` CPU changes range
+from -3.8% to +3.7%, so the report claims the bandwidth reduction but no
+general CPU-frame win. A sparse direct-mapped glyph-write experiment regressed
+and was discarded. The clean engine install and validation gates are complete,
+including the broad C-h v rendered-row regression. See
+=docs/CYCLE-5-RENDERING.md=.
+
+Cycle 6 closure and current validation: =docs/CYCLE-6-RENDERING.md=.
+
+** TODO Add an opt-in timed visual batch runner [0/3] :editor:batch:ui:tests:
+:PROPERTIES:
+:CUSTOM_ID: timed-visual-batch-runner
+:CONTEXT: src/main.c :: tests/render/run.py :: docs/CYCLE-3-RENDERING.md
+:END:
+
+Goal: let a user watch each batch operation in a GUI with a configurable delay
+between operations and a frame presented after each step. Keep ordinary
+=--batch= headless, deterministic, and unchanged.
+
+Completion contract:
+- [ ] Define accepted command-line syntax, operation boundaries, and error
+      behavior for the visual runner.
+- [ ] Implement an explicit visual mode with a configurable step interval and
+      wait-for-present semantics.
+- [ ] Add an automated timing/step regression and document a short demo.
+
+** TODO Restore Which-Key interactive mode and bounded idle updates [0/3] :editor:timers:compat:tests:
+:PROPERTIES:
+:CUSTOM_ID: which-key-mode-and-idle-callback
+:CONTEXT: lisp/which-key.mon :: lisp/timer.mon :: monad_image.c :: tests/which-key.mon
+:END:
+
+Goal: make =which-key-mode= work as a normal no-argument interactive global
+minor-mode toggle and stop repeated idle updates from recursively crossing the
+Monad/C callback bridge. Preserve prefix discovery, popup rendering, paging,
+and clean mode disable behavior.
+
+Completion contract:
+- [ ] Add interactive-mode regressions for no-argument toggle and explicit
+      numeric enable/disable arguments.
+- [ ] Trace the timer callback lifecycle and prevent =which-key--update= from
+      recursively scheduling or invoking itself through Monad/C.
+- [ ] Verify prefix popup, paging, disable/re-enable, and bounded callbacks in
+      the source gate and sanitizer build.
+
+** DOING Add global Blink Cursor minor mode [0/3] :editor:compat:tests:
+:PROPERTIES:
+:CUSTOM_ID: blink-cursor-minor-mode
+:CONTEXT: init.mon :: buffer.c :: lisp.c :: tests/blink-cursor-mode.mon
+:END:
+
+Goal: expose the existing native blink policy as an interactive global mode
+with Emacs-style toggle and numeric enable/disable arguments. Keep the mode's
+state in an image variable the C renderer can read without allocating or
+reflecting on every draw.
+
+Completion contract:
+- [ ] Define =blink-cursor-mode= as an interactive command that toggles with
+      no argument and obeys numeric arguments.
+- [ ] Route the C cursor renderer and temporary blink suppression through the
+      mode's scalar state without boxing on the render path.
+- [ ] Pass the focused mode regression and integrated source test gate.
+
+** DOING Integrate delimiter rainbow with Tree-sitter and paren selection [4/5] :editor:treesit:tests:
+:PROPERTIES:
+:CUSTOM_ID: treesit-rainbow-and-double-click-parens
+:CONTEXT: treesit.c :: treesit.h :: textprop.c :: paren.c :: main.c :: lisp/rainbow-delimiters.mon :: tests/rainbow-mode.mon
+:END:
+
+Goal: make Rainbow Delimiters a native Tree-sitter rendering layer so it never
+overwrites syntax/user face properties or scans every character after each
+command. Use the existing syntax-aware delimiter matcher to make a double
+click on any supported paren pair activate the region and move point to its
+mate.
+
+Completion contract:
+- [X] Derive delimiter depth from Tree-sitter captures and render it through
+      the face resolver without mutating text properties.
+- [X] Refresh delimiter captures with parser edits and prove strings/comments
+      retain their syntax faces and nested delimiters receive stable colors.
+- [X] Recognize a double click on any matching (), [], or {} pair, activate
+      the normal buffer region, and move point to the matching delimiter.
+- [X] Add executable regressions for native Rainbow rendering and matching
+      delimiter selection; document the user-visible behavior.
+- [ ] Run =make test= and the sanitizer gate, then verify actual GUI double-click
+      selection in a frame.
+
+Proof:
+- =make -j4 glemax= — PASS; the Tree-sitter query/rendering and native paren
+  click paths compile into the editor.
+- =./glemax --batch --load tests/rainbow-mode.mon= — PASS; Tree-sitter C
+  captures color nested delimiters in the renderer, preserve string/keyword
+  syntax and text properties, refresh shifted captures after edits, and stop
+  coloring when disabled.
+- =./glemax --batch --load tests/double-click-paren.mon= — PASS; simulated
+  successive native click timestamps select matching (), [], and {} pairs,
+  set the ordinary active region, move point to the mate, and reject strings
+  and comments.
+- =./glemax --batch --load tests/mark-command.mon= — PASS after migrating the
+  stale mark/Rainbow shell fixture into a Monad test.
+- =make test-monad-source= — PASS across the integrated source suite,
+  including the new Rainbow and double-click regressions. The new mark Monad
+  fixture was run directly after being added. Full =make test=, sanitizers,
+  and a live GUI click check remain open before this task can be marked DONE.
+
+** DOING Bound recursive Monad/C callback paths [3/4] :editor:tests:
+:PROPERTIES:
+:CUSTOM_ID: show-paren-bridge-recursion
+:CONTEXT: paren.c :: init.mon :: lisp/paren.mon :: tests/show-paren-dired-timer.mon
+:END:
+
+Goal: keep delayed Show Paren updates on the image-owned callback path and
+bound recursive Monad/C closure crossings before they can exhaust the editor
+thread's C stack. Bind its native scanner through a distinct host symbol so
+the Monad wrapper cannot capture itself. Convert callback language errors into
+a safe nil return with a detailed *Backtrace* report; retain earlier
+diagnostics and the active buffer state.
+
+Completion contract:
+- [X] Route delayed native scans through the image wrapper and cover a timer
+      event while Dired is active with a Monad regression.
+- [X] Bound re-entrant runtime and dynamic closure callbacks, contain thrown
+      Monad errors, and add a deterministic C ABI regression for recursive
+      host callback entry.
+- [X] Append later failures to *Backtrace* without erasing earlier reports;
+      cover repeated interactive failures and keep the buffer read-only.
+- [ ] Exercise the delayed callback in a real GUI idle cycle and verify that
+      the editor remains responsive and the *Backtrace* path remains available
+      for unrelated command errors.
+
+Proof:
+- =tests/show-paren-dired-timer.sh= — PASS; its Monad test initializes the
+  image, opens Dired, lets the delayed timer expire, dispatches it, and checks
+  24 additional idle dispatches without changing the active directory or
+  entering =*Backtrace*=. The timer callback is the Monad wrapper, while its
+  scanner alias names the distinct =show-paren-native-function= host binding.
+- Captured core for PID 156061 — repeated =call_lisp_procedure= and
+  =rt_closure_calln= frames identified bridge recursion. The source was the
+  ambiguous =show-paren-function= alias in =paren.mon= resolving back to the
+  Monad wrapper; it now captures the dedicated native binding.
+- =tests/show-paren.sh= and =make -j4 test= — PASS (2026-10-06); the latter
+  includes all editor integration checks and 10/10 differential cases.
+- =make test-monad-image= — PASS after adding a deliberately recursive
+  Monad-to-C callback cycle. Before the bridge bound, the test reproduced a
+  SIGSEGV inside =monad_value_call=; after the fix, recursion stops at 32
+  closure crossings, quarantines the repeating compiled callback, returns nil,
+  and verifies later retries cannot grow the recursion again.
+- ASan/UBSan build and =glemax_asan --batch --load
+  tests/show-paren-dired-timer.mon= — PASS with 24 idle dispatches after the
+  distinct native binding fix. Before that fix, the sanitizer run reproduced
+  repeated callback recursion reports in the same timer fixture.
+- =tests/interactive-error.mon= now dispatches two failing commands and checks
+  that the later *Backtrace* report is appended without erasing the earlier
+  one. Generic arbitrary memory faults still cannot safely resume in-process;
+  this work prevents and contains the reproduced recursive bridge failure.
+
+** DOING Build a structured Monad debugger report and navigable trace [3/5] :editor:debugger:diagnostics:tests:
+:PROPERTIES:
+:CUSTOM_ID: monad-backtrace-structured-debugger
+:CONTEXT: lisp.c :: monad_image.c :: lisp/backtrace.mon :: tests/interactive-error.mon
+:END:
+
+Goal: make =*Backtrace*= a first-class Monad debugger surface with clear,
+high-signal formatting and the runtime details Glemax actually knows. Show the
+condition and message, invocation context, callable contract, Monad/C bridge
+crossings, and recovery action in separate navigable sections. Preserve raw
+diagnostic evidence and explicitly identify unavailable source/frame data;
+never synthesize a language stack frame or source location.
+
+Completion contract:
+- [X] The report renderer separates incident, invocation, Monad callable,
+      bridge trace, and recovery sections while retaining the original
+      condition, message, arity, and help target.
+- [ ] Callback recursion diagnostics render the real outermost-first Monad/C
+      crossing chain with depth/limit and the actual quarantine/fallback state.
+- [X] Monad tests cover section content, repeated-report append behavior,
+      read-only mode, and navigation; C coverage checks any new diagnostic
+      frame transfer/lifetime contract.
+- [ ] GUI inspection confirms the trace is readable, frame navigation works
+      when a real source span exists, and absent source data is stated honestly.
+- [X] README/test context records the report model and exact focused/broad
+      proof commands.
+
+Guardrails: retain =debugger-mode= behavior, =special-mode= read-only semantics,
+=n/p/RET/q= controls, and non-destructive report append. Diagnostic rendering
+must not invoke Monad evaluation recursively while handling a Monad error. Keep
+the distinction between language errors (recoverable) and arbitrary invalid C
+memory faults (not safely resumable) explicit.
+
+Red proof (2026-10-06): the expanded =tests/interactive-error.mon= fails on the
+existing plain-text report with =*Backtrace* is missing its diagnostic title=.
+
+Implementation update (2026-10-07): compact debugger report with owned text
+properties, indexed bridge frames, function Help buttons, transient mouse-face,
+and captured definition source. Compiler-produced parse/type/runtime diagnostic
+records carry phase, source identity, byte columns and message; syntax and
+compiled callback errors preserve compiler output behind =d=. Header buttons
+visit exact emitted error locations; =s= also follows captured source. Syntax
+output includes source context and caret. Type diagnostics currently identify
+the rejected top-level form, explicitly labelled as such. Version 0 denotes
+unversioned live input. Complete language stack/locals/stepping remain open.
+
+Unicode rendering now rejects FreeType glyph index zero and lazily owns actual
+fontconfig fallback faces. Text-property overlays retain narrower ranges;
+property boundaries compare values, and index zero is present metadata.
+Shared native =kill-buffer-and-window= backs special-mode, debugger, Help,
+compiler-output and Dired quit, closing displayed splits while preserving the
+last ordinary window. A compiler-owned callback guard contains language errors
+and preserves persistent evaluator state; no hardware-fault recovery is claimed.
+
+Regression proofs: =make test-debugger-report test-monad-image=,
+=tests/buttons.mon=, =tests/backtrace-properties.mon=,
+=tests/backtrace-source.mon=, =tests/diagnostic-contract.mon=,
+=tests/special-mode-quit.mon=, and Obsidian =make test-font-unicode=.
+
+Recovery regression (2026-10-06): =tests/scratch-cj.mon= evaluates an unbound
+name through =C-j=, checks the compiler diagnostic appears in =*Backtrace*=,
+and then evaluates a top-level binding created before the error. This confirms
+that the evaluator failure is recoverable and preserves earlier REPL state.
+C-j submits the source unchanged and lets the persistent REPL print its result;
+wrapping source in =(display ...)= would turn definitions into nested forms.
+=tests/interactive-error.mon= also attempts to edit the report and checks
+that =special-mode= rejects the mutation while later reports append normally.
+
+** DOING Restore scratch evaluation [4/5] :editor:compat:tests:
+:PROPERTIES:
+:CUSTOM_ID: scratch-eval
+:CONTEXT: init.mon :: tests/scratch-cj.mon :: tests/eval-monad.sh
+:END:
+
+Goal: preserve the familiar Lisp Interaction command, persistent top-level
+definitions, and non-destructive recovery through the native Monad dispatch.
+
+Completion contract:
+- [X] Bind C-j in Lisp Interaction mode to eval-print-last-sexp and prove
+      both C-j and C-u C-j through keychord dispatch.
+- [X] Preserve top-level definitions in =C-j= and =C-x C-e= by submitting
+      forms unchanged to the persistent REPL before capturing its printed
+      result.
+- [X] Reproduce and fix interactive top-level value lookup through =M-:= when
+      sequentially evaluating =(define x 3)= then =x=.
+- [X] Report evaluation errors in =*Backtrace*= without losing the previous
+      REPL environment, and verify later evaluation still works.
+- [ ] Pass the integrated source gate from a clean process start.
+
+Proof so far:
+- =./glemax --batch --load tests/scratch-cj.mon= passed previously with the
+  recovery checks; the latest isolated run now exits 139 with a Monad JIT
+  SIGSEGV during evaluation. This is the remaining integrated blocker.
+- =sh tests/eval-monad.sh= — PASS (2026-10-06); C-x C-e and M-: route the
+  printed value without leaking it to stdout, and sequential M-: submissions
+  preserve =(define eval-expression-binding 3)= for the next evaluation.
+- GDB previously traced the scratch command-path crash to dropping a fresh
+  live-image command wrapper; dispatch now uses the editor-owned retained
+  command entry. The newly observed JIT fault needs its own diagnosis.
+
+** DOING Keep C Tree-sitter highlights exact during incremental edits [3/5] :editor:treesit:rendering:tests:
+:PROPERTIES:
+:CUSTOM_ID: incremental-c-treesitter-highlighting
+:CONTEXT: treesit.c :: textprop.c :: buffer_edit.c :: tests/c-mode-incremental-highlighting.mon
+:END:
+
+Goal: keep C syntax captures and their character offsets correct after every
+edit, including same-shape token changes and edits before or after the current
+viewport. Retain the syntax tree and update only the relevant visible ranges so
+typing does not flash, drift by one character, or require manual refresh.
+
+Completion contract:
+- [X] Refresh the exact edited byte interval as well as structural changed
+      ranges, with enough syntax context to complete neighboring tokens.
+- [X] Match full-refresh face maps after keyword completion, deletion,
+      multiline shifts, UTF-8 insertion/deletion, and a same-node-type query
+      predicate edit.
+- [X] Document the regression cases and their user-visible contract in
+      =tests/README.md=.
+- [ ] Pass the integrated source gate and ASan/UBSan gate from a clean build.
+- [ ] Verify sustained GUI typing has stable, correctly positioned C faces.
+
+Proof so far:
+- Before the fix, completing =ret= to =return= left the token unhighlighted
+  until a full =treesit-apply-highlights=, and a same-type identifier edit
+  retained a stale predicate capture.
+- =./glemax --batch --load tests/c-mode-incremental-highlighting.mon= — PASS;
+  compares every character's face map against a full query after insertions,
+  deletions, line shifts, UTF-8 edits, and a predicate-only edit.
+- =make -j4 asan= followed by
+  =ASAN_OPTIONS=detect_leaks=0 ./glemax_asan --batch --load
+  tests/c-mode-incremental-highlighting.mon= — PASS without sanitizer reports.
+- The latest =make test-monad-source= run SIGSEGVs in the preceding
+  =tests/scratch-cj.mon= fixture before reaching this syntax regression. The
+  focused normal and sanitizer syntax runs pass independently.
+- Incremental refresh unions the exact edit with structural changed ranges.
+  With no viewport, property offsets shift eagerly; with a viewport, suffix
+  offsets remain lazy and only the visible edit range is refreshed.
+
+** DOING Show frame numbers only when useful and keep drag selection steady [2/5] :editor:frames:rendering:tests:
+:PROPERTIES:
+:CUSTOM_ID: modeline-live-frame-number
+:CONTEXT: modeline.c :: frame.c :: frame.h :: tests/frame-keybindings-monad.mon :: tests/README.md
+:END:
+
+Goal: provide an option to show each live frame's stable number only while
+multiple frames are open, hide the indicator in a single-frame session, and
+keep the selected frame styled with the active modeline face. During mouse
+selection drags, reset blink timing and hold a solid block cursor until release.
+
+Completion contract:
+- [X] Add the =%F= format field and active/inactive face spans using the
+      current live frame ring.
+- [X] Extend the Monad frame-keybinding regression to require the field while
+      exercising frame creation, cycling, and deletion.
+- [ ] Verify the rendered field is empty for one frame and numbered for two;
+      verify the user option can disable it.
+- [ ] Cover drag cursor reset and solid-block lifetime in a GUI interaction
+      regression, including release restoring ordinary blink behavior.
+- [ ] Inspect two simultaneously visible GUI frames and document the output.
+
+Proof so far: =make -j4 glemax= and
+=./glemax --batch --load tests/frame-keybindings-monad.mon= — PASS.
+
+** DOING Stabilize Dired jump, scratch directory, and Show Paren callbacks [3/4] :editor:compat:callbacks:tests:
+:PROPERTIES:
+:CUSTOM_ID: stable-dired-jump-and-paren-timer
+:CONTEXT: lisp/dired.mon :: lisp/paren.mon :: paren.c :: init.mon :: tests/migrated-keymap-parity.mon :: tests/show-paren-dired-timer.mon
+:END:
+
+Goal: make =C-x C-j= useful from any buffer, give the unnamed scratch buffer
+the home directory as its default, and remove the timer's Monad/C closure cycle
+at its source. A callback must not require recursion quarantine during normal
+idle operation.
+
+Completion contract:
+- [X] From an unnamed scratch buffer, =C-x C-j= opens =~/=; from a visited
+      file, it opens that file's containing directory.
+- [X] Delayed Show Paren scanning runs on the native editor tick; repeated
+      Dired idle dispatches do not create callback recursion or enter
+      =*Backtrace*=.
+- [X] Focused Dired, Show Paren, scratch, frame, and Rainbow Monad regressions
+      pass; Dired migration keymap parity passes.
+- [ ] Add GUI idle-session evidence for the recurring callback report.
+
+Proof (2026-10-06): =make -j4 glemax= passes; =tests/dired-jump.mon= verifies
+scratch and visited-file dispatch; =tests/show-paren-dired-timer.mon= exercises
+24 delayed native ticks with Dired active; =tests/scratch-cj.mon=, the Dired
+migration parity fixture, frame fixture, Rainbow mode fixture, =tests/contracts.sh=,
+=tests/modeline-hotpath.sh=, and =git diff --check= pass. No GUI idle session
+was available in this turn, so the final checkbox remains open.
+The complete =make test-monad-source= gate also passed (2026-10-06), including
+the updated native-tick delay fixture and Rainbow interactive feedback checks.
+
+** TODO Save and restore shareable live editor images :editor:persistence:images:tests:
+:PROPERTIES:
+:CUSTOM_ID: shareable-glemax-live-image
+:CONTEXT: lisp/image.mon :: monad_image.c :: main.c :: minibuf.c :: tests/image-session.mon
+:END:
+
+Goal: add interactive commands to save the current Glemax session as a
+portable =.mimg= file and load a selected =.mimg= as a restored session. Both
+commands must use the minibuffer's path completion. A user must be able to
+send the file to another person, who can load it and recover the saved editor
+state without evaluating arbitrary startup input or damaging their current
+session on a failed load.
+
+Completion contract:
+- [ ] Define a versioned, validated .mimg format and an explicit compatibility
+      policy for Monad image/runtime versions and unavailable paths.
+- [ ] Persist and restore the live image plus editor-facing session state:
+      visited buffers and contents, modified/read-only flags, point/mark,
+      buffer-local mode state, window tree and scroll positions, selected
+      buffer/window, frame layout, and safe startup/runtime metadata.
+- [ ] Add interactive save/load commands with path completion, atomic writes,
+      validation before replacing live state, and non-destructive error reports
+      in =*Backtrace*=.
+- [ ] Add cross-process Monad regressions: save in one process, load in a fresh
+      process, compare restored state, reject corrupt/newer images safely, and
+      confirm the original session survives failed loads.
+- [ ] Document the portable sharing workflow and limitations.
+
+** DOING Restore migrated features and research Guile embedding [3/4] :compat:research:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-guile-embedding-restoration-research
+:CONTEXT: docs/guile-embedding-research.md :: tests/README.md :: ../monadc/context/embedding.org
+:OWNER: Codex current restoration coordinator
+:END:
+
+Goal: verify the current migrated module behavior, repair demonstrated
+single-image embedding regressions, and use primary-source Guile research and
+matched benchmarks to guide performance work without losing Scheme-shaped
+extension semantics or the compiler's typed native path.
+
+User clarification (2026-10-03): the embedding performance target is raw,
+unboxed native data and calls, as specified by =../monadc/src/embed/README.org=.
+Optimizing boxed allocation with a small-integer cache does not meet that
+target. The proposed cache was removed; performance work must remove the
+universal-value bridge from inferred closed calls and validate the resulting
+native ABI and machine-code path. Dynamic introspection remains an explicitly
+documented current implementation boundary, never the target representation.
+
+Completion contract:
+- [X] Create and use a reusable Guile research skill; publish sourced API,
+      VM/JIT, representation, allocation, and inference-boundary findings.
+- [ ] Audit all migrated modules and their behavior coverage; repair confirmed
+      failures with focused regressions and record remaining feature gaps.
+- [X] Measure real embedding bottlenecks and validate improvements with matched
+      checked workloads plus ownership/error regressions.
+- [X] Run the public editor gate and affected embedding/sanitizer gates and
+      record the integrated outcomes.
+
+Guardrails: preserve existing edits and 0-based coordinates; retain a single
+Monad evaluator. Timings establish only the measured workload. This local
+restoration/research slice excludes commit/push/CI and unrelated backlog work.
+The coordinator owns this heading, skill, research, and integration; module
+audit and embedding packets must report exact ownership before edits.
+
+Integrated proof (2026-10-03; partial, not DONE):
+- =guile-embedding-research= skill created/used; skill validator — PASS.
+  Primary-source findings and versioned source inspection are in
+  [[file:../docs/guile-embedding-research.md][Guile embedding research]].
+- =make test-monad-image= — PASS; 100 raw query calls, zero generic primitive
+  adapter entries. IR proves a native =i64 ()= import, not a whole-editor
+  no-allocation claim.
+- =sh tests/output-ports.sh= and =sh tests/default-variable-parity.sh= — PASS.
+- =sh tests/closure-rest-parity.sh=, =sh tests/treesit-query-literals.sh=,
+  =sh tests/alist-boundary.sh= and =tests/run.sh smoke= — PASS (32 smoke
+  assertions). The dotted alist regression now passes through both bridge
+  directions and exact compiled =cdr= tail access.
+- =sh tests/savehist-persistence.sh persistence= — PASS; repeated extensionless
+  loads and a fresh session restore histories and string/list/symbol values.
+- Monad =./make test codegen branches collections strings --no-build
+  --no-contracts --jobs 2= — PASS, 33/33, including byte-exact multiline literal
+  regression. Source markers no longer enter Tree-sitter query strings.
+- The initial =make test= failure reproduced stale =Int= storage after setting
+  =savehist-autosave-interval= to =False=. The binding now infers =Optional Int=;
+  savehist uses =Number?= guards so numeric zero remains an interval. The
+  regression is in =tests/savehist-nullable.mon=, and process persistence/mode
+  coverage remains in =tests/savehist-persistence.sh=.
+- A stale show-paren idle timer was not replaced after disabling and re-enabling
+  with a changed delay. The native command now invokes the Monad
+  =show-paren--stop-timer= helper; =tests/show-paren-delay.mon= and the existing
+  show-paren integration suite pass.
+- =rainbow-delimiters-mode= treated negative numeric arguments as enable. Its
+  argument rule now follows minor-mode semantics, with a focused
+  =tests/rainbow-mode.mon= regression and the wider rainbow integration test.
+- Integrated gate (2026-10-04): =make test= — PASS. The target completed all
+  host/runtime contracts, =make test-monad-source= (22 programs), all 24 module
+  loads plus 15 behavior markers, visual/mode tests, and the differential
+  runner (10 passed, 0 failed). API-presence and indexing remain explicit
+  report-only surveys. MonadC runtime, ASan/UBSan, TSan, SDK and QTT proof gates
+  pass as recorded in the embedding work items below and in
+  =../monadc/TODO.org=.
+- =sh tests/all-lisp-modules-monad.sh= — PASS; loads all 24 modules and checks
+  15 behavior markers. Its regressions exposed strict-Boolean and dynamic-call
+  mistakes in =files.mon='s auto-mode selector, plus polymorphic enumeration
+  failure in =minor-mode.mon=. Explicit nil testing and a locally bound mode
+  procedure now dispatch to =c-mode= for visited C files; explicit registry
+  traversal returns all registered modes.
+- Monad =./make test-embedding= — PASS, 61 tests plus 3 QTT foreign proof tests.
+  The live binding redefinition, SDK isolation, and migrated path regressions
+  pass. Monad REPL gate still has reported failures; no suppression.
+- Sanitizer exposed two UAFs: a borrowed LLVM name used after renaming, and
+  transferred =default-directory= reused during buffer creation. Fixes are
+  regression-backed. Integrated sanitizer output/default/point commands — PASS
+  (=detect_leaks=0=, therefore no leak claim). Monad
+  =./make --jobs 2 test-embed-runtime --sanitize= — PASS, 11 C regressions and
+  five benchmark harness tests. Full compiler/JIT instrumentation is separate.
+- The earlier =make test= failure at the nullable savehist interval and the
+  native query reflection crash were resolved by the focused changes above.
+  The integrated =make test= run (2026-10-04) now passes, including the savehist
+  mode/persistence checks and cold native query reflection contracts.
+
+** DOING Restore Monad interactive dispatch, nested prompts, and completion :editor:compat:tests:
+:PROPERTIES:
+:CUSTOM_ID: helpful-introspection-command-parity
+:CONTEXT: lisp.c :: minibuf.c :: init.mon :: tests/describe-function.sh
+:END:
+
+Goal: keep C-h v/f, M-x, and key-driven command dispatch as fast and as
+informative as their Emacs counterparts while the editor moves fully to the
+Monad image.  Candidate lists must remain cached, image-defined interactive
+procedures must be discoverable, and failures must identify the command,
+arity, and recovery path.
+
+Completion contract:
+- [X] Cache the variable candidate list and cover repeated C-h v calls.
+- [X] Cache C-h f candidates behind O(1) definition/documentation generations;
+      warm calls reuse the rooted list and cold builds use indexed names plus
+      one sort/unique pass instead of quadratic scans.
+- [X] Profile the cold C-h f path by stage and remove per-candidate
+      =lisp_lookup= calls. The first measured miss spent 4,871 ms in 698
+      lookups; the indexed function-name inventory reduced the measured miss
+      to 50.672 ms (49.989 ms generation/documentation synchronization,
+      0.293 ms list construction; 956 unique names). Profile with
+      =GLEMAX_PROFILE_FUNCTION_COMPLETION=1.
+- [ ] Reduce the remaining ~50 ms cold inventory synchronization and add a
+      time-budget regression; retain the current warm-cache behavior.
+- [X] Fix the =rainbow-mode= crash after =find-file= on a large Monad source
+      file. Lexical scan/cleanup counters now use =set!=, with the scanner's
+      =state.write= effect declared in its typed signature.
+- [X] Provide C-h f with signature, documentation, bindings, references,
+      debugging, source, and property sections.
+- [X] Mark native commands interactive and include image commands in M-x.
+- [X] Route M-x and M-: through the direct native minibuffer lifecycle while
+      keeping their bindings in =init.mon=.
+- [X] Make keymap-bound Monad procedures and Dired discoverable through
+      =commandp=, =command-names=, and prefix/exact M-x completion.
+- [X] Keep C-n/C-p on Marginalia rows instead of the description column.
+- [X] Make C-x h and C-x C-f cancellation/error paths deterministic.
+- [X] Make =C-x h= dispatch the named Monad =mark-whole-buffer= command, activate
+      the accessible region, preserve the mark-ring push, and cover it in a
+      Monad-native regression.
+- [X] Restore filename completion, C-s isearch variable updates, and Dired
+      buffer-local state across the Monad/C object-space boundary.
+- [ ] Keep the initial =C-x C-f= directory abbreviated under =$HOME= while
+      directory scanning and file opening continue to use expanded paths.
+- [X] Restore the Dired movement/action keymap and global =C-x C-j= binding
+      from old =lisp/dired.scm= plus =C-c 1= and =C-c 2= text-mode bindings
+      from =init.scm=; cover all of them with Monad parity and dispatch checks.
+- [X] Preserve command procedure ownership and identity in a reentrant
+      before/after key-hook snapshot when command-loop state is updated or a
+      recursive edit mutates the active keymap entry.
+- [ ] Reproduce repeated nested C-h C-f in the GUI without a native crash.
+- [X] Keep optional-argument minibuffer commands callable from C-n/C-p and
+      history keys after migration to Monad-native dispatch.
+- [X] Verify M-: displays the Monad result in the echo area without stdout or
+      the old empty-list result.
+- [ ] Verify completion still works after C-g and reopening C-x C-f/M-x.
+- [ ] Add dependency-closed source/reference indexing for Monad functions.
+- [ ] Add a GUI minibuffer integration test for row navigation with rendered
+      Marginalia columns.
+
+Proof for the restored file/interactive paths:
+- =simple.el.gz= has =mark-whole-buffer= (line 1582),
+  =beginning-of-buffer= (1387), =end-of-buffer= (1407), =kill-region= (5890),
+  =kill-line= (6729), and =transpose-lines= (8824). Glemax's corresponding
+  C command registrations are in =src/lisp.c=: =beginning-of-buffer=,
+  =end-of-buffer=, =delete-char=, =delete-backward-char=, =delete-indentation=,
+  =transpose-lines=, =kill-line=, =kill-region=, and =delete-region=.
+  These are candidates for the initial C-to-Monad command migration sequence;
+  keep buffer mutation and marker operations as host primitives until their
+  contracts are migrated independently.
+- =./glemax --batch --load tests/mark-whole-buffer.mon= — PASS; the named
+  Monad command is interactive and =C-x h= leaves point at =point-min=, mark
+  at =point-max=, and the mark active even with transient mark mode off. It
+  verifies the keymap binding is a command and that the previous mark remains
+  available through =C-u C-SPC=. Emacs =simple.el= implements this with two
+  =push-mark= calls and =goto-char (minibuffer-prompt-end)=; Glemax's Monad
+  version uses its native =set-mark-command= operation to push the previous
+  mark, then moves the mark to the accessible end and point to the accessible
+  beginning. Minibuffer prompt handling remains future work.
+- =make test-monad-source= — FAIL; it reached =tests/modeline-format-visible.mon=
+  and segfaulted before the new test's registered line. The focused Monad test
+  above passes independently. The run also reports the in-progress
+  =lisp/ert.mon= module is skipped after compile errors; this did not stop the
+  focused regression.
+- =tests/files-isearch-dired.sh= — PASS; native =read-file-name= is present,
+  =find-file= is interactive, C-s updates =isearch-string= without a
+  same-space error, and =dired= creates a real listing with local directory
+  state.
+- =tests/contracts.sh=, =tests/describe-key.sh=,
+  =tests/interactive-command-surface.sh=, and
+  =tests/interactive-dispatch-regressions.sh= — PASS after the fix.
+- =tests/mx-completion.sh= and =tests/minibuffer-map-monad.sh= — PASS;
+  M-x exposes exact/prefix/all candidates (including Dired and isearch) and
+  its native TAB/RET minibuffer map is installed without the legacy image.
+- =tests/eval-monad.sh= — PASS; C-x C-e keeps the evaluated value out of
+  process stdout and sends it through the echo/message path, while
+  =eval-print-last-sexp= continues to insert its result in the buffer.
+- =tests/eval-monad.sh= now also enters M-: through the real key dispatch with
+  batch input, proving that (+ 1 2) displays =3= through the message channel
+  and leaves stdout for the =Eval: = prompt.
+- =make test-monad-source= — PASS (2026-10-04), including C-h f report and
+  candidate-cache regressions.
+- Cold C-h f stage profile (2026-10-04): initial miss =4918.908 ms=,
+  dominated by candidate lookup (4,871.281 ms); optimized miss =50.672 ms=.
+  Warm cache and definition/doc invalidation regression passes.
+- =tests/migrated-keymap-parity.mon= — PASS; checks Dired's original command
+  bindings, dispatches =C-x C-j= into Dired, and verifies the two text-mode
+  bindings from =init.scm=.
+- =tests/rainbow-mode.mon= — PASS on the normal stack; visits the 40,320-byte
+  =init.mon= file, toggles Rainbow mode on and off through interactive
+  dispatch, and retains the small-buffer color/cleanup assertions. The crash
+  came from =setq= writing the editor's variable namespace instead of advancing
+  the lexical loop counters, which made the full-buffer loops nonterminating.
+- =../monadc/make test codegen --name while --no-build --no-contracts
+  --fail-fast= — PASS, 11/11; confirms the compiler's native loop lowering
+  remains correct and localizes this regression to the editor module's use of
+  =setq= instead of =set!=.
+- =make -j4 test= — PASS (2026-10-06), including the complete Monad source
+  suite, embedded image/editor tests, editor integration checks, and all 10
+  differential cases with only the two documented survey files reporting
+  expected differences.
+- =./glemax --batch --load tests/describe-function-cache-warm.mon
+  --load tests/describe-function-cache-invalidate.mon <
+  tests/describe-function-cache.input= — PASS; repeated use builds once and a
+  later Monad definition invalidates and rebuilds the candidate inventory.
+- =tests/file-completion.mon= — PASS; file completion returns relative and
+  directory-prefixed paths. The shell wrapper is no longer in =make test=.
+- Focused Monad keymap fixtures now dispatch isearch printable input through a
+  range-initialized keymap and route minibuffer navigation bindings through
+  native actions. Hook writes now retain borrowed command procedures before
+  entering the consuming binding setter. The source gate and the full
+  =make test= gate pass with these regressions. GUI reproduction of the
+  reported nested-command crash and cancellation followed by reopening
+  completion remain outstanding; the current Wayland session is locked, so
+  GUI input automation could not be run here.
+- PASS (2026-10-04): =tests/keychord-binding-snapshot.mon= replaces the active
+  keymap entry from inside its dispatched command, collects garbage, and
+  dispatches the replacement. The before/after hooks retain a stack-scoped
+  procedure/name snapshot, so nested dispatch never re-reads a mutable
+  Obsidian binding after user code returns. =make test-monad-source= passes
+  with the regression included.
+- PASS (2026-10-04): =tests/keychord-embedding-hotpath.sh=,
+  =tests/interactive-dispatch-regressions.sh=, and =tests/eval-monad.sh= pass
+  after the snapshot change. The command-name hot-path metric now expects the
+  single cached resolution shared by both hooks.
+
+
+** TODO Whole-tree Monad function fuzz/performance census :tests:build:research:
+:PROPERTIES:
+:CUSTOM_ID: whole-tree-monad-function-census
+:CONTEXT: tests/bench/functions.py :: tests/bench/README.md :: ../monadc/context/embedding.org
+:END:
+
+Goal: turn the structural `.mon` inventory into broad, reproducible performance
+coverage without executing arbitrary editor effects or inventing invalid
+arguments. The safe first stage is available as `make bench-functions`; it
+reports hundreds of definitions and executes only explicit list/timer fixtures.
+
+Completion contract:
+- [ ] Add compiler/type-directed argument generators for Int, Float, Bool,
+      String, Char, Symbol, List, and user records, with deterministic seeds.
+- [ ] Build dependency-closed temporary images that pull required globals and
+      helper functions while rejecting ambiguous names, cycles, and missing
+      certificates before execution.
+- [ ] Add isolated buffer/frame/file snapshots, effect budgets, timeout and
+      allocation ceilings, and subprocess reset/replay for stateful functions.
+- [ ] Expand the safe fixture corpus until every eligible pure function has a
+      correctness-checked timing row; keep effectful/unsupported definitions
+      visible as skipped with a reason.
+- [ ] Compare matched workloads against the existing Monad/Guile/Emacs matrix
+      only where semantics and calling conventions are genuinely equivalent.
+- [ ] Gate report integrity and crash/timeout detection in CI without imposing
+      machine-dependent performance thresholds.
+
+Guardrails: generated code must never write user files, open unbounded
+processes, call network APIs, or silently treat a skipped function as tested.
+Unknown parser forms remain inventory diagnostics until the Monad reader can
+certify them.
+
+** Embedding/completion performance regression contract (2026-10-02)
+:PROPERTIES:
+:CUSTOM_ID: embedding-completion-performance-contract
+:CONTEXT: tests/bench/README.md :: completion.c :: ../monadc/context/embedding.org
+:END:
+
+User preference: compare Monad, Guile and Emacs together for every workload,
+with three visible checked statuses. A check denotes validated execution;
+speed and behavioral completeness require separate evidence.
+
+The fourteen-workload =make bench= matrix retains raw samples/checksums in
+=build/bench/latest.json=. Its coverage and measurement limits live in
+=tests/bench/README.md=. Keep performance timings opt-in; =make test= gates
+the report integrity and =tests/completion-core.c= allocator contract.
+
+Focused evidence: =bash tests/run.sh completion= matches 21 Emacs results;
+=make test-completion-core= proves repeated prefix/all-completion queries
+release their results, and a prefix scan allocates only its returned value.
+Programmed completion receives nil/t/lambda actions and the caller's optional
+predicate. Case folding is ASCII only and configured with
+=(setq completion-ignore-case True)=. Runtime sequence operations retain
+proper-list semantics, while pair cdr and the image bridge preserve improper
+tails, covered by =tests/alist-boundary.sh= and the Monad cdr fixture.
+
+Compiler evidence: deep car/cdr graphs release without recursive stack growth,
+and string-only lambda bodies remain executable instead of being consumed as
+docstrings. SDK artifacts are explicit editor link dependencies, protected by
+=tests/monad-sdk-relink.sh=.
+
+Verification (2026-10-02): =make -j4 test= passes the full editor gate
+(10 differential cases, 0 failures; two documented surveys). Both
+=make test-completion-sanitize= and =./make test-embed-runtime --sanitize=
+pass. =make -j4 bench= validates all thirteen rows with five measured samples
+and one warmup; raw data is =build/bench/latest.json=. On this host, Monad's
+completion try/all/exact medians are about 236/160/76 microseconds versus
+Guile's 495/442/447 and Emacs's 400/210/97. These are operation timings under
+the documented adapters, not general language-speed guarantees. Guile remains
+faster on cached scalar reads/writes and list construction/traversal.
+
+Remaining measured/design boundaries: dynamic list allocation/traversal,
+certified arithmetic source publication (the typed identity path succeeds),
+source startup/reload latency, native reader contention, Unicode case folding,
+and the existing incomplete extension/runtime surface remain follow-up work.
+
+** DONE Invalidate *Messages* motion geometry on log append [3/3] :editor:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-messages-append-motion-cache
+:CONTEXT: minibuf.c::log_to_messages :: buffer_edit.c::buffer_edit_insert :: wm.c::update_window_scroll :: tests/messages-motion.mon
+:END:
+
+Goal: make each *Messages* append participate in the canonical buffer-edit
+invalidation path, so cursor movement and viewport scrolling never reuse line
+or wrap geometry computed before the log changed, while preserving the user's
+active history position and passive tail-follow behavior.
+
+Completion contract:
+- [X] A Monad regression covers cursor stability and continued movement after
+      log appends while reading older *Messages* output.
+- [X] Appending messages invalidates buffer movement/layout caches without
+      recording ordinary user undo edits or pulling the active cursor to tail.
+- [X] Focused and full editor tests pass, and this task records reproducible
+      proof alongside the established boundary/tail-follow regression.
+
+Guardrails: preserve text properties, marker/window point adjustments, no-undo
+message semantics, the active historical cursor, and passive tail-follow.
+
+Proof (2026-10-04): =tests/messages-motion.mon= checks that logging while point
+is in older output preserves both buffer point and selected-window point, then
+continues cursor motion from that location. =log_to_messages= now appends via
+=buffer_edit_insert= with flags zero, applying the canonical line/wrap-cache
+and edit-serial invalidation without undo entries or interactive edit hooks;
+the existing boundary-message and passive-tail checks remain green. Focused
+=./glemax --batch --load tests/messages-motion.mon= — PASS;
+=make test-monad-source= — PASS; =make test= — PASS (10 differential cases,
+0 failed; API/indexing surveys retain documented differences).
+
+** DONE Test *Messages* paging while output arrives [3/3] :editor:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-messages-paging-output-interleaving
+:CONTEXT: tests/messages-motion.mon :: minibuf.c::log_to_messages :: wm.c::scroll_up_command :: wm.c::scroll_down_command
+:END:
+
+Goal: keep the selected *Messages* cursor attached to the user's historical
+position when messages are appended between page motions, and keep page-back
+cursor correction within the visible page. The batch regression covers the
+observable cursor contract; a rendered-window assertion belongs with the
+separate GUI viewport task below.
+
+Completion contract:
+- [X] Monad regression checks forward/backward page cursor semantics and
+      appending a message while paging through older output.
+- [X] The complete editor test gate passes with the regression enabled.
+- [X] Proof and any remaining rendered-viewport limitation are recorded here.
+
+Guardrails: retain the normal rule that point remains at its absolute position
+while visible, and moves only as needed to stay visible after paging. Keep
+passive tail-following and active historical-window behavior intact.
+
+Proof (2026-10-04): =tests/messages-motion.mon= initially failed because its
+forward-page assertion expected point to move even while it remained visible.
+The regression now matches the cursor contract: forward paging preserves the
+anchored point; backward paging keeps point within the visible page; appending
+a message while paging preserves the selected *Messages* point. Focused
+=./glemax --batch --load tests/messages-motion.mon= — PASS; =make test= — PASS
+(10 differential cases, 0 failures; the API-presence and indexing surveys
+report their documented differences). No defect was reproduced in the
+keyboard paging path; the physical wheel path is tracked separately below.
+
+** DONE Expose and test *Messages* viewport start [3/3] :editor:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-messages-viewport-regression
+:CONTEXT: lisp.c::lisp_window_start :: buffer.c::find_start_position :: tests/messages-motion.mon :: minibuf.c::log_to_messages
+:END:
+
+Goal: expose and verify the *Messages* window start through the same canonical
+geometry calculation used by rendering, then preserve that start while output
+arrives during navigation. The batch fixture models an 80-by-24 window and
+asserts the actual logical viewport start for forward and backward paging.
+
+Completion contract:
+- [X] Expose the canonical window start through a useful window API.
+- [X] Monad regression checks forward/backward viewport movement and verifies
+      message appends preserve the active scrolled viewport.
+- [X] Run the focused regression and complete editor gate; record that the
+      renderer uses the same viewport start calculation.
+
+Guardrails: derive the reported start from the canonical renderer calculation,
+not a second approximate scroll implementation. Preserve point semantics,
+wrapping, truncation, and per-window scroll state.
+
+Proof (2026-10-04): =window-start= delegates to =find_start_position=, the
+canonical calculation consumed by =draw_buffer=. =tests/messages-motion.mon=
+checks that C-v advances this start, M-v restores it, and logging while the
+window is scrolled preserves both start and point. Focused fixture — PASS;
+=make test= — PASS (10 differential cases, 0 failures); =make asan= — PASS;
+=ASAN_OPTIONS=detect_leaks=0 ./glemax_asan --batch --load
+tests/messages-motion.mon= — PASS. =make test-gui= skips native Wayland input
+automation in this session, so pixel-level compositor output is not claimed.
+
+** DOING Repair and test mouse wheel scrolling [1/3] :editor:tests:windows:
+:PROPERTIES:
+:CUSTOM_ID: work-mouse-wheel-scroll
+:CONTEXT: main.c::scroll_callback :: wm.c::scroll_up_command :: wm.c::scroll_down_command :: tests/messages-motion.mon
+:END:
+
+Goal: make physical wheel input move the viewport in the expected direction in
+the window under the pointer, while preserving the selected window's buffer
+and point when scrolling another pane. Cover the real GLFW callback path so
+keyboard paging tests cannot stand in for wheel behavior.
+
+Completion contract:
+- [ ] A reproducible test sends wheel-up and wheel-down input and checks the
+      canonical viewport start moves and returns in the correct direction.
+- [ ] Scrolling a non-selected window preserves the selected window and its
+      cursor while updating only the hovered window.
+- [X] The focused wheel regression and full editor gate pass; proof records
+      any display-system skip explicitly.
+
+Guardrails: retain Ctrl-wheel text scaling, event-frame routing, per-window
+point ownership, smooth wheel offsets, and current key-scroll semantics.
+
+Proof (2026-10-04): the callback previously discarded GLFW's wheel magnitude
+and forced every event to two lines. It now accumulates fractional offsets per
+window and converts whole wheel units to two-line motion. The pure offset
+regression covers full, fractional, reversed, and non-finite input;
+=tests/mouse-wheel-scroll.c= — PASS under ASan/UBSan; =make test= — PASS.
+=make test-gui= reports the physical-event regression SKIP because this
+session uses native Wayland, which xdotool cannot target. Wheel direction in
+the actual callback and scrolling over a non-selected pane remain unverified
+until the X11 GUI integration test can run.
+
+** DONE Preserve cursor and scroll position while reading *Messages* [3/3] :editor:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-messages-active-navigation
+:CONTEXT: minibuf.c::log_to_messages :: wm.c::scroll_up_command :: tests/messages-motion.mon
+:END:
+
+Goal: keep message logging from pulling the active *Messages* cursor or its
+selected window back to the log tail while the user moves or scrolls through
+older output, while passive windows at the tail continue following new output.
+
+Completion contract:
+- [X] A Monad regression reproduces the cursor jump caused by an end-of-buffer
+      movement message and fails before the fix.
+- [X] The active buffer/window remain at the chosen point through cursor
+      movement, scroll-boundary messages, and later appends; passive log views
+      still follow output.
+- [X] Focused Monad and full editor gates pass, and the behavior/proof is
+      documented here.
+
+Guardrails: preserve ordinary point/scroll semantics and the existing
+background follow-at-end behavior. Keep behavior assertions in =.mon=; use
+host GUI coverage only where the rendered window cannot be observed through
+the editor's Monad surface.
+
+Proof (2026-10-04): =tests/messages-motion.mon= first failed against the old
+message logger because end-of-buffer feedback advanced the active point. The
+fixture now checks =next-line=, =previous-line=, three real =C-v= scrolls at
+the log boundary, stable selected-window point after the generated messages,
+direct append while *Messages* is selected, and passive tail-follow in a second
+window. =make test-monad-source= and the complete =make test= gate pass; the
+differential runner reports ten passing cases, zero failures, and only the two
+documented API/indexing surveys. =tests/README.md= records the Monad regression.
+
+** DOING Coordinate embedding benchmarks with completion parity [1/2] :tests:compat:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-completion-coordination
+:CONTEXT: /home/l/xos/projects/c/monadc/TODO.org :: work-embedding-three-runtime-performance
+:OWNER: Codex root 01a0fd79 (benchmark integration)
+:END:
+
+Goal: integrate validated Monad/Guile/Emacs Lisp embedding comparisons while
+preserving the independent LLM's completion parity work and proving the
+combined Glemax tree through the public differential gate.
+
+Completion contract:
+- [X] Publish the reproducible three-runtime benchmark command and scope,
+      including compiler-emitted unary and nullary scalar call workloads.
+- [ ] Rerun completion differential coverage and the public Glemax gate
+      against the integrated tree, recording failures and remaining parity gaps.
+
+Coordination (2026-10-02): this worker owns compiler benchmark additions and
+host-safety audit. New =tests/cases/completion.mon= / =completion.el= and
+=minibuf.c= completion changes are reserved to the external concurrent LLM.
+Please claim a separate heading for completion and reread this record before
+editing benchmark files. This integration slice excludes commit/push/CI and
+does not claim all Guile-era features or compiler embedding cycles complete.
+
+Integrated benchmark evidence (2026-10-04): =make bench
+BENCH_ARGS='--repeat 5 --warmup 1 --json
+build/bench/embedding-cycle-2026-10-04-followup.json'= passes all fourteen
+workloads (42 checked backend samples). Compiler-emitted Monad unary and
+nullary scalar calls measure 1.4 ns and 1.2 ns versus Guile 54.9 ns and 47.7
+ns, respectively. Guile remains faster on cached reads/writes, list build and
+traversal; Emacs is faster on completion try. The string-create row has a noisy
+63.3% maximum CV. The report and raw samples are retained; no loss is hidden.
+Completion differential and public editor gates remain the second unchecked
+contract.
+
+Combined gate update (2026-10-04): the default =make bench= now runs both the
+14-row Glemax suite and the six-workload dynamic embedding C API suite. It
+executes 15 Glemax harness tests plus nine embedding-report contract tests,
+then requires Monad's median to strictly beat Guile on all 20 benchmark rows.
+The run passed all 42 Glemax result cells and 126 timed embedding checks, with
+all 14 + all 6 speed rows green. The embedding report is
+=../monadc/src/embed/build/compare/results.json=; the Glemax report is
+=build/bench/latest.json=. Completion differential coverage and the public
+Glemax gate remain open and are not implied by performance results.
+
+** DONE Complete MonadC/Mimg embedding port [6/6] :build:compat:diagnostics:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-monadc-mimg-embedding
+:CONTEXT: /home/l/xos/projects/c/monadc/context/embedding.org :: public embedding lifecycle
+:END:
+
+Goal: make Glemax use the current MonadC SDK and Mimg/runtime lifecycle as its
+only evaluator and loader, so the GUI, batch path, REPL, native editor
+bindings, and startup files all execute the same Monad image without Guile
+headers, Guile symbols, or stale in-tree embedding paths.
+
+Completion contract:
+- [X] Glemax's Makefile discovers the current MonadC SDK headers/libraries and
+      links the current compiler, embed, live-runtime, and runtime artifacts.
+- [X] A focused host/image regression opens, loads, evaluates, and closes a
+      Monad image, including a diagnostic failure and a dynamic editor binding.
+- [X] Batch evaluation, file loading, interactive evaluation, and the REPL
+      use the same persistent image and preserve errors/output correctly.
+- [X] Compiler/JIT failures are presented through a Glemax-owned Monad
+      diagnostic renderer with a stable summary, source context, and optional
+      technical details; raw ORC/LLVM wording is not the primary output.
+- [X] The public Glemax build and focused Monad tests pass without Guile
+      includes, Guile runtime libraries, or compatibility aliases.
+- [X] The relevant MonadC embedding/Mimg surface is extended only where the
+      host contract cannot otherwise be implemented, with its own regression.
+
+Guardrails: preserve the existing user migration in this checkout; do not
+reset unrelated edits. Keep the 0-based Glemax coordinate contract unchanged
+while repairing embedding. Mark each checkbox only after its command and
+regression evidence has passed.
+
+Progress evidence (2026-10-01; task remains =DOING=):
+- PASS: =make -B glemax= builds the public binary against the staged MonadC
+  compiler/embed/live/runtime libraries.
+- PASS: =tests/monad-runtime-surface.mon= covers host predicates, list boxing,
+  protected =catch=, string ports, character/line/datum reads, EOF, and close.
+- PASS: =tests/monad-diagnostics.sh= verifies Monad-owned diagnostics preserve
+  =tests/fixtures/diagnostic-missing.mon= instead of falling back to =<input>=.
+- PASS: =bash tests/run.sh smoke= — 31 migrated assertions pass after the
+  concrete list-length/list-ref, equality, character-order, alist, and insert
+  compatibility fixes.
+- PASS: =make test-monad-editor= and =make test-monad-image= both pass; the
+  image gate intentionally exercises and renders a negative load diagnostic.
+- PASS: file-loaded forms now call the named live-evaluator entry point, so
+  parser, inference, JIT, and runtime diagnostics carry the originating module.
+- PASS: =string-ref= is now an explicit Monad host binding, with boundary
+  coverage in =tests/monad-runtime-surface.mon=; independently loaded migrated
+  modules no longer depend on an =init.mon= helper definition.
+- PASS: embedded Prelude imports now tolerate an already-coherent effect
+  judgment instead of aborting on reordered/duplicate interface metadata;
+  repeated batch boots no longer report the spurious =Data.Set= failure.
+- PASS: REPL shared-object cache publication handles =EXDEV= (the usual
+  =/tmp= to home-cache filesystem split), so verified Prelude artifacts are
+  retained atomically and reused on later boots.
+- PASS: failed explicit or user-init Monad loads render their source/form
+  diagnostic, report a concise skip message, and continue into the next batch
+  form instead of terminating Glemax.
+- PASS: live-image file loading no longer rebuilds the complete reflection
+  table after every top-level form; documentation is refreshed lazily on the
+  first docs/completion query.  With LLVM's redundant per-pass verifier
+  disabled by default (still available via =MONAD_REPL_VERIFY_EACH=1=), warm
+  batch startup dropped from roughly 20 seconds to roughly 3 seconds while
+  retaining full Prelude and all 24 migrated modules.
+- PASS: the live evaluator now supports atomic multi-form batches: each file
+  still parses/forms in order (so native Syntax transformers remain visible),
+  while LLVM verification/JIT materialization happens once per file.  The
+  complete startup path is now about 1.8 seconds on this checkout, with the
+  source-form fallback retained under =GLEMAX_BATCH_MODULES=0=; the 24-module,
+  23-theme, Which-Key, Rainbow, diagnostics, and image/editor gates pass.
+- PASS: image-defined procedure metadata survives fresh live-image wrappers,
+  so =set-procedure-property!= and =commandp= observe interactive metadata;
+  =tests/rainbow-mode.sh= is green on the batched and source fallback paths.
+- PASS (2026-10-02): =make test= is green through the complete public gate,
+  including native frame bindings, interactive evaluation, all migrated
+  modules/themes, Tree-sitter, which-key, and the differential cases (9 pass,
+  0 fail; the two explicitly report-only surveys remain informational).
+- OPEN: Guile-compatible file input ports and current-port plumbing still need
+  the remaining file/current-port surface and broader regression coverage.
+- PASS: repeated Monad startup no longer reports an incoherent imported
+  =Data.Set= effect judgment; duplicate/reordered coherent judgments are
+  accepted by the compiler contract.
+- PASS: live-image dynamic globals are persisted across REPL arena resets,
+  and captured recursive closures retain their environment even in generated
+  image wrappers; numeric ordering on erased Lisp values now uses the numeric
+  lane instead of silently becoming equality.  The focused delayed
+  =show-paren= and =rainbow-mode= regressions cover these paths.
+- OPEN: top-level list-valued image bindings still need persistence coverage;
+  =describe-variable.sh= currently uses a string value because a list definition
+  can round-trip as =nil= at the host bridge.
+
+** DOING Implement Guile-compatible Monad input ports [2/3] :compat:ports:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-monad-input-ports
+:CONTEXT: /home/l/xos/projects/c/glemax/lisp_internal.h :: shared port substrate and reader boundary
+:END:
+
+Goal: provide the Guile-shaped input-port operations needed by migrated Glemax
+libraries while keeping port state owned by the single Monad image boundary,
+so future online Scheme-to-Monad ports can use =read= and character/line input
+without introducing a second evaluator.
+
+Completion contract:
+- [X] String, file, and current-input ports are represented by the shared
+      Glemax port substrate and exposed through Monad host bindings.
+- [X] =read-char=, =read-line=, =read=, EOF detection, predicates, and close
+      behavior have passing runtime-surface regressions.
+- [ ] Output/current-port parity, port error semantics, and online-porting
+      documentation are complete and covered by the broader compatibility gate.
+
+Proof:
+- =tests/monad-runtime-surface.mon= — PASS; string/file/current input ports,
+  datum/character/line reads, EOF, and close.
+- =bash tests/run.sh smoke= — PASS; 31 migrated assertions.
+
+** DOING Make every migrated Monad theme load and apply [2/3] :compat:rendering:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-monad-themes
+:CONTEXT: /home/l/xos/projects/c/glemax/etc/themes :: theme.c face color boundary
+:END:
+
+Goal: make every theme under =etc/themes= a first-class Monad theme. Each
+source file must load through the single Monad image, register its faces, and
+apply its default foreground/background without Guile-era color corruption.
+
+Completion contract:
+- [X] Inventory and repair all 23 migrated =.mon= themes, including malformed
+      color literals introduced during the Scheme-to-Monad migration.
+- [X] Add a per-theme regression that loads and applies every theme, checks its
+      original default face colors, and runs from the public =make test= gate.
+- [X] The complete public Glemax gate is green with the theme suite included;
+      no unrelated startup/cache failure is hidden by the theme proof.
+
+Proof:
+- =tests/all-themes-monad.mon= — PASS (2026-10-04); all 23 themes load and apply
+  with their original default colors. =tests/theme-source-inventory.sh= checks
+  source count and malformed color syntax.
+- =bash tests/all-lisp-modules-monad.sh= and =bash tests/run.sh smoke= also
+  pass with the theme loader active, so a failed module does not abort the
+  editor image.
+- =make -j2 glemax= — PASS after fixing sRGB round-trip rounding in =faces.c=.
+- =make test= is the completed broad proof (2026-10-02); report-only API and
+  indexing surveys retain their documented compatibility differences.
+
+** DOING Make every migrated lisp module work [3/4] :compat:modules:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-monad-lisp-modules
+:CONTEXT: /home/l/xos/projects/c/glemax/lisp :: migrated extension modules and mode dependencies
+:END:
+
+Goal: make every file under =lisp/= a loadable, dependency-correct Monad
+module whose user-visible definitions and data behave correctly in Glemax.
+The migration must preserve the existing module APIs while exposing failures
+with the exact module path and a focused regression instead of allowing a
+module to load with corrupted data or an accidentally missing dependency.
+
+Completion contract:
+- [X] Inventory all 24 =.mon= modules and document their dependency order and
+      any intentionally host-only boundary.
+- [X] A public regression loads every module in that order and exercises the
+      module-owned data/face surfaces that previously failed silently.
+- [ ] Each user-facing module family has focused behavior coverage, including
+      modes, keymaps, timers, files, Tree-sitter modes, and conversion helpers.
+- [X] The complete public Glemax gate is green with the lisp-module suite
+      included, and every failure remains recorded rather than suppressed.
+
+Guardrails: keep all extension code in Monad, do not reintroduce a second
+Scheme evaluator, preserve the documented 0-based Glemax coordinates, and do
+not mark a module complete merely because its parser accepts the file.
+
+Proof:
+- =tests/all-lisp-modules-monad.sh= is the focused loader/behavior gate; it is
+  PASS (2026-10-04): all 24 migrated Monad lisp modules load in dependency
+  order and 15 behavior markers pass, including visited-.c auto-mode and
+  minor-mode registration/enumeration. Source inventory count matches the 24
+  documented module rows.
+- =make test-monad-source= is PASS (2026-10-04), with 22 Monad programs,
+  including timer identity and deadline/order behavior, nested-list motion, and
+  message text properties, native line transposition, shipped C Tree-sitter
+  query compilation, filename completion, savehist optional settings,
+  show-paren delay rescheduling, and rainbow mode argument semantics.
+- Typed =String -> Symbol= closure dispatch was red with symbol name byte
+  =0x04=. Closure-ABI String/Path parameters now unbox before native body use;
+  host symbol conversion signatures are exact, and the typed name assertion
+  passes through =tests/fixtures/module-library-behaviors.mon=.
+- PASS (2026-10-02): =tests/rainbow-mode.sh=, =tests/show-paren.sh=,
+  =tests/keymap-lifecycle.sh=, and =tests/describe-variable.sh= cover the
+  mode, timer, keymap, reflection, and dynamic-value paths.
+- PASS (2026-10-01): MonadC's documented =Syntax -> Syntax= transformer model
+  can emit a named top-level function by passing a parsed =(lambda ...)= AST
+  through =syntax-list=; the standalone derived-mode probe compiled and ran
+  without adding a Glemax-specific evaluator or a =syntax-lambda= compiler
+  primitive.
+- PASS (2026-10-04): the complete public =make test= gate exits 0 with the
+  module loader and behavior gate included. The differential runner reports 10
+  passing cases, 0 failures, and its two documented survey rows; remaining
+  feature-family behavior coverage is still open.
+- PASS (2026-10-04): =make test-monad-editor= and =make test-monad-image= pass;
+  these exercise the current SDK links, persistent image lifecycle, native
+  editor dispatch, image load/eval, and rendered failure diagnostics.
+- PASS (2026-10-04): =tests/no-guile-build-config.sh=,
+  =tests/runtime-purity.sh=, =tests/monad-diagnostics.sh=, and
+  =sh tests/monad-sdk-relink.sh= pass. The public binary links Monad and has
+  no Guile dependency or compatibility aliases.
+- PASS (2026-10-04): =tests/eval-monad.sh= proves C-x C-e and M-: evaluate in
+  the persistent image, route results to the message path, and avoid stdout
+  leakage; batch and file-load behavior is covered by the public =make test=
+  and =make test-monad-image= gates.
+- PASS (2026-10-04): MonadC =./make test-embedding= passes (61 tests) and its
+  follow-up embedding suite passes (3 tests), covering the SDK/Mimg surface
+  and regressions for the host contract.
+
+** DOING Port language tests to idiomatic Monad fixtures [2/3] :tests:compat:
+:PROPERTIES:
+:CUSTOM_ID: work-monad-test-fixtures
+:CONTEXT: /home/l/xos/projects/c/monadc/README.md :: authored .mon tests and tests blocks
+:OWNER: Codex coordinator; closure-rest source-test packet assigned to test_migration
+:END:
+
+Goal: make every Glemax language and compatibility test an authored Monad
+fixture with an idiomatic =tests= block, while retaining a clearly documented
+host-test boundary for embedding, ABI, GUI, allocator, and other behavior that
+cannot honestly be expressed as a Monad program.
+
+Completion contract:
+- [X] An inventory maps every current language/compatibility case to one
+      canonical =tests/**/*.mon= fixture and records any intentional host-test
+      exception.
+- [ ] The migrated fixtures use Monad assertions inside =tests= blocks, carry
+      stable test metadata where supported, and no longer depend on Guile or
+      Scheme-only test runners.
+- [X] The public Glemax test command executes the authored fixtures and the
+      focused migration suite passes, with one regression proof retained for
+      each converted behavior.
+
+Guardrails: preserve observable assertions and the documented 0-based Glemax
+coordinate contract; do not delete a host test merely to make the inventory
+look language-only. Source-level Monad tests supplement host assertions and may
+replace a shell wrapper only when the behavior under test remains the same.
+
+Partial migration proof (2026-10-04): the existing captured rest-closure
+fixture in MonadC now uses a native =tests= block for zero, singleton, ordered
+multiple, and nested-list arguments; its focused test passes 1/1. The Glemax
+shell wrapper remains as process/image integration coverage. This does not
+cover direct top-level dotted-rest definitions, which still fail MonadC type
+checking, and it does not complete the inventory or public migration gate.
+Details: [[file:../monadc/tests/codegen/branches/symbol-env/closures/atom.codegen.closure.rest-tail/rest-tail.mon][authored rest-tail fixture]] and [[file:tests/closure-rest-parity.org][host/source proof record]].
+
+Migration update (2026-10-04): five language/runtime behavior suites are now
+authored as checked =.mon= programs: runtime surface, default variables,
+closure rest tails, generic predicates, and short-circuit effects. The former
+shell wrappers for these cases were removed. =make test-monad-source= runs all
+five directly in isolated batch images and is part of the public =make test=
+gate. It passes all five fixtures. Each test's semantic assertions now live in
+Monad; Make checks process status and schedules the images. Input/output ports,
+hash tables, and protected calls are part of the runtime-surface program. This
+does not complete the inventory of compatibility tests or convert host/build,
+GUI, allocator, and process-diagnostic contracts.
+
+=make test-monad-source= now passes all 30 Monad programs on this tree.
+The source inventory in =tests/README.md= maps all 12 differential cases to
+canonical =.mon= fixtures and classifies the two deliberate report-only cases.
+Every case also has a matched =.el= reference; the process/coordinate harness
+is documented as host infrastructure, and ABI/GUI/process-only exceptions are
+kept in the integration layer.
+Migration update (2026-10-04): sixteen behavior checks were moved from shell
+assertions into checked Monad programs: closure acceptance by the global
+keymap, C-x 2 dispatch through the native command ABI, physical C-a/self-insert
+dispatch, Kaolin Galaxy application, all 23 theme color results, and C-x 5
+frame command coverage (binding presence, create/cycle, and default deletion),
+timer identity/deadline ordering, nested-list motion, message text properties,
+dotted/proper alist value preservation, which-key popup rendering, and
+relative/directory-prefixed filename completion.
+The =rainbow-mode= fixture now also replaces its behavior-only shell wrapper:
+it checks interactive metadata, real hexadecimal-color face selection and
+background, and face cleanup after disable. The fixture is scheduled by
+=test-monad-source= and its marker gates process success; the shell file was
+removed from =make test= and the suite inventory.
+The updated =make test-monad-source= gate passes all 30 authored Monad
+programs, including this expanded fixture.
+The now-redundant shell launchers for down-list, file completion, message text
+properties, timer identity/deadline, line transposition, and which-key were
+also removed: their assertions already run from checked Monad programs in the
+same source gate. Process-output and host-boundary wrappers remain classified
+separately in =tests/README.md=.
+The two describe-variable behavior suites also moved to
+=describe-variable-value.mon= and =describe-variable-doc.mon=. Their prompts
+read controlled symbol names from =.input= files, while Monad asserts the
+value, documentation, customization sections, source location, and fallback
+behavior. The shell assertion wrappers were removed; prompt input remains test
+data for the headless process runner.
+The =describe-function= Help-section assertions also moved from shell into
+=describe-function.mon=; it reads the command name from its input fixture and
+checks Signature, Documentation, Key Bindings, References, Debugging, Source
+Code, and Symbol Properties in Monad.
+The =describe-key-briefly= result now also has a Monad assertion over the
+=*Messages*= buffer, so its former shell output-pattern check is removed from
+the public gate.
+Interactive command failures now have a focused Monad regression: a wrong-arity
+command is dispatched through the live keymap, contained, and recorded in
+=*Backtrace*= while batch execution continues. The report includes the Monad
+condition, command, dispatch phase, expected and received arity, message, and
+the known interactive boundary. It uses =backtrace-mode=, derived from
+=special-mode=, with =n=, =p=, =RET=, and =q=; source navigation activates when
+frames carry source properties. The mode inherits =special-mode='s
+=read-only-mode= setup, and =q= kills the report buffer and closes its window
+when another window is available. The interactive command-surface fixture
+checks that =M-\\= still dispatches =delete-horizontal-space=. GUI validation remains open: confirm the bottom window stays near
+one quarter of the frame and repeated errors reuse it. Native faults such as
+the reported =value_unlink= SIGSEGV are outside the language error handler;
+reproduce and fix the ownership/lifetime defect, then add a regression so
+interactive command errors and native memory faults both leave the editor
+usable.
+Native faults such as the reported =value_unlink= SIGSEGV are outside the
+language error handler; reproduce and fix the ownership/lifetime defect, then
+add a regression so interactive command errors and native memory faults both
+leave the editor usable.
+The interactive command-surface checks also moved into
+=interactive-command-surface.mon=; the fixture asserts command interactivity,
+the =C-h c= binding, M-x discovery, and the =M-\\= horizontal-space deletion
+behavior directly.
+The M-x, file, Dired, and isearch completion inventory assertions also moved
+from =mx-completion.sh= into =mx-completion.mon=; the public source gate runs
+that fixture and the redundant shell wrapper was removed.
+The committed =init.scm= compatibility audit also found that
+=file-exists-p=, =file-directory-p=, =string-common-prefix=, and
+=messages-buffer= were absent from =init.mon= despite native equivalents or
+existing callers. Monad definitions now restore that surface, and the file
+completion fixture checks their availability plus bare directory completion
+names. A remaining audit pass should compare the rest of the old init behavior
+by behavior, including ignored suffix filtering and predicate semantics.
+The face Help report and startup shader assignment assertions also moved from
+=describe-face.sh= into =describe-face.mon= and =face-shader-init.mon=; the
+face prompt is supplied by =describe-face.input=.
+The describe-variable cache reuse check moved from its shell wrapper into
+=describe-variable-cache.mon=; the fixture supplies its two prompt responses
+from =describe-variable-cache.input= and asserts the completion cache builds
+only once. The shell wrapper was removed from the public gate.
+Native adjacent-line and active-region transposition now run in Monad, with
+the latter invoked dynamically from the live image because its wrapper is not
+statically imported by the fixture compiler. Each runs in a separate Glemax
+batch image; failed assertions raise Monad errors. A shell source-inventory
+guard still verifies the 23 theme files and
+color-literal syntax. The M-x legacy-symbol check remains a shell test because
+it inspects a process output stream, which a Monad program cannot observe
+faithfully. Other checks over link dependencies, source trees, environment
+variables, process streams, and GUI state remain host-level contracts that
+need explicit equivalence proofs before conversion. The public =make test=
+target includes =make test-monad-source=. Integrated gate proof (2026-10-04):
+=make test= passed with all 29 Monad source programs, the host integration
+checks, and the differential suite (10 passed, 0 failed). The six coordinate
+cases in indexing are documented expected semantic differences; the
+differential runner reports them without failing the gate.
+
+Migration update (2026-10-04): the shell-only kill/yank text-property
+regression moved to =tests/text-properties-kill.mon= and is now scheduled by
+=make test-monad-source=. It checks both the face property and an arbitrary
+custom property after restoring killed text. The shell launcher was removed
+from =make test=; the focused fixture and full 33-program source lane pass.
+This editor-state fixture uses runtime Monad assertions rather than a compiler
+=tests= block, so the second completion checkbox remains open pending a
+consistent idiomatic test-block path for image-dependent editor behavior.
+
+** NEXT Character-based buffer coordinates [0/5] :coords:undo:
+:PROPERTIES:
+:CUSTOM_ID: work-character-coordinates
+:CONTEXT: tests/README.md :: Remaining: buffer positions are 0-based
+:END:
+
+Goal: make every buffer position count *characters* (codepoints), not bytes,
+so multi-byte UTF-8 is never split by motion, deletion, or substring, while
+preserving the documented 0-based base and the differential harness's
+coordinate adapter.
+
+Currently =point=/=buffer-size=/=forward-char=/=delete-char= operate on byte
+offsets: inserting ="Aé🙂Z"= yields =buffer-size 8= (Emacs: 4), =forward-char
+2= lands inside =é=, and =delete-char 2= splits a codepoint — the exact
+failure pinned by =tests/cases/undo-utf8=. The rope already exposes
+character-oriented primitives (=rope_char_length=, =rope_char_at=,
+=rope_char_to_byte=); the defect is that much of edit/buffer/lisp.c reads and
+writes byte offsets directly.
+
+Completion contract:
+- [ ] =buffer-size= returns 4 for ="Aé🙂Z"=; =point= after insert is a character offset.
+- [ ] =forward-char 2=/=backward-char N= land on codepoint boundaries; =char-after= is the actual codepoint (never 0x3F).
+- [ ] =delete-char N=/=delete-region=/=kill-region= delete whole characters and never emit invalid UTF-8.
+- [ ] =undo-utf8= passes: =esc (buffer-substring)= is ="Aé🙂Z"= (byte-identical
+      since the setlocale cycle closed) and =ep= equals =emax= after the undo.
+- [ ] All existing ASCII assertion cases stay green (point, words, prefix-arg, api-arity, smoke, frames).
+
+Remaining failure (post-setlocale), ASCII and UTF-8 agree:
+=delete-char 2= at character 2, =undo-boundary=, =undo-only 1=, with a
+*prior* =undo-only= already run in the same session — Emacs lands point at
+=point-max= (ASCII: 6/6; UTF-8: point 5 with "Aé🙂Z"); glemax leaves point at
+the deletion site (=ep= 2). With no prior undo-only, Emacs also leaves point
+at the deletion site and glemax already matches — the divergence comes from
+Emacs's pending-undo/marker bookkeeping across a second undo. Replicate that,
+then the harness's two-part case goes green.
+
+Guardrail: do not silently change the 0-vs-1 base — that is a *documented*
+divergence; this task only changes the unit (byte -> character). After the
+fix, update [[*Coordinate reference][Coordinate reference]] and the
+tests/README indexing note.
+
+* Backlog
+
+Backlog order is organizational, not priority. An agent must not select work
+from here merely because it appears first.
+
+** Editor correctness and memory safety
+
+*** TODO Window/Frame use-after-free via the identity cache [0/3] :windows:
+:PROPERTIES:
+:CUSTOM_ID: work-window-uaf
+:END:
+
+Goal: never hand out a freed =Window=/=Frame= pointer through the
+foreign-object identity cache.
+
+=window_destroy (wm.c:59) and =buffer_destroy (buffer.c:137) correctly call
+=forget_*_object= before =free=, but these teardown sites free without
+invalidating the cache: =delete_window (wm.c:810,829)=,
+=close_completion_window (minibuf.c:1187-1188)=, and
+=scm_delete_other_frames (frame.c:369)=. A Scheme object held from
+=(selected-window)= / =(window-list)= / =(frame-list)= then dereferences
+freed memory, and a later allocation at that address aliases the stale
+wrapper.
+
+Completion contract:
+- [ ] All three sites forget their object before freeing (mirror
+      =window_destroy=).
+- [ ] Regression: hold a window object, delete the window, dereference —
+      signals =wrong-type-arg= or similar, never UB.
+- [ ] ASAN-clean under a GUI-less repro that exercises window teardown
+      (current batch suite does not).
+
+*** TODO ~156KB startup leak from load_directory [0/1] :editor:
+:PROPERTIES:
+:CUSTOM_ID: work-startup-leak
+:END:
+
+Goal: make lisp preloading leak-free.
+
+LeakSanitizer reports 506 allocations (~156KB) from =load_directory
+(lisp.c:3278)= during =preload_lisp=. One-time, but a long-running editor
+should not start by leaking.
+
+Completion contract:
+- [ ] =GLEMAX_BIN=./glemax_asan tests/run.sh smoke= reports no ::direct=
+      leak originating in glemax translation units (Guile internals may stay
+      reachable).
+
+** Rendering and frames
+
+*** TODO modeline divides by user-settable tab-width [0/1] :rendering:
+:PROPERTIES:
+:CUSTOM_ID: work-modeline-tab-width-div0
+:END:
+
+Goal: make the mode line total with =tab-width= = 0 instead of SIGFPE.
+
+=compute_col (modeline.c:117) evaluates =col / tw= where =tw= comes from the
+buffer-local =tab-width= (modeline.c:309-314). Setting it to 0 crashes the
+next =draw_modeline=.
+
+Completion contract:
+- [ ] =tab-width= 0 renders (treat as 1-column or skip tabs) under a GUI
+      session; no division by zero on any redraw.
+
+*** TODO End-of-buffer cursor draws through an unguarded font [0/1] :rendering:
+:PROPERTIES:
+:CUSTOM_ID: work-eob-cursor-font
+:CONTEXT: buffer.c :: draw_buffer end-of-buffer marker
+:END:
+
+Goal: make the end-of-buffer marker follow the same font fallback rules as the
+rest of =draw_buffer=.
+
+The eob marker resolves =Font *cf = eob_face ? get_buffer_face_font(...) :
+default_font= and then dereferences =cf->descent= (buffer.c:2208-2213)
+without the =cf ? ... : default_font->descent= guard used at the surrounding
+draw sites; when the face font is missing, the marker draws through NULL.
+
+Completion contract:
+- [ ] eob marker uses the same guarded fallback as adjacent draws; a GUI
+      session with a font-less eob face renders without a NULL dereference.
+
+** Robustness: large inputs and OOM
+
+*** TODO Overflow guards for huge widths, scroll deltas, and prefix args [0/4] :rendering:editor:
+:PROPERTIES:
+:CUSTOM_ID: work-overflow-guards
+:END:
+
+Goal: user-suppliable extreme values must not reach C undefined behavior.
+
+Possibility-only findings; every site needs extreme input to trigger:
+- Modeline width: =fw = fw * 10 + digit= (modeline.c:143) overflows =int=
+  on a very wide =%-NNNN...= field.
+- Scroll delta: =(int)lines_scrolled= (buffer.c:1311) is an out-of-range
+  float->int conversion (UB) for a pathological =scrolly=.
+- Prefix args: =abs(arg)= over =get_prefix_arg()= (edit.c:232,306,468,...)
+  hits =abs(INT_MIN)= for =INT_MIN=.
+- Path join: =snprintf(joined, PATH_MAX, "%s/%s%s%s", cwd, d, ...)=
+  (fileio.c:180) truncates silently for long paths; the audit's only =gcc=
+  warning under =-Ofast=.
+
+Completion contract:
+- [ ] Modeline caps the parsed width before =fw= wraps.
+- [ ] =skip_lines= is clamped before the cast; no out-of-range =float->int=.
+- [ ] No =abs(INT_MIN)= remains; huge delete counts don't wrap.
+- [ ] fileio detects truncation (=snprintf= return >= =PATH_MAX=) and errors
+      loudly.
+
+*** TODO OOM paths dereference a NULL realloc [0/2] :editor:
+:PROPERTIES:
+:CUSTOM_ID: work-oom-null
+:END:
+
+Goal: never dereference a NULL =realloc= result; fail loudly instead.
+
+Unchecked =realloc= results in buffer caches and rendering scratch space:
+=buffer.c:574= (=newline_positions=), =buffer.c:687= (=wrap_positions=),
+=modeline.c:32= (=spans=), =modeline.c:43= (=b->data=), and the
+=transpose_words= path (=edit.c=). All are OOM-only, but silent state
+corruption in a long-running editor is worse than a loud error.
+
+Completion contract:
+- [ ] Each site handles NULL (signal out-of-memory or abort); no unchecked
+      =realloc(= remains.
+- [ ] One failure path exercised under ASAN/LSan in the batch suite.
+
+** Editor UI and help system
+
+*** SUPERSEDED describe-function (C-h f) was unbound :editor:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-describe-function
+:CONTEXT: README.md ::491  "Eventually C-h f and C-h v will work."
+:END:
+
+Superseded by =helpful-introspection-command-parity=, which implemented
+=describe-function= and the =C-h f= binding. The remaining performance work
+is tracked by the C-h f candidate-cache contract in that active task.
+
+** Emacs compatibility
+
+*** TODO 14 editing builtins are not bound [0/2] :compat:
+:PROPERTIES:
+:CUSTOM_ID: work-missing-builtins
+:CONTEXT: tests/cases/api-present.mon
+:END:
+
+Goal: bind every documented Emacs editing primitive the same way real Emacs
+does.
+
+Probable by =api-present=; each is a real binding gap, not a rename:
+
+:forward-word-strictly  backward-word-strictly  transpose-lines
+:indent-region          upcase-region           downcase-region
+:sort-lines             join-line               fill-paragraph
+:indent-for-tab-command yank-pop                rename-buffer
+:search-forward         re-search-forward
+
+Completion contract:
+- [ ] Each name is =fboundp= in glemax with an Emacs-matching interactive
+      spec and docstring; =api-present= no longer lists it as unbound.
+- [ ] Each has a =tests/cases/= assertion where behavior is comparable
+      (surveys may cover arity-only ones).
+
+Guardrail: do not add a builtin whose behavior cannot be probed
+differentially — add the =.mon=/.el= pair with it.
+
+*** TODO Non-interactive search primitive [0/2] :compat:editor:
+:PROPERTIES:
+:CUSTOM_ID: work-search-forward
+:END:
+
+Goal: implement =search-forward=/=re-search-forward= so Scheme code can
+search without the interactive isearch path.
+
+Glemax has =isearch-forward= (interactive) only; ported Elisp cannot do
+=(search-forward "needle")=.
+
+Completion contract:
+- [ ] =search-forward= / =re-search-forward= match Emacs return value and
+      point-advance behavior on representative cases.
+- [ ] =tests/cases/search-forward.{el,scm}= pair green.
+
+*** TODO length is list-only, not polymorphic [0/1] :compat:
+:PROPERTIES:
+:CUSTOM_ID: work-length-polymorphic
+:END:
+
+NOTE It's very simple: (define length count) will work, because count is polymorphic
+
+Goal: support =(length "hello")= like Elisp, or document the divergence
+loudly.
+
+Guile's =length= takes lists only; =(length "string")= fails on first use in
+ported code.
+
+Completion contract:
+- [ ] Either wrap the primitives for strings/vectors, or state the
+      =string-length= spelling in the README compatibility section and add a
+      check to =api-present=.
+
+*** TODO Batch-mode port gaps are decided and documented [0/2] :compat:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-batch-gaps
+:CONTEXT: tests/README.md ::221-228
+:END:
+
+Goal: converge documented =-batch= divergences with Emacs where it is cheap,
+and enumerate the rest loudly.
+
+=--batch= port gaps already recorded in =tests/README.md=:
+- =(newline)= is a no-op under =-batch=; the prelude writes results as-is.
+- An uncaught Scheme error aborts the whole run (no backtrace window).
+- =set!= is rejected with "Use setq, not set!".
+- =princ= is unbound; the prelude directs porters to =display=.
+- =load= requires an absolute path.
+
+Completion contract:
+- [ ] Each gap is either brought to =-batch= Emacs semantics where sensible
+      (=newline=, =princ=, relative =load=) or called out in the README
+      portability section with its workaround.
+- [ ] The unresolved ones are listed by a permanent survey — never silent
+      drift.
+
+** Tests
+
+*** TODO undo-utf8 regression — coordinate fix gate [0/1] :tests:coords:
+:PROPERTIES:
+:CUSTOM_ID: work-undo-utf8-gate
+:CONTEXT: tests/cases/undo-utf8.mon
+:END:
+
+Goal: make the current red go green as part of the character-coordinates
+task; do not move it into =report-only.txt=.
+
+The case asserts the Unicode insert/delete undo round-trip and the
+"character-vs-byte coordinate" property named in its header comment. It
+currently fails with ="A??????Z"= and =ep 2= vs Emacs ="Aé🙂Z"= / =5=.
+
+Completion contract:
+- [ ] Green in =make test= as an *assertion* case (not a survey), gated on
+      [[*NEXT Character-based buffer coordinates]].
+
+*** TODO Preclude ASCII-only drift in the harness [0/2] :tests:
+:PROPERTIES:
+:CUSTOM_ID: work-harness-nonascii
+:CONTEXT: tests/prelude.mon :: Coordinate adapter
+:END:
+
+Goal: make the differential harness structurally unable to pass byte/char
+regressions on non-ASCII text.
+
+The =ep=/=goto-ec= family adds exactly =+1=, which is only correct for ASCII;
+every green case today is ASCII-only precisely because of that. The
+coordinate tasks above can land while a whole class of garbage still evades
+the suite.
+
+Completion contract:
+- [ ] At least one multibyte assertion passes through a *non-ASCII*
+      =ep=/=buffer-substring= path (undo-utf8 does, by construction).
+- [ ] Add a harness note that non-ASCII cases require a byte/character
+      adapter, not just =+1=.
+
+*** TODO Decouple contracts.sh from the sibling engine checkout [0/1] :tests:build:
+:PROPERTIES:
+:CUSTOM_ID: work-contracts-decouple
+:END:
+
+Goal: let =make test= pass without =../obsidian= present.
+
+=contracts.sh= is 84 lines of =grep -=Eq= string matches against source text,
+including the sibling engine's =window.c= =input.c= =renderer.h= =font.h=
+and =shaders/2D.frag=. It proves tokens exist, not behavior, and hard-fails
+without the sibling tree.
+
+Completion contract:
+- [ ] Engine-interface assertions become behavioral checks in glemax's own
+      batch suite, or are skipped when the engine tree is absent.
+
+*** TODO Grow differential coverage beyond edit/undo basics [0/3] :tests:
+:PROPERTIES:
+:CUSTOM_ID: work-coverage-growth
+:END:
+
+Goal: give the non-batch failure classes in this file a batch-suite surface
+wherever the oracle allows.
+
+The suite is ~150 assertions concentrated on =edit()=, buffer limits, undo,
+motion, and frames/windows at the Lisp level. =undo-properties= already
+covers text-prop restore across undo; still nothing probes =mode-line-format=
+expressions, =textprop= add/remove/gettable without undo, =fileio= visit/write
+round-trips, or window teardown at the C level.
+
+Completion contract:
+- [ ] One case each for modeline format strings, basic =text-property-=
+      ops, and a =write-file= / =find-file= round-trip.
+- [ ] A window-lifecycle case covering the UAF task's teardown paths
+      (see [[*Window/Frame use-after-free via the identity cache]]).
+- [ ] =tests/README.md= coverage box updated with the new counts.
+
+** Build and CI
+
+*** TODO Sanitizer and -Werror coverage in CI [0/3] :build:
+:PROPERTIES:
+:CUSTOM_ID: work-ci-sanitizers
+:END:
+
+Goal: make the default CI run the checks that actually catch the failure
+classes in this file.
+
+CI runs only =make= and =make test=. Neither =make asan=, =-Werror=
+(which exists only in =test-monad-host=, never run), =test-gui=,
+=memcheck.sh= nor =test-monad-host= are exercised anywhere CI sees them.
+
+Completion contract:
+- [ ] CI job runs =make asan= over the batch suite; regressions since last
+      ASAN run become visible as job failures.
+- [ ] =-Werror= (or its strict subset) build step in CI; currently 0
+      warnings on =gcc -Wall -Wextra=, so it should stay green.
+- [ ] =test-monad-host= (and =memcheck.sh= where meaningful) wired into CI.
+
+*** TODO Pin obsidian / monadc / miniz dependencies [0/1] :build:
+:PROPERTIES:
+:CUSTOM_ID: work-pin-deps
+:END:
+
+Goal: make CI reproducible against a known engine/compiler revision.
+
+CI clones obsidian, monadc, and miniz at HEAD; glemax links the sibling
+checkouts with no pin, so upstream breakage reddens CI with no escape hatch.
+
+Completion contract:
+- [ ] All three clones reference a commit or release tag, with a documented
+      bump workflow.
+
+*** TODO Makefile hygiene [0/3] :build:
+:PROPERTIES:
+:CUSTOM_ID: work-makefile-hygiene
+:END:
+
+Goal: no stale artifacts, correct prerequisites, and honest warning flags.
+
+- =clean= does not remove =tests/monad-host= (Makefile:82).
+- =$(ASAN_TARGET)= lacks the =$(ENGINE_LIB)= prerequisite (Makefile:72).
+- =-Wconversion=-Wshadow=-Wpedantic= are off, and =-Ofast= silently enables
+  =-ffast-math= across ~28k lines.
+
+Completion contract:
+- [ ] =make clean= leaves only source and generated =-MMD= output for
+      regeneration.
+- [ ] =make asan= builds the engine if needed.
+- [ ] Warning flags are deliberate: either enabled, or the =-Ofast=-math
+      tradeoff is documented at Makefile:15.
+
+** Documentation
+
+*** TODO README "100% behavioral compatibility" claim [0/1] :docs:
+:PROPERTIES:
+:CUSTOM_ID: work-readme-claim
+:END:
+
+Goal: state compatibility honestly.
+
+Root README claims "100% behavioral compatibility" and "every edge case"
+while positions are 0-based/byte-oriented, =length= is list-only, and 14
+builtins are missing. The compatibility section documents predicate renames
+but not the index base.
+
+Completion contract:
+- [ ] README states the position base, the byte/character semantics, and the
+      polled differences (builtins, length, search) with links to
+      =tests/README.md=.
+
+*** TODO set-var-doc! stores docs on the value, describe-variable on the symbol [0/1] :docs:editor:
+:PROPERTIES:
+:CUSTOM_ID: work-set-var-doc
+:CONTEXT: lisp/subr.mon :: set-var-doc!
+:END:
+
+Goal: make the documented idiom actually show up in =C-h v=.
+
+=set-var-doc! (lisp/subr.mon:25) writes the property on its argument *value*;
+=describe_variable (lisp.c:990) reads it off the *symbol*. The README's
+unquoted example and most ~60 =init.mon= callers therefore show
+="Not documented as a variable."=; only the quoted form in =savehist.mon=
+works.
+
+Completion contract (whichever is decided):
+- [ ] Either make =set-var-doc!= write to the symbol (idiomatic, one source
+      of truth), or make =describe-variable= read the value; then migrate all
+      callers to one spelling.
+
+*** TODO README build steps omit ../monadc dependency [0/1] :docs:build:
+:PROPERTIES:
+:CUSTOM_ID: work-readme-build
+:END:
+
+Goal: let a reader following the README actually link.
+
+The Makefile hard-depends on a sibling =../monadc= (its C/LLVM objects), and
+the init-file order documented in the README also lists home-dir paths as
+current-dir paths — the working tree already corrected =./.glemax ->
+$HOME/.glemax=; the Monad runtime dependency is still undocumented in the
+Build section.
+
+Completion contract:
+- [ ] README Build section lists =monadc= next to obsidian and explains the
+      sibling-directory layout (Makefile:5-26).
+
+** Hygiene
+
+*** TODO LICENSE and CONTRIBUTING [0/1] :hygiene:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-license
+:END:
+
+Goal: give third parties and contributors the terms the README implies.
+
+"No LICENSE" despite "contributions welcome" and a public repo. LICENSE and a
+short CONTRIBUTING (reuse the Design Principles from the README) make
+adoption possible.
+
+Completion contract:
+- [ ] LICENSE file chosen by the owner; CONTRIBUTING references the
+      differential-testing workflow.
+
+*** TODO Runtime-facing trees and artifacts [0/1] :hygiene:
+:PROPERTIES:
+:CUSTOM_ID: work-tracked-artifacts
+:END:
+
+Goal: decide the fate of checked-in compiled artifacts.
+
+=etc/tree-sitter/*.so= are required at runtime (=treesit.c:118 dlopen=) and
+are tracked — either document that they are the canonical delivery and pin
+their source versions, or add a build step. The =font= blob (676K opaque
+data, unreferenced) is already removed from the index by the bookkeeping
+cycle.
+
+Completion contract:
+- [ ] A recorded decision for tree-sitter grammars (keep-and-pin vs build).
+
+*** TODO Track the new working-tree deliverables [0/3] :hygiene:
+:PROPERTIES:
+:CUSTOM_ID: work-track-cycle2-files
+:END:
+
+Goal: keep the differential suite cloneable as the markers / buffer_edit
+work lands.
+
+The working-tree cycle delivered =marker.c/h= =buffer_edit.c/h= and the
+=markers= =undo-properties= test pairs, but all of them are untracked: a
+fresh clone builds without them (no regression coverage), and
+=glemax-invariants-cycle3.patch= is a stray untracked artifact whose fate is
+undecided.
+
+Completion contract:
+- [ ] =marker.c/h= =buffer_edit.c/h= and =tests/cases/markers.{el,scm}=
+      =undo-properties.{el,scm}= are tracked and =make test= is green on a
+      clean checkout.
+- [ ] =glemax-invariants-cycle3.patch= is either deleted (superseded by the
+      applied state) or moved to a documented home; no stray =*.patch= files
+      at the repo root.
+- [ ] While the owner's =minibuf.c= refactor is in flight,
+      =tests/contracts.sh:77= greps for =message-with-text-property= in
+      =minibuf.c= but the primitive moved to =lisp.c= — re-point that check
+      once the refactor settles (do not edit it mid-refactor).
+
+* Research and design
+
+** RESEARCH Live GUI widgets inside buffer lines [0/3] :editor:rendering:
+:PROPERTIES:
+:CUSTOM_ID: work-gui-in-lines
+:END:
+
+Goal: allow interactive GUI surfaces to be embedded in a buffer as lines,
+user-extensible through a Scheme API — the headline idea from the original
+README-based TODO.
+
+"Really split the buffer and allow interactive GUIs inside" — e.g. LSP
+panels, previews, minimaps — owned by user definitions once a stable API
+exists. This is a display-object/foreign-object design problem (textprops +
+render layering), not a hack in draw_buffer.
+
+Completion contract (design phase):
+- [ ] Design note: how embedded surfaces intersect rope positions, text
+      properties, modeline geometry, and the shader event model.
+- [ ] Decide the user-facing API surface (Scheme record/foreign object,
+      refresh hook, layout callbacks).
+- [ ] Vertical slice: one built-in widget (e.g. a scrollable LSP output pane)
+      rendered as buffer lines with live input routing.
+
+** TODO Line numbers in the fringe [0/2] :rendering:
+:PROPERTIES:
+:CUSTOM_ID: work-line-numbers
+:END:
+
+Goal: add the classic display-line-numbers minor mode.
+
+Completion contract:
+- [ ] =display-line-numbers-mode= renders absolute line numbers in the fringe.
+- [ ] Repeated identical lines number 1..N (ticket's second checkbox).
+
+* Inbox
+
+Items here are intentionally untriaged. An agent must not implement them
+merely because they appear in this file. Convert an item into a =TODO= with
+an observable completion contract, or merge it into an existing task, before
+work starts.
+
+** Editor / language
+
+- Polished Monad delimiter diagnostics: show a centered source excerpt around
+  a mismatched parenthesis, highlight the missing/unexpected delimiter in red,
+  point to it with an arrow, and use safe terminal escape sequences without
+  corrupting GUI *Messages* rendering. Keep the diagnostic renderer owned by
+  MonadC/Glemax's shared error path.
+- 3D geometry rendering inside buffers (README aspirational goal; needs its
+  own textprops/display-object design before it is a task).
+- "Best Guile Scheme editing experience": instant region/s-expression
+  evaluation feedback beyond eval-expression.
+- First-class package manager route (README's "no packages before the
+  standard library exists" implies a future package story).
+- shader-based text styling beyond the current face-shader hooks (extend the
+  2D.frag ABI: add dispatch cases, preview realtime shaders in *Completions*).
+- treesit debug dump =print_tree_recursive= recurses unbounded into stderr
+  (treesit.c:850); deep trees could exhaust the stack — needs a depth cap or a
+  REPL-gated entry point.
+
+** Tooling questions
+
+- Whether the two survey cases (=api-present=, =indexing=) should ever
+  become passing assertions (they cannot without changing the spec) or stay
+  permanent reports.
+- Whether byte/character legacy support will be needed in Scheme-facing APIs
+  (some Emacs code does =(position-bytes ...)=-style byte math).
+
+* Incubator
+
+These are preserved ideas, not scheduled work. Backlog order inside this
+section has no priority meaning.
+
+** Editor, display, and rendering
+
+- 3D geometry in buffers (see Inbox).
+- GPU-accelerated screen composition for the mode line / fringe.
+- Deterministic rendering (upload face/run caches instead of redraw-every-frame).
+- Live shader editing with a REPL recompile loop against the 2D.frag ABI.
+
+** Extension language
+
+- Import/export Scheme modules as first-class editor packages.
+- Serialize buffers + textprops to disk for crash recovery and =recover-session=.
+- A documented ABI for third-party GUI widgets (feeds the GUI-in-lines
+  research task above; do not duplicate it).
+
+** Already represented elsewhere
+
+- GUI-in-lines / LSP panels -> [[*RESEARCH Live GUI widgets inside buffer lines]].
+- Line numbers -> [[*Line numbers in the fringe]].
+- Byte/character positioning -> [[*NEXT Character-based buffer coordinates]].
+
+* Reference material
+
+** Coordinate reference
+:PROPERTIES:
+:CUSTOM_ID: coordinate-reference
+:END:
+
+Glemax buffer coordinates are currently *0-based* and *byte-oriented*;
+GNU Emacs coordinates are *1-based* and *character-oriented*. The
+differential harness adapts the base with =+1= in
+=tests/prelude.mon= (=ep= =emin= =emax= =goto-ec= ...), which is only
+correct for ASCII where one byte is one character.
+
+Any task touching positions must state which unit it changes and keep the
+base decision explicit. Today:
+
+- =point= =buffer-min= =buffer-max= =forward-char= =backward-char= =delete-char=
+  =buffer-size= count bytes.
+- =rope_char_length= =rope_char_at= =rope_char_to_byte= exist and are
+  character-aware; the bug is that call sites bypass them.
+- =buffer-substring= =char-after= =char-before= go through C-locale string
+  conversion and substitute =?= for non-ASCII (no =setlocale= anywhere).
+
+** Differential harness contract
+
+The oracle is GNU Emacs running =-batch -Q=. A case passes when the glemax
+and Emacs runs produce byte-identical output between the =>>>BEGIN<<<= and
+=>>>END<<<= sentinels. Assertions must use the coordinate adapters and
+=attempt= for operations Emacs may signal. The two surveys
+(=api-present=, =indexing=) are permanent reports, not failures. See
+=tests/README.md=.
+
+* Archive
+
+Archive entries are non-actionable evidence. Unresolved work discovered while
+closing an item must exist as a separate live task above.
+
+** Completed
+
+*** DONE Bookkeeping cycle — 2026-09-30 [6/6]
+  CLOSED: [2026-09-30 Wed]
+  - [X] Untrack junk binaries =font= (676K, unreferenced) and =history=
+        (savehist dump) from the index; both covered by =.gitignore=.
+  - [X] =.gitignore= now also excludes =*.orig= =*.log= =*.bak= (a stray
+        =*.orig= would previously match the Makefile's =wildcard *.c= and
+        be compiled and committed silently).
+  - [X] Tracked the 5 Makefile-referenced test scripts that were untracked
+        (=describe-variable.sh= =describe-key.sh= =text-properties-kill.sh=
+        =text-scale.sh= =text-scale-scope.sh=) so =make test= is cloneable.
+  - [X] Tracked =tests/cases/undo-utf8.{el,scm}=; the file is the regression
+        gate for [[*NEXT Character-based buffer coordinates]].
+  - [X] Consolidated the orphan root =TODO.org= into this file; one ledger.
+  - [X] README init-file search order corrected to match =lisp.c:3069-3082=
+        (=$HOME/.glemax= was documented as =./.glemax=).
+
+  Follow-up (NOT done, separate live tasks): the changes are staged, not
+  committed; =undo-utf8= still fails. Commit and push remain a =TODO= until
+  the coordinate work lands or the owner commits the bookkeeping set.
+
+*** DONE Closed regression contracts [4/4]
+  CLOSED: [2026-09-30 Wed]
+  Pinned by the differential suite as of the =c752f51= work-cycle; each
+  previously lived only as prose and is now a permanent assertion:
+  - [X] Prefix arguments: direct Lisp calls supply their numeric argument
+        to C command implementations and restore the command-loop state
+        afterwards; =insert= never interprets the ambient prefix.
+  - [X] Region API: =delete-region= / =kill-region= take explicit =(BEG END)=
+        and share one implementation with interactive spec =r=.
+  - [X] Character motion: programmatic out-of-range motion signals
+        =args-out-of-range= after reaching the boundary instead of clamping.
+  - [X] Word boundaries: word motion stops before trailing punctuation at
+        end-of-buffer.
+
+  Covered by =prefix-arg= =api-arity= =point= =words=; regressions should be
+  fixed in the implementation, never moved to =report-only.txt=.
+
+*** DONE Working-tree cycle: markers, canonical edit layer, undo props [5/6]
+  CLOSED: [2026-09-30 Wed]
+  Uncommitted work present in the tree at this cycle, verified green by the
+  differential suite (8/9 cases):
+
+  - [X] Marker subsystem landed (=marker.c/h=::=make-marker= =set-marker=
+        =marker-position= =copy-marker= =marker-insertion-type=, insertion-type
+        advance/collapse, buffer-death detachment); =markers= case: 8
+        assertions, green.
+  - [X] Canonical mutation layer (=buffer_edit.c/h=: =buffer_edit_replace=,
+        transactions, fragments, preserve-properties flags) now drives
+        =edit()='s replacement paths; positions count characters, payloads
+        carry explicit UTF-8 byte lengths.
+  - [X] =undo-properties= case (deep property-snapshot restore across
+        =delete-region= + =undo-only=): 8 assertions, green.
+  - [X] Both modules compile via =Makefile='s =wildcard *.c= and link into
+        the =glemax= binary (no Makefile change needed).
+  - [X] =frames= case green (12 assertions) alongside the undo/marker work.
+  - [ ] NOT done in this cycle: the new deliverables are untracked
+        (=marker.c/h= =buffer_edit.c/h= =tests/cases/markers.*=
+        =undo-properties.*= and =glemax-invariants-cycle3.patch=); live task
+        below tracks them.
+
+  Folow-up: the suite is 8/9 green; the only red is =undo-utf8= (point
+  placement, see the coordinates task). Nothing has been committed.
+
+*** DONE UTF-8 Scheme string boundary (setlocale) [3/3]
+  CLOSED: [2026-09-30 Wed]
+  The socket's only failing symptom was byte-identical text, so this closes the
+  =?=-substitution class without touching the byte/character coordinate work:
+
+  - [X] =setlocale(LC_ALL, "")= added in =main()= before =scm_boot_guile=
+        (main.c:1519); every =scm_from/to_locale_string= crossing now runs in
+        the process UTF-8 locale. Deliberate choice over converting ~30 call
+        sites to =scm_from_utf8_string= — matches the guardrail (raw-font
+        paths untouched).
+  - [X] =(buffer-substring)= / =(insert ...)= round-trip ="Aé🙂Z"=
+        byte-identically; verified differentially.
+  - [X] =char-after= at non-ASCII offsets now returns the real codepoint
+        =0xE9= / =0x1F642=, never =63= (the "char-after 63" symptom is gone).
+
+  Verified with =undo-utf8=: =A??????Z= -> =Aé🙂Z= (only point placement
+  still red, tracked by the coordinates task). The minibuffer/completion
+  prompt paths share the same conversions; flag if a future regressions run
+  sees =?= there again.
+
+*** DONE message() treats user text as a printf format [1/1]
+  CLOSED: [2026-09-30 Wed]
+  =eval_expression= displayed results with =message(result_str)= where
+  =message= is printf-style; a value containing =%s= read garbage off the
+  varargs.
+
+  - [X] =message("%s", result_str)= (minibuf.c:1764); audited all other
+        =message(plain)= sites — the two remaining dynamic-text callers
+        (=negative_argument= in buffer.c:750, universal-argument echo in
+        main.c:145) produce int-only =snprintf= output; both hardened to
+        =message("%s", msg)= anyway.
+        NOTE: the tree is under live refactor — the minibuf scheme primitives
+        (=message-with-text-property= etc.) are being relocated to =lisp.c=
+        by the owner; re-check the =buffer.c:= and =main.c:= site numbers if
+        they move.
+
+** TODO Consolidate open editor requests from the current session
+:PROPERTIES:
+:CUSTOM_ID: current-session-open-requests
+:CONTEXT: etc/TODO.org :: execution queue and backlog
+:END:
+
+This index records the still-open requests raised in the current session.
+Existing canonical tasks are linked rather than re-specified where possible.
+The theme search-path regression below is fixed with focused headless coverage.
+Keep subsequent implementation slices narrow; this inventory is not
+authorization to implement every item in one pass.
+
+*** Build and engine integration
+- [X] Rebuild Glemax against the current Obsidian engine and Monad compiler;
+      isolate and fix any compile break caused by the engine changes.
+- [ ] Profile kill/region deletion end to end; determine whether property
+      copying, clipboard retention, or another measured path causes latency.
+- [ ] Remove or disable the Wayland global-clipboard-retention workaround if
+      it is the measured source of kill latency; otherwise retain it only if
+      its cost is measured and acceptably low.
+
+*** Startup and memory
+- [ ] Profile cold startup with a useful CLI report, attributing CPU time and
+      RSS to runtime/evaluator/prelude, engine/window creation, and editor
+      modules.
+- [ ] Find and remove/defer the measured startup memory cost; target the
+      requested low baseline without hiding essential work or risking system
+      OOM. Use bounded memory/swap for startup experiments.
+- [ ] Verify the startup and memory change in a real bounded run, and record
+      the actual peak RSS rather than an estimate.
+
+*** Themes and completion UI
+- [X] Reproduce and fix the reported regression where themes no longer work;
+      verify theme selection/application through the interactive command path.
+- [X] Make theme and completion regressions headless and deterministic using
+      the repository's existing =--eval= test conventions; inspect existing
+      tests before choosing the fixture shape.
+- [X] Fix =load-theme= and =find-library= interactive completion/dispatch
+      failures and render their candidates with loaded state, aligned and
+      truncated annotations, and the requested Emacs-compatible colors.
+- [X] Exclude Monad builtins/function-valued bindings from =C-h v= variable
+      completion; they were being treated as documented variables and each
+      incurred a multi-millisecond live lookup during rendering.
+- [X] Profile real =C-h v= completion rendering and TAB dispatch after
+      confirming a reliable command trigger; keep the measured path fast.
+- [X] Port the requested Embark Collect-style two-column candidate view with
+      Marginalia annotations and preserved faces for theme/library results.
+- [X] Implement the native Monad Vertico mode, migrate completion entry points,
+      and add headless plus bounded live interaction coverage for filtering,
+      selection, navigation boundaries, cycling, cancellation, and faces.
+- [ ] Verify physical key dispatch and automatic resizing on the actual
+      minibuffer surface; the blank screenshot is not visual verification.
+- [X] Implement and test initial Monad ports of the directory, flat, grid,
+      indexed, reverse, and unobtrusive extensions.
+- [ ] Port and test the remaining extensions: buffer, mouse,
+      multiform, quick, repeat, sort, and suspend; compare all ports against
+      the installed Vertico implementation before claiming parity.
+- [ ] Make =M-:= TAB completion operate on the expression token, include
+      functions and variables, and present useful types as a separate colored
+      Marginalia field while preserving arbitrary-expression evaluation.
+- [X] Diagnose and fix terminal =C-c= exit behavior; verify it does not require
+      killing the process externally.
+- [X] Inspect installed Emacs/Vertico source read-only as the behavioral
+      reference for the requested display and extension contracts.
+
+Execution order: finish the current Vertico interaction/extension gaps first;
+then address M-: token completion and typed annotations; then the terminal
+C-c exit defect. Keep graphics primitives and gamepad input as a separate
+engine/API project after those user-visible regressions are stable. Startup
+memory profiling remains independently bounded work; do not mix it into the
+completion fixes.
+
+Build/exit proof: the first GUI launch failed with undefined
+=obs_frame_profile_enable= because the expected in-tree
+=../obsidian/libobsidian.so= was absent and the loader fell back to the stale
+=/usr/lib/libobsidian.so=. Rebuilding the engine library and Glemax resolved
+the symbol; =ldd ./glemax= then resolved the in-tree library and the GUI started.
+Terminal Ctrl-C was swallowed because =monad_live_evaluator_create= called
+=repl_init=, which installed the command-line REPL's SIGINT handler globally.
+The embedded evaluator now leaves SIGINT to the editor; Glemax sets a
+signal-safe quit flag and exits through the main-loop cleanup path.
+The bounded XWayland =tests/terminal-interrupt.sh= run passes under a 512 MiB
+memory cap with swap disabled and verifies the normal trace-reporting shutdown.
+
+Theme fix proof: =make -j4 glemax= passes; =sh tests/theme-load-path.sh=
+passes with a temporary user theme directory; =--batch --eval= runs of
+=tests/theme-monad.mon=, =tests/all-themes-monad.mon=, and
+=tests/load-theme-interactive.mon= pass. =preload_themes= now searches
+configured theme directories in load-path priority order, and relative paths
+are anchored at setup time. The full =make test= gate was not run for this
+focused fix.
+
+The Collect-style display is implemented by =display_completions= in
+=src/minibuf.c=: candidate names and Marginalia annotations occupy aligned
+columns in the real =*Completions*= buffer, and annotation spans retain their
+status, documentation, and path faces. Headless =--eval= runs of
+=tests/marginalia-annotation.mon=, =tests/find-library-interactive.mon=, and
+=tests/load-theme-interactive.mon= pass. Existing source and annotation
+contracts cover the requested theme/library row data.
+
+Vertico implementation progress: =lisp/vertico.mon= now registers a
+buffer-local minibuffer keymap for selection, insertion, acceptance, and
+first/last navigation; the README documents the mode and its options.
+=./glemax --batch --load tests/vertico-render.mon= and a full
+=init.mon= batch load pass. A bounded XWayland attempt to automate the live
+prompt did not complete, and its window capture was blank; interactive map
+dispatch and screenshot-based visual review remain unverified. The later
+bounded C-h v interaction test exercises the real minibuffer buffer and
+renderer, checking filtered rows, the selected face, navigation boundaries,
+cycling, C-g cancellation, and local-mode teardown.
+Proof: =make test-vertico-render= passes selected-face and pagination checks
+under =--batch --eval=; =tests/marginalia-annotation.mon= preserves theme and
+library row faces; full =init.mon= batch loading succeeds. A bounded
+XWayland run of =tests/vertico-interaction.sh= passes under a 512 MiB memory
+cap with swap disabled. The buffer model and face properties are verified;
+the screenshot attempt was black, and physical arrow/TAB/RET dispatch still
+needs separate verification.
+
+Completion-entry audit: =completing-read=, =find-library=, =load-theme=,
+help/find-function prompts, and C =M-x= use the shared completion reader and
+active Vertico renderer. Library/theme and expression displays retain their
+specialized Marginalia data through the completion-display contract.
+Headless library/theme row, face, and interactive-command regressions pass;
+=M-:= expression token/type behavior is tracked separately below.
+
+Extension progress: =lisp/vertico-directory.mon= provides directory-aware
+RET/DEL/M-DEL commands and buffer-local minibuffer bindings; the headless
+=make test-vertico-directory= test covers parent-directory and deletion
+behavior without modifying the read-only prompt. Other shipped extension
+modules remain open. =lisp/vertico-unobtrusive.mon= adds the one-candidate
+mode and restores the configured count; =make test-vertico-unobtrusive= passes.
+=lisp/vertico-flat.mon= adds a horizontal candidate renderer with selected
+face preservation; =make test-vertico-flat= passes.
+=lisp/vertico-grid.mon= adds a column-major layout, grid-column key commands,
+and selected-face preservation; =make test-vertico-grid= passes.
+=lisp/vertico-indexed.mon= adds visible candidate numbers and
+selection-preserving labels; =make test-vertico-indexed= passes.
+=lisp/vertico-reverse.mon= adds reversed display order and inverted next/previous
+navigation; =make test-vertico-reverse= passes.
+=lisp/vertico-mouse.mon= exposes the mouse-selection mode, and the core tags
+candidate text with its index so the mouse dispatcher can select the clicked
+row. =make test-vertico-mouse= passes. The current real-UI Vertico interaction
+smoke passes under a 512 MiB limit and a 50-second startup bound after extending
+the previous 20-second wait. Physical mouse dispatch remains unverified.
+
+** Mouse selection performance
+- [X] Reproduce click-and-drag region selection in a real GUI and profile the
+      event callback and redraw path.
+- [X] Attribute the avoidable callback cost to duplicate
+      =window_at_pos=/=point_at_window_pos= lookups per cursor event.
+- [X] Reuse the hover window and mapped character position for selection
+      extension; add a real-drag regression that asserts point, mark, and
+      active-region state.
+- [X] Run the drag test under a 512 MiB memory cap with swap disabled and
+      record callback and redraw timings.
+
+Drag profile proof: =tests/mouse-drag-profile.sh= passes and checks actual
+selection state after 120 pointer-motion events over a 5,000-line buffer.
+Bounded XWayland run with =MemoryMax=512M= and =MemorySwapMax=0= measured
+pre-change callback average =1.006 ms= (hover =0.512 ms=, duplicate extension
+work =0.492 ms=) and post-change callback averages of =0.570–0.859 ms=
+(hover =0.566–0.853 ms=, extension =0.002 ms=). One post-change run recorded
+=wm_draw= average =0.436 ms= over 167 frames, maximum =9.153 ms=. Frame
+timings varied between runs; the data supports removal of duplicate point
+mapping, not a general render-speed claim. The final run's cgroup peak was
+=253,550,592 bytes= against the =536,870,912-byte= limit with swap disabled.
+Process =VmHWM= and =Pss= were much higher (=1,272,028 KiB= and =1,194,094 KiB=)
+than cgroup-charged memory; the accounting difference is unresolved and is
+not treated as physical-RAM usage evidence.
+
+Actual Wayland C-h v profile, 2026-09-15: bounded Glemax cgroup
+=(512 MiB memory, swap disabled; peak 273.7 MiB)=. Candidate-cache miss was
+=10.677 ms=; matching 418 candidates took =6.577 ms=. Rendering took
+=37.517 ms=, with ten annotation calls consuming =36.228 ms= and variable
+lookup alone consuming =34.890 ms=. The batch cache fixture stays warm at
+=0.004 ms= and =0.002 ms=. Candidate-level profiling then identified
+documentation-only function names (=!=, =%=, =&=, =*=, =+=, =-=, =.=, =/=,
+=<=) in the variable completion page; their dynamic lookup misses cost
+=2.379–8.038 ms= each. An attempted MIMG-first lookup and a temporary
+host-global index did not reduce render time; the index was removed. The
+variable completion filter now rejects indexed C/MIMG function names before
+slow value lookup. A post-fix profile follows below.
+
+Canonical work already tracked in the queue:
+=helpful-introspection-command-parity=,
+=work-monad-themes=, and the active session's =completion-ui= and
+=vertico-port= plans. Actual C-h v latency is now profiled; its function-name
+filter has a post-fix Wayland UI profile.
+The Collect-style view, Vertico interaction/extension coverage, and type-aware
+M-: completion remain open.
+
+Completion filter fix: =monad_live_evaluator_bindings= now classifies builtin
+entries as functions and function-typed =ENV_VAR= entries as functions; MIMG
+sorts its function-name index before binary-search consumers use it. This
+removes documented operators such as =!= and =%= from =C-h v=. The headless
+=find-library= regression passes and verifies these exclusions. Post-fix
+=GLEMAX_PROFILE_VARIABLE_COMPLETION=1= reports a =0.712 ms= cache miss across
+679 editor definitions and 462 image docs, with warm hits at =0.001–0.002 ms=
+(562 candidates). These are candidate-cache timings, not UI render timings.
+
+Post-fix UI profile used =--eval '(describe-variable)'= to enter the live
+minibuffer on the Wayland desktop (XWayland input automation; 512 MiB memory
+cap, swap disabled). Cold completion metadata took =9.438 ms=, including
+=8.243 ms= image generation. For the =vertico-count= query, 317 candidates
+matched in =6.441 ms=; render callback took =1.607 ms=, ten annotations
+=0.666 ms=, layout =0.019 ms=, and total render =8.067 ms=. The dispatched TAB
+completion took =6.858 ms= end to end (=6.286 ms= command body); typed-key
+dispatch totals were =0.286–0.623 ms=. =GLEMAX_PROFILE_KEY_EVENTS= now prints
+per-key command/pre/post timings in addition to the render phase profile.
+Direct physical =C-h v= input did not invoke =describe-variable= in the test
+window (=v= was self-inserted); the render profile used the command directly.
+Treat repairing that key sequence as a separate keybinding defect, not as a
+completion-render regression.
+The focused Monad live-binding contract passes. The broader 65-case
+=test-embedding= run still fails 10 cases, including missing =rt_profile_call_*
+symbols and closed-native-call assertions; that gate needs separate diagnosis.
+
+*** Input performance and editor-owned graphics
+- [X] Reproduce mouse-drag region selection lag and profile event-to-render
+      latency; identify and quantify the actual hot path before changing it.
+- [X] Optimize only the measured drag bottleneck, add a consumer-visible
+      regression, and verify bounded CPU/RSS plus the real Wayland surface.
+- [ ] Expose safe engine graphics primitives (including triangles/quads) and
+      define a major-mode contract for buffer-owned live rendering.
+- [ ] Route mouse and keyboard events to renderers with explicit ownership,
+      cancellation, dynamic updates, resizing, and teardown semantics.
+- [ ] Add gamepad input to that same event contract and demonstrate it through
+      the Vertico rendering proof.
+- [ ] Test graphics primitives and mouse/keyboard/gamepad lifecycle
+      deterministically; run a bounded real Wayland smoke without risking the
+      system.
+
+*** Validation and interaction notes
+- [ ] Use headless tests for semantic contracts; reserve real UI runs for
+      behavior that cannot be observed headlessly and bound their resources.
+- [ ] Before sending synthetic GUI input, identify the exact process/window
+      belonging to the test instance. A title-only =Glemax= match is
+      ambiguous and must not be used to target a window.
+
+Requests completed during the session and intentionally not carried as open
+work: =C-h e= opening Messages and the =C-x x t= binding conflict were traced,
+fixed, and covered by focused regressions.
+
+** Superseded
+
+*** SUPERSEDED Finding: the prefix argument is never consumed [1/1]
+
+Superseded by the closed regression contracts above and by the wrapper
+fix in the =c752f51= cycle. The finding (a =DEFINE_SCM_COMMAND= wrapper at
+=lisp.c:= that set =prefix_arg= and never cleared it, leaking into every
+later =insert=) no longer reproduces: the suite pins =prefix-arg= nil
+between commands, and =tests/cases/prefix-arg.mon= is green.
+
+- [X] Retain the leak mechanism as historical evidence; the live contract is
+      the =prefix-arg= case.
+
+*** SUPERSEDED Finding: delete-region and kill-region signature split [1/1]
+
+Superseded by the region-API regression contract. Glemax's region-only
+=delete-region= accepted no arguments; real Emacs takes =(BEG END)=. The
+naming collision was resolved by giving the primitives the Emacs signature
+and the =r= interactive spec.
+
+- [X] Historical evidence retained; the live contract is =api-arity=.
+
+** Cycle logs
+
+*** Audit cycle — 2026-09-30
+
+Full-project audit against HEAD =c752f51= plus working tree (which was being
+edited live during the audit; the four regression cases went red -> green
+mid-session).
+
+  Key results:
+  - Build: 1 warning (=fileio.c:180= snprintf truncation); no ASAN/UAF in
+    exercised batch paths; ~156KB startup leak (see backlog).
+  - Coordinates: byte-oriented positions confirmed numerically (see
+    [[*Coordinate reference]]); =undo-utf8= is the failing gate case.
+  - Render/GUI paths (modeline div-by-zero, window UAF) are code-level
+    findings not reachable by the batch suite — flagged for GUI repro.
+  - =make test= un-cloneable before bookkeeping (untracked scripts + cases).
+  - CI runs neither ASAN nor the failing/non-batch targets.
+
+  Everything actionable from this cycle is promoted into the queue/backlog
+  above; nothing new should be re-logged into chat history.
+
+*** Solve cycle — 2026-09-30 (locale, message format; mapping done work)
+
+Working-tree was a *live, editor-moving target* during this whole cycle: the
+owner's =minibuf.c= refactor (259+/77- vs HEAD) landed parts mid-cycle, and
+=message-with-text-property= moved from =minibuf.c= to =lisp.c= while we
+worked, transiently reddening =tests/contracts.sh:77=. Do not intervene in
+that refactor.
+
+  Solved and verified (see DONE entries):
+  - =setlocale(LC_ALL, "")= — "A??????Z" -> "Aé🙂Z"; =char-after= returns
+    0xE9 / 0x1F642, never 63.
+  - =message("%s", ...)= at the three dynamic-text sites.
+
+  Mapped as done: markers subsystem (8 asserts), buffer_edit canonical edit
+  layer, undo-properties (8 asserts), frames (12 asserts) — uncommitted
+  working-tree deliverables, now tracked by a backlog TODO.
+
+  Gate still red: =undo-utf8= point placement only; text now byte-identical.
+  Differentially established (ASCII == UTF-8): after =delete-char 2= + undo,
+  Emacs puts point at =point-max= *only when a prior undo ran in the same
+  session*; otherwise it matches glemax's deletion-site behavior. The
+  coordinates task carries the contract.
+
+  Bookkeeping status: ledger re-validated (cookies == checkboxes; src blocks
+  balanced; lifecycle keywords on all actionable headings); =etc/TODO.org=
+  staged. Nothing committed.

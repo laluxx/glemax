@@ -2,7 +2,7 @@
 # Differential test runner: glemax (Scheme) vs GNU Emacs (Elisp).
 #
 # Each test case exists as a pair:
-#   tests/cases/<name>.scm   run by glemax
+#   tests/cases/<name>.mon   run by glemax
 #   tests/cases/<name>.el    run by emacs
 #
 # Both print lines of the form  "case-name => value"  between the
@@ -11,6 +11,7 @@
 #
 # Usage: tests/run.sh [case-name ...]
 set -uo pipefail
+shopt -s globstar nullglob
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cases_dir="$root/tests/cases"
@@ -34,7 +35,7 @@ run_glemax() {
   # like Emacs --batch, instead of blocking on a tty.  stderr is kept visible:
   # in batch it only carries messages and real errors.
   "$glemax_bin" --batch \
-      --eval "(load \"$root/tests/prelude.scm\")" \
+      --eval "(load \"$root/tests/prelude.mon\")" \
       --eval "(load \"$1\")" </dev/null | extract
 }
 
@@ -45,12 +46,21 @@ run_emacs() {
 }
 
 if (($#)); then
-  names=("$@")
+  names=()
+  for selector in "$@"; do
+    if [[ -d "$cases_dir/$selector" ]]; then
+      for f in "$cases_dir/$selector"/**/*.mon; do
+        names+=("${f#"$cases_dir/"}")
+      done
+    else
+      [[ $selector == *.mon ]] || selector="$selector.mon"
+      names+=("$selector")
+    fi
+  done
 else
   names=()
-  for f in "$cases_dir"/*.scm; do
-    [[ -e $f ]] || continue
-    names+=("$(basename "$f" .scm)")
+  for f in "$cases_dir"/**/*.mon; do
+    names+=("${f#"$cases_dir/"}")
   done
 fi
 
@@ -74,16 +84,17 @@ is_report_only() {
 }
 
 for name in "${names[@]}"; do
-  scm="$cases_dir/$name.scm"
-  el="$cases_dir/$name.el"
+  mon="$cases_dir/$name"
+  el="${mon%.mon}.el"
+  name=${name%.mon}
 
-  if [[ ! -f $scm || ! -f $el ]]; then
+  if [[ ! -f $mon || ! -f $el ]]; then
     printf 'SKIP  %s (missing %s)\n' "$name" \
-      "$([[ -f $scm ]] && echo "$name.el" || echo "$name.scm")"
+      "$([[ -f $mon ]] && echo "$name.el" || echo "$name.mon")"
     continue
   fi
 
-  g_out=$(run_glemax "$scm"); g_rc=$?
+  g_out=$(run_glemax "$mon"); g_rc=$?
   e_out=$(run_emacs "$el"); e_rc=$?
 
   if [[ -z $g_out && -z $e_out ]]; then

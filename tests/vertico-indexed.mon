@@ -1,0 +1,23 @@
+:TEST-ID glemax.vertico.indexed
+:TEST-CONTEXT vertico.indexed rendering
+:TEST-PURPOSE Prefix displayed candidates with stable indices.
+:TEST-ATOM Candidate indices track the selection through scrolling.
+:TEST-EXPECT The selected candidate remains face-highlighted after indexing.
+:TEST-TIER editor
+
+(primitive-load "init.mon")
+(primitive-load "lisp/vertico-indexed.mon")
+
+(setq vertico-count 2)
+(setq vertico-indexed-start 0)
+(let ([buffer (get-buffer-create "*Vertico Indexed Test*")])
+  (set-buffer buffer)
+  (vertico-indexed--render (list "" '("alpha" "beta" "gamma" "delta") 2 4))
+  (unless (string=? (buffer-substring 0 (buffer-size))
+                    "2 gamma\n3 delta")
+    (error "Vertico indexed rows did not retain displayed candidate indices"))
+  (unless (= (get-text-property 2 'face)
+             (face-id-from-name "vertico-current"))
+    (error "Vertico indexed rendering changed the selected candidate")))
+
+(display "ok: Vertico indexed prefixes preserve selection through scrolling\n")

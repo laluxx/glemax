@@ -1,0 +1,19 @@
+[[category]]
+id = "ert"
+parent = ""
+description = "Emacs Regression Testing compatibility surface"
+
+[[category]]
+id = "ert.core"
+parent = "ert"
+description = "ERT test definitions, results, assertions, and selectors"
+
+[[category]]
+id = "ert.reader"
+parent = "ert"
+description = "Elisp reader and character literal compatibility"
+
+[[category]]
+id = "ert.elisp"
+parent = "ert"
+description = "General Elisp syntax and macro compatibility used by ERT"

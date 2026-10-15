@@ -1,0 +1,475 @@
+;; Buffer-local face remapping.
+;;
+(define face-remapping-alist '())
+(make-variable-buffer-local 'face-remapping-alist)
+(define face-remapping--resolved-alist '())
+(make-variable-buffer-local 'face-remapping--resolved-alist)
+
+(define (face-remap--append first second)
+  (if (nil? first)
+      second
+      (cons (car first)
+            (face-remap--append (cdr first) second))))
+
+(define (face-remap--copy-insert-before-base values specs)
+  (face-remap--append specs values))
+
+(define (face-remap--put-entry face replacement entries)
+  (cond
+   [(nil? entries) (list replacement)]
+   [(and (pair? (car entries))
+         (eq? face (car (car entries))))
+    (cons replacement (cdr entries))]
+   [else
+    (cons (car entries)
+          (face-remap--put-entry face replacement (cdr entries)))]))
+
+(define (face-remap--find-entry face entries)
+  (cond
+   [(nil? entries) f]
+   [(and (pair? (car entries))
+         (eq? face (car (car entries))))
+    (car entries)]
+   [else (face-remap--find-entry face (cdr entries))]))
+
+(define (face-remap--same-spec? left right)
+  (cond
+   [(and (pair? left) (pair? right))
+    (and (face-remap--same-spec? (car left) (car right))
+         (face-remap--same-spec? (cdr left) (cdr right)))]
+   [(and (String? left) (String? right))
+    (string=? left right)]
+   [(and (Number? left) (Number? right))
+    (= left right)]
+   [(and (symbol? left) (symbol? right))
+    (string=? (symbol->string left) (symbol->string right))]
+   [else (eq? left right)]))
+
+(define (face-remap--drop-relative values specs)
+  (if (or (nil? values) (nil? (cdr values)))
+      values
+      (if (or (eq? (car values) (car specs))
+              (face-remap--same-spec? (car values) (car specs)))
+          (face-remap--drop-relative (cdr values) (cdr specs))
+          (cons (car values)
+                (face-remap--drop-relative (cdr values) specs)))))
+
+(define (face-remap--replace-base values base)
+  (if (nil? (cdr values))
+      (list base)
+      (cons (car values) (face-remap--replace-base (cdr values) base))))
+
+(define (face-remap--keyword-symbol? value)
+  (and (symbol? value)
+       (string-prefix? ":" (symbol->string value))))
+
+(define (face-remap--attribute-plist? value)
+  (and (pair? value)
+       (face-remap--keyword-symbol? (car value))))
+
+(define (face-attribute-relative-p attribute value)
+  "Return non-nil when VALUE is a supported relative face ATTRIBUTE."
+  (let ([name (if (symbol? attribute)
+                  (symbol->string attribute)
+                  "")])
+    (or (and (string-contains? name "height")
+             (float? value))
+        (and (string-contains? name "weight")
+             (symbol? value)
+             (let ([value-name (symbol->string value)])
+               (or (string-contains? value-name "lighter")
+                   (string-contains? value-name "bolder")))))))
+
+(define (face-remap--relative-count spec)
+  (cond
+   [(face-remap--attribute-plist? spec)
+    (+ (if (and (pair? (cdr spec))
+                (face-attribute-relative-p (car spec) (cadr spec)))
+           1 0)
+       (if (pair? (cddr spec))
+           (face-remap--relative-count (cddr spec))
+           0))]
+   [(pair? spec)
+    (+ (face-remap--relative-count (car spec))
+       (face-remap--relative-count (cdr spec)))]
+   [else 0]))
+
+(define (face-attrs-more-relative-p first second)
+  "Return non-nil if FIRST has more relative attributes than SECOND."
+  (> (face-remap--relative-count first)
+     (face-remap--relative-count second)))
+
+(define (face-remap--insert-ordered spec sorted)
+  (if (or (nil? sorted)
+          (nil? (cdr sorted))
+          (or (face-attrs-more-relative-p spec (car sorted))
+              (= (face-remap--relative-count spec)
+                 (face-remap--relative-count (car sorted)))))
+      (cons spec sorted)
+      (cons (car sorted)
+            (face-remap--insert-ordered spec (cdr sorted)))))
+
+(define (face-remap--order-values values)
+  (if (nil? (cdr values))
+      values
+      (face-remap--insert-ordered
+       (car values)
+       (face-remap--order-values (cdr values)))))
+
+(define (face-remap-order entry)
+  "Return ENTRY with relative attribute specifications before absolute ones."
+  (if (or (nil? entry) (nil? (cdr entry)))
+      entry
+      (cons (car entry) (face-remap--order-values (cdr entry)))))
+
+(define (face-remap--normalize-specs specs)
+  (cond
+   [(nil? specs) specs]
+   [(and (pair? specs)
+         (pair? (car specs))
+         (nil? (cdr specs))
+         (not (face-remap--attribute-plist? (car specs))))
+    (car specs)]
+   [(face-remap--keyword-symbol? (car specs))
+    (list specs)]
+   [else specs]))
+
+(define (face-remap--style-key base spec)
+  (string->symbol
+   (string-append
+    (if (symbol? base)
+        (string-append "face:" (symbol->string base))
+        "no-base:")
+    "|"
+    (format f "~a" spec))))
+
+(define (face-remap--attribute-value attribute value)
+  (if (and (string-contains? (symbol->string attribute) "weight")
+           (symbol? value))
+      (let ([value-name (symbol->string value)])
+        (if (string-contains? value-name "bolder")
+            'bold
+            (if (string-contains? value-name "lighter")
+                'normal
+                value)))
+      value))
+
+(define (face-remap--apply-attributes face attributes)
+  (when (and (pair? attributes) (pair? (cdr attributes)))
+    (set-face-attribute
+     face f (car attributes)
+     (face-remap--attribute-value (car attributes) (cadr attributes)))
+    (face-remap--apply-attributes face (cddr attributes))))
+
+(define (face-remap--materialize base spec)
+  (let* ([key (face-remap--style-key base spec)]
+         [name (if (and (not (symbol? base)) (nil? spec))
+                   'glemax-face-remap-uninherited
+                   (string->symbol
+                    (format f "glemax-face-remap-~a" key)))])
+    (make-face name)
+    (when (symbol? base)
+      (set-face-attribute name f :inherit base))
+    (when (not (symbol? base))
+      (set-face-attribute name f :inherit f))
+    (face-remap--apply-attributes name spec)
+    name))
+
+(define (face-remap--resolve-spec base spec)
+  (if (face-remap--attribute-plist? spec)
+      (face-remap--materialize base spec)
+      (if (symbol? spec) spec base)))
+
+(define (face-remap--resolve-values face values)
+  (if (nil? (cdr values))
+      (cond
+       [(nil? (car values)) (face-remap--materialize f '())]
+       [(face-remap--attribute-plist? (car values))
+        (face-remap--materialize f (car values))]
+       [else (face-remap--resolve-spec face (car values))])
+      (face-remap--resolve-spec
+       (face-remap--resolve-values face (cdr values))
+       (car values))))
+
+(define (face-remap--resolve-alist entries)
+  (if (nil? entries)
+      '()
+      (let* ([entry (car entries)]
+             [face (car entry)]
+             [resolved (face-remap--resolve-values face (cdr entry))])
+        (cons (list face resolved)
+              (face-remap--resolve-alist (cdr entries))))))
+
+(define (face-remap--current-alist)
+  (buffer-local-value 'face-remapping-alist (current-buffer)))
+
+(define (face-remap--refresh)
+  (setq-impl 'face-remapping--resolved-alist
+             (face-remap--resolve-alist
+              (face-remap--current-alist)))
+  (text-scale-invalidate)
+  t)
+
+(define (face-remap-add-relative face . specs)
+  "Add buffer-local face remapping for FACE and return a removal cookie.
+Face symbols and attribute plists using renderer-supported face attributes
+are supported."
+  (set! specs (face-remap--normalize-specs specs))
+  (when (nil? specs)
+    (error "face-remap-add-relative requires at least one face specification"))
+  (let* ([alist (face-remap--current-alist)]
+         [existing (face-remap--find-entry face alist)]
+         [entry (if existing existing (list face face))]
+         [updated
+          (face-remap-order
+           (cons face
+                 (face-remap--copy-insert-before-base
+                  (cdr entry) specs)))])
+    (setq-impl 'face-remapping-alist
+               (face-remap--put-entry face updated alist))
+    (face-remap--refresh)
+    (cons face specs)))
+
+(define (face-remap-remove-relative cookie)
+  "Remove a remapping returned by `face-remap-add-relative'."
+  (when (pair? cookie)
+    (let* ([face (car cookie)]
+           [alist (face-remap--current-alist)]
+           [entry (face-remap--find-entry face alist)])
+      (when (and entry (pair? (cdr entry)))
+        (let* ([updated-values (face-remap--drop-relative
+                                (cdr entry) (cdr cookie))])
+          (unless (face-remap--same-spec? updated-values (cdr entry))
+            (let* ([updated (cons face updated-values)]
+                   [entries
+                    (if (and (pair? updated-values)
+                             (nil? (cdr updated-values))
+                             (eq? (car updated-values) face))
+                        (delq entry alist)
+                        (face-remap--put-entry face updated alist))])
+              (setq-impl 'face-remapping-alist entries)
+              (face-remap--refresh)
+              (cdr cookie))))))))
+
+(define (face-remap-reset-base face)
+  "Restore FACE's base remapping to its global definition."
+  (let* ([alist (face-remap--current-alist)]
+         [entry (face-remap--find-entry face alist)])
+    (when entry
+      (if (nil? (cddr entry))
+          (setq-impl 'face-remapping-alist
+                     (delq entry alist))
+          (setq-impl
+           'face-remapping-alist
+           (face-remap--put-entry
+            face
+            (cons face (face-remap--replace-base (cdr entry) face))
+            alist)))
+      (face-remap--refresh))))
+
+(define (face-remap-set-base face . specs)
+  "Set FACE's buffer-local base remapping to SPECS.
+With no SPECS, restore its global definition."
+  (if (nil? specs)
+      (face-remap-reset-base face)
+      (let ([base (if (and (pair? specs)
+                           (nil? (cdr specs)))
+                      (car specs) specs)])
+        (if (eq? base face)
+            (face-remap-reset-base face)
+            (let* ([alist (face-remap--current-alist)]
+                   [existing (face-remap--find-entry face alist)]
+                   [entry (if existing existing (list face face))]
+                   [updated
+                    (cons face
+                          (face-remap--replace-base (cdr entry) base))])
+              (setq-impl 'face-remapping-alist
+                         (face-remap--put-entry face updated alist))
+              (face-remap--refresh))))))
+
+(define buffer-face-mode-face 'variable-pitch
+  "Face specification used by `buffer-face-mode'.")
+(define buffer-face-mode--enabled f)
+(define buffer-face-mode--cookie f)
+(make-variable-buffer-local 'buffer-face-mode-face)
+(make-variable-buffer-local 'buffer-face-mode--enabled)
+(make-variable-buffer-local 'buffer-face-mode--cookie)
+(register-minor-mode (minor-mode-symbol "buffer-face-mode")
+                     (make-minor-mode-info " BufFace" f f f f))
+
+(make-face 'variable-pitch)
+(set-face-attribute 'variable-pitch f :family "sans-serif")
+
+(define (buffer-face--enabled-p)
+  (buffer-local-value 'buffer-face-mode--enabled (current-buffer)))
+
+(define (buffer-face--face)
+  (buffer-local-value 'buffer-face-mode-face (current-buffer)))
+
+(define (buffer-face-mode . args)
+  "Toggle buffer-local default-face remapping.
+The face specification may be a face symbol or a renderer-supported
+face attribute plist."
+  (let* ([arg (if (pair? args) (car args) 'toggle)]
+         [current (buffer-face--enabled-p)]
+         [cookie (buffer-local-value 'buffer-face-mode--cookie
+                                     (current-buffer))]
+         [face (buffer-face--face)]
+         [enabled
+          (if (eq? arg 'toggle)
+              (not current)
+              (if (Number? arg) (> arg 0) arg))])
+    (when (and enabled
+               (not (or (symbol? face)
+                        (face-remap--attribute-plist? face))))
+      (error "buffer-face-mode-face must be a face or attribute plist"))
+    (when cookie
+      (face-remap-remove-relative cookie)
+      (setq-impl 'buffer-face-mode--cookie f))
+    (setq-impl 'buffer-face-mode--enabled enabled)
+    (if enabled
+        (begin
+          (setq-impl
+           'buffer-face-mode--cookie
+           (face-remap-add-relative 'default face))
+          (enable-minor-mode 'buffer-face-mode (current-buffer)))
+        (disable-minor-mode 'buffer-face-mode (current-buffer)))
+    enabled))
+(set-procedure-property! buffer-face-mode 'interactive-spec "")
+
+(define (buffer-face-set . specs)
+  "Enable buffer-face-mode using a face or attribute plist from SPECS.
+No SPECS disables the mode."
+  (when (and (pair? specs) (nil? (cdr specs)))
+    (set! specs (car specs)))
+  (if (nil? specs)
+      (buffer-face-mode -1)
+      (begin
+        (unless (or (symbol? specs)
+                    (face-remap--attribute-plist? specs))
+          (error "buffer-face-set requires a face or attribute plist"))
+        (setq-impl 'buffer-face-mode-face specs)
+        (buffer-face-mode 1))))
+
+(define (buffer-face-toggle . specs)
+  "Toggle buffer-face-mode, optionally selecting a face specification."
+  (when (and (pair? specs) (nil? (cdr specs)))
+    (set! specs (car specs)))
+  (if (and (buffer-face--enabled-p)
+           (or (nil? specs)
+               (face-remap--same-spec? specs (buffer-face--face))))
+      (buffer-face-mode -1)
+      (begin
+        (when specs (setq-impl 'buffer-face-mode-face specs))
+        (buffer-face-mode 1))))
+(set-procedure-property! buffer-face-toggle 'interactive-spec "")
+
+(define (buffer-face-mode-invoke specs arg . interactive)
+  "Set or toggle buffer-face-mode using SPECS and ARG."
+  (if (or (eq? arg 'toggle) (not arg))
+      (buffer-face-toggle specs)
+      (buffer-face-set (and (Number? arg) (> arg 0) specs)))
+  (when (and (pair? interactive) (car interactive))
+    (message (if (buffer-face--enabled-p)
+                 "Buffer-Face mode enabled"
+                 "Buffer-Face mode disabled")))
+  (buffer-face--enabled-p))
+
+(define (variable-pitch-mode . args)
+  "Toggle buffer-face-mode using the `variable-pitch' face."
+  (setq-impl 'buffer-face-mode-face 'variable-pitch)
+  (buffer-face-mode (if (pair? args) (car args) 'toggle)))
+(set-procedure-property! variable-pitch-mode 'interactive-spec "")
+
+(define text-scale-mode--enabled f)
+(make-variable-buffer-local 'text-scale-mode--enabled)
+(register-minor-mode (minor-mode-symbol "text-scale-mode")
+                     (make-minor-mode-info "" f f f f))
+
+(define (text-scale-mode . args)
+  "Toggle the buffer-local text scaling mode."
+  (let* ([current (buffer-local-value 'text-scale-mode--enabled
+                                      (current-buffer))]
+         [arg (if (pair? args) (car args) 'toggle)]
+         [enabled (if (eq? arg 'toggle)
+                      (not current)
+                      (if (Number? arg) (> arg 0) arg))])
+    (setq-impl 'text-scale-mode--enabled enabled)
+    (if enabled
+        (enable-minor-mode 'text-scale-mode (current-buffer))
+        (disable-minor-mode 'text-scale-mode (current-buffer)))
+    (text-scale-invalidate)
+    enabled))
+(set-procedure-property! text-scale-mode 'interactive-spec "")
+
+(define (text-scale--sync-mode)
+  (let ([amount (buffer-local-value 'text-scale-mode-amount
+                                    (current-buffer))])
+    (text-scale-mode (if (= amount 0) -1 1))))
+
+(define global-text-scale-adjust-resizes-frames f
+  "Whether global text scaling should resize frames (unsupported by this backend).")
+(define global-text-scale-adjust-limits '(10 500)
+  "Minimum and maximum default-face heights in tenths of a point.")
+(define global-text-scale-adjust--default-height f)
+(define global-text-scale-adjust--increment-factor 5)
+(define last-command-event f
+  "Input event of the last key sequence that called a command.")
+
+(define (set-transient-map map)
+  "Install MAP as the overriding map for subsequent key dispatch."
+  (keymap-set-overriding map)
+  t)
+
+(define (global-text-scale-adjust--direction event)
+  (cond
+   [(or (equal? event "C-M--") (equal? event "-")) -1]
+   [(or (equal? event "C-M-0") (equal? event "0")) 0]
+   [else 1]))
+
+(define (global-text-scale-adjust [increment : Int] -> Int)
+  "Increase or decrease the global default face height by INCREMENT.
+The final key selects increase, decrease, or reset.  Frame resizing is not
+available in the current single-frame backend."
+  (interactive "p")
+  (when (not global-text-scale-adjust--default-height)
+    (setq global-text-scale-adjust--default-height
+          (face-attribute 'default :height)))
+  (let* ([height (face-attribute 'default :height)]
+         [direction (global-text-scale-adjust--direction last-command-event)]
+         [delta (if (= direction 0)
+                    (- global-text-scale-adjust--default-height height)
+                    (* direction increment
+                       global-text-scale-adjust--increment-factor))]
+         [new-height (+ height delta)]
+         [minimum (car global-text-scale-adjust-limits)]
+         [maximum (cadr global-text-scale-adjust-limits)])
+    (if (and (>= new-height minimum) (<= new-height maximum))
+        (begin
+          (set-face-attribute 'default nil :height new-height)
+          (text-scale-invalidate-all))
+        f)
+    (let ([map (make-sparse-keymap)])
+      (let ([repeat
+             (lambda ()
+               (interactive)
+               (global-text-scale-adjust
+                (if (< increment 0) (- 0 increment) increment)))])
+        (define-key map "+" repeat)
+        (define-key map "=" repeat)
+        (define-key map "-" repeat)
+        (define-key map "0" repeat)
+        (define-key map "C-M-+" repeat)
+        (define-key map "C-M-=" repeat)
+        (define-key map "C-M--" repeat)
+        (define-key map "C-M-0" repeat))
+      (set-transient-map map))
+    new-height))
+(set-procedure-property! global-text-scale-adjust 'interactive-spec "p")
+
+(keymap-global-set "C-M-+" global-text-scale-adjust)
+(keymap-global-set "C-M-=" global-text-scale-adjust)
+(keymap-global-set "C-M--" global-text-scale-adjust)
+(keymap-global-set "C-M-0" global-text-scale-adjust)
+
+(provide 'face-remap)

@@ -1,0 +1,119 @@
+(primitive-load "init.mon")
+
+(define erase-buffer-helper (module-ref (current-module) 'erase-buffer))
+(define messages-test-buffer (get-buffer-create "*Messages*"))
+(set-buffer messages-test-buffer)
+(erase-buffer-helper)
+(insert "first\nsecond\nthird")
+(goto-char 0)
+(next-line 1)
+(unless (= (point) 6)
+  (error "next-line moved incorrectly in *Messages*"))
+(previous-line 1)
+(unless (= (point) 0)
+  (error "previous-line moved incorrectly in *Messages*"))
+
+;; Messages emitted while reading this buffer must not drag its active point
+;; back to the new end and undo the user's cursor/scroll position.
+(goto-char (buffer-size))
+(define messages-point-before-log (point))
+(next-line 1)
+(unless (= (point) messages-point-before-log)
+  (error "end-of-buffer cursor motion moved point in *Messages*"))
+
+;; Exercise the scroll command itself at its end boundary, where it emits an
+;; "End of buffer" message that is appended to this same buffer.
+(erase-buffer-helper)
+(define (messages-motion-fill lines)
+  (if (= lines 0)
+      #f
+      (begin
+        (insert "scroll line\n")
+        (messages-motion-fill (- lines 1)))))
+(messages-motion-fill 120)
+(define messages-window (selected-window))
+(set-window-buffer messages-window messages-test-buffer)
+(set-buffer messages-test-buffer)
+(select-window messages-window)
+
+;; Paging through the middle of a long log keeps point anchored while it stays
+;; visible.  When paging back would leave point below the viewport, it should
+;; move only to the last visible line, not jump by the full requested page.
+(goto-char 300)
+(set-window-point messages-window (point))
+(define messages-point-before-page (point))
+(define messages-start-before-page (window-start messages-window))
+(keychord-process-key "C-v")
+(define messages-point-after-page (window-point messages-window))
+(define messages-start-after-page (window-start messages-window))
+(unless (> messages-start-after-page messages-start-before-page)
+  (error "forward paging did not advance the rendered *Messages* start"))
+(unless (= messages-point-after-page messages-point-before-page)
+  (error "forward paging moved a still-visible cursor in *Messages*"))
+(keychord-process-key "M-v")
+(define messages-point-after-return (window-point messages-window))
+(unless (<= (window-start messages-window) messages-start-before-page)
+  (error "backward paging did not restore the *Messages* viewport start"))
+(unless (and (< messages-point-after-return messages-point-after-page)
+             (> messages-point-after-return (- messages-point-before-page 252)))
+  (error "backward paging did not place the *Messages* cursor within the visible page"))
+
+;; Logging while paging through older output must not replace the viewport's
+;; cursor with the new log tail.
+(goto-char 300)
+(keychord-process-key "C-v")
+(define messages-paged-point-before-log (window-point messages-window))
+(define messages-paged-start-before-log (window-start messages-window))
+(message "messages paged-history append marker")
+(unless (and (= (point) messages-paged-point-before-log)
+             (= (window-point messages-window) messages-paged-point-before-log)
+             (= (window-start messages-window) messages-paged-start-before-log))
+  (error "logging while paging moved the active *Messages* cursor or viewport"))
+
+(goto-char (buffer-size))
+(define messages-point-before-scroll (point))
+(define messages-window-point-before-scroll (window-point messages-window))
+(keychord-process-key "C-v")
+(keychord-process-key "C-v")
+(keychord-process-key "C-v")
+(unless (= (point) messages-point-before-scroll)
+  (error "scrolling at the end moved point in *Messages*"))
+(unless (= (window-point messages-window)
+           messages-window-point-before-scroll)
+  (error "scroll-boundary feedback moved the active *Messages* window point"))
+(goto-char (buffer-size))
+(define messages-point-before-log (point))
+(message "messages-motion regression marker")
+(unless (= (point) messages-point-before-log)
+  (error "appending a message moved point in the active *Messages* buffer"))
+
+;; Appending to the log while the user is in its history must leave both the
+;; buffer cursor and selected-window cursor anchored. Movement must then
+;; continue from that position over the newly extended rope.
+(goto-char 4)
+(define messages-history-point (point))
+(define messages-history-window-point (window-point messages-window))
+(message "messages history append marker")
+(unless (and (= (point) messages-history-point)
+             (= (window-point messages-window) messages-history-window-point))
+  (error "appending output moved the historical *Messages* cursor"))
+(forward-char 2)
+(backward-char 2)
+(unless (= (point) messages-history-point)
+  (error "cursor movement after a *Messages* append lost its history position"))
+
+;; A separate, passive Messages window at the tail must still follow output.
+(split-window-below)
+(define messages-tail-window (selected-window))
+(define messages-other-window (next-window messages-tail-window))
+(set-window-point messages-tail-window (buffer-size messages-test-buffer))
+(select-window messages-other-window)
+(define messages-other-buffer (get-buffer-create "*Messages-motion-other*"))
+(set-window-buffer messages-other-window messages-other-buffer)
+(set-buffer messages-other-buffer)
+(message "passive messages tail marker")
+(unless (= (window-point messages-tail-window)
+           (buffer-size messages-test-buffer))
+  (error "a passive *Messages* window stopped following appended output"))
+
+(display "ok: *Messages* cursor motion survives appended messages\n")

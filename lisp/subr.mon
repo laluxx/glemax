@@ -1,0 +1,147 @@
+
+
+(define f False)
+(define t True)
+
+;; Emacs/Elisp spelling for Monad's sequencing form.  Keep this as a native
+;; Syntax -> Syntax transformer so it has no evaluator-side special case.
+(define (progn . [body] -> Syntax)
+  (quote (begin . body)))
+
+;; Emacs/Elisp equality spellings lower to Monad's native predicates.
+(define (syntax-quote [value] -> Syntax)
+  (syntax-list (syntax-symbol "quote") value))
+
+(define (elisp--syntax-argument [value] -> Syntax)
+  (if (syntax-quoted? value)
+      (syntax-list (syntax-symbol "syntax-quote") value)
+    value))
+
+(define (eq [left] [right] -> Syntax)
+  (syntax-list (syntax-symbol "eq?")
+               (elisp--syntax-argument left)
+               (elisp--syntax-argument right)))
+
+(define (equal [left] [right] -> Syntax)
+  (syntax-list (syntax-symbol "equal?")
+               (elisp--syntax-argument left)
+               (elisp--syntax-argument right)))
+
+;; Emacs Lisp definition forms lower directly to Monad's core `define`.
+;; Keep the argument list and body as syntax so annotations supported by
+;; Monad remain available to callers, and so a leading docstring retains the
+;; native procedure-documentation behavior of `define`.
+(define (defun [name] [arguments] . [body] -> Syntax)
+  (syntax-list
+   (syntax-symbol "define")
+   name
+   (syntax-lambda
+    arguments
+    (syntax-list-tail (quote (begin . body))))))
+
+;; The initializer and docstring lower to DEFINE's native variable
+;; declaration form.  The module compiler therefore sees the same binding as
+;; it would for `define`.
+(define (defvar [name] [initial-value] . [docstring] -> Syntax)
+  (syntax-list-append
+   (syntax-list (syntax-symbol "define") name initial-value)
+   (syntax-list-tail (quote (begin . docstring)))))
+
+;; Keep the Guile/Emacs spelling as a real Monad syntax transformer.  The host
+;; setter preserves buffer-local variables and defines an unbound global.  The
+;; RHS is syntax data here, but it must remain an ordinary object-language
+;; expression: `t`, `f`, and variable references are evaluated by the
+;; live image, while an explicit `(quote ...)` remains a literal symbol.
+(define (setq [name] [value] -> Syntax)
+  ;; Macro substitution evaluates one layer of a call-site Syntax value.
+  ;; Re-wrap an explicit reader quote so `(setq x 'name)' stores the symbol
+  ;; rather than trying to resolve `name'.  Ordinary RHS forms remain live
+  ;; expressions and are passed through unchanged.
+  (let ([rhs (if (syntax-quoted? value)
+                 (syntax-list (syntax-symbol "syntax-quote") value)
+                 value)])
+    (syntax-list (syntax-symbol "setq-impl")
+                 (syntax-list (syntax-symbol "quote") name)
+                 rhs)))
+
+;; Common list accessors used by the migrated compatibility libraries.  Keep
+;; these in the shared prelude so modules do not depend on load order or on a
+;; host-side compatibility evaluator.
+(define (caar value)
+  (car (car value)))
+
+(define (cadr value)
+  (car (cdr value)))
+
+(define (consp value)
+  (pair? value))
+
+(define (symbolp value)
+  (symbol? value))
+
+(define (symbol-name value)
+  (symbol->string value))
+
+(define (cddr value)
+  (cdr (cdr value)))
+
+(define (caddr value)
+  (car (cdr (cdr value))))
+
+(define (cdddr value)
+  (cdr (cdr (cdr value))))
+
+(define (cadddr value)
+  (car (cdr (cdr (cdr value)))))
+
+(define (max-int left right)
+  (if (> left right) left right))
+
+(define (min-int left right)
+  (if (< left right) left right))
+
+(define (delq item values)
+  (cond
+   [(nil? values) '()]
+   [(eq? item (car values)) (delq item (cdr values))]
+   [else (cons (car values) (delq item (cdr values)))]))
+
+(define (variable-documentation var)
+  "variable-documentation var
+Return the documentation property associated with `var'."
+  (object-property var 'documentation))
+
+(define ctl-x-map (make-sparse-keymap)
+  "Keymap for C-x prefix commands.")
+
+(define ctl-x-4-map (make-sparse-keymap)
+  "Keymap for C-x 4 prefix commands.")
+
+(define ctl-x-5-map (make-sparse-keymap)
+  "Keymap for C-x 5 prefix commands.")
+
+
+(define (bob?)
+  "Return t if point is at beginning of buffer."
+  (= (point) (point-min)))
+
+(define (eob?)
+  "Return t if point is at end of buffer."
+  (= (point) (point-max)))
+
+(define (bol?)
+  "Return t if point is at beginning of line."
+  (= (point) (line-beginning-position)))
+
+(define (eol?)
+  "Return t if point is at end of line.
+`End of a line' includes point being at the end of the buffer."
+  (= (point) (line-end-position)))
+
+(define (region-beginning)
+  "Return the integer value of point or mark, whichever is smaller."
+  (min-int (point) (mark)))
+
+(define (region-end)
+  "Return the integer value of point or mark, whichever is larger."
+  (max-int (point) (mark)))

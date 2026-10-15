@@ -1,0 +1,5 @@
+(define (work n)
+  (rep n (lambda ()
+    (make-frame)
+    (other-frame)
+    (delete-frame))))

@@ -1,0 +1,40 @@
+(define vertico-flat-mode--enabled f
+  "Non-nil renders completion candidates horizontally.")
+(define vertico-flat-separator "  "
+  "String separating candidates in the flat display.")
+
+(define (vertico-flat--render state)
+  "Render candidate STATE in one horizontal row."
+  (let ([candidates (cadr state)]
+        [selected (caddr state)]
+        [index 0]
+        [first t]
+        [insert-candidate
+         (module-ref (current-module) 'vertico--insert-candidate)])
+    (while (pair? candidates)
+      (unless first (insert vertico-flat-separator))
+      (insert-candidate (car candidates) index selected nil)
+      (set! candidates (cdr candidates))
+      (set! index (+ index 1))
+      (set! first f))
+    f))
+
+(define (vertico-flat-mode . arguments)
+  "Toggle the horizontal Vertico candidate display."
+  (let* ([arg (if (nil? arguments) 'toggle (car arguments))]
+         [enabled
+          (cond
+           [(eq? arg 'toggle) (not vertico-flat-mode--enabled)]
+           [(Number? arg) (> arg 0)]
+           [else (not (nil? arg))])]
+         [renderer
+          (if enabled
+              vertico-flat--render
+              (module-ref (current-module) 'vertico--render))])
+    (setq vertico-flat-mode--enabled enabled)
+    (minibuffer-set-completion-render-function renderer)
+    enabled))
+
+(set-procedure-property! vertico-flat-mode 'interactive-spec "")
+
+(provide 'vertico-flat)

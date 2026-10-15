@@ -1,0 +1,587 @@
+family	registered_name	registration_tu	line	handler	handler_owner_tu
+Lisp primitive	make-face	src/faces.c	2028	lisp_make_face	src/faces.c
+Lisp primitive	set-face-foreground!	src/faces.c	2029	lisp_set_face_foreground	src/faces.c
+Lisp primitive	set-face-background!	src/faces.c	2031	lisp_set_face_background	src/faces.c
+Lisp primitive	face-foreground	src/faces.c	2033	lisp_face_foreground	src/faces.c
+Lisp primitive	face-background	src/faces.c	2034	lisp_face_background	src/faces.c
+Lisp primitive	face-id-from-name	src/faces.c	2035	lisp_face_id_from_name	src/faces.c
+Lisp primitive	face-names	src/faces.c	2036	lisp_face_names	src/faces.c
+Lisp primitive	face-shader-id	src/faces.c	2037	lisp_face_shader_id	src/faces.c
+Lisp primitive	face-shader	src/faces.c	2038	lisp_face_shader	src/faces.c
+Lisp primitive	face-shader-on-insert	src/faces.c	2039	lisp_face_shader_on_insert	src/faces.c
+Lisp primitive	face-shader-on-delete	src/faces.c	2041	lisp_face_shader_on_delete	src/faces.c
+Lisp primitive	face-shader-target	src/faces.c	2043	lisp_face_shader_target	src/faces.c
+Lisp primitive	face-shader-params	src/faces.c	2044	lisp_face_shader_params	src/faces.c
+Lisp primitive	face-attribute	src/faces.c	2045	lisp_face_attribute	src/faces.c
+Lisp primitive	%defface	src/faces.c	2046	lisp_defface_impl	src/faces.c
+Lisp primitive	defface	src/faces.c	2048	lisp_defface_impl	src/faces.c
+Lisp primitive	define-face	src/faces.c	2051	lisp_defface_impl	src/faces.c
+Lisp primitive	set-face-attribute	src/faces.c	2053	lisp_set_face_attribute	src/faces.c
+Lisp primitive	file-exists?	src/fileio.c	279	lisp_file_exists_p	src/fileio.c
+Lisp primitive	file-directory?	src/fileio.c	280	lisp_file_directory_p	src/fileio.c
+Lisp primitive	file-name-directory	src/fileio.c	281	lisp_file_name_directory	src/fileio.c
+Lisp primitive	expand-file-name	src/fileio.c	283	lisp_expand_file_name	src/fileio.c
+Lisp primitive	frame?	src/frame.c	572	frame_p	src/frame.c
+Lisp primitive	selected-frame	src/frame.c	573	lisp_selected_frame	src/frame.c
+Lisp primitive	frame-focused?	src/frame.c	574	lisp_frame_focused_p	src/frame.c
+Lisp primitive	set-frame-position	src/frame.c	575	lisp_set_frame_position	src/frame.c
+Lisp primitive	frame-char-height	src/frame.c	576	lisp_frame_char_height	src/frame.c
+Lisp primitive	frame-char-width	src/frame.c	577	lisp_frame_char_width	src/frame.c
+Lisp primitive	debug-print-frame	src/frame.c	578	lisp_debug_print_frame	src/frame.c
+Lisp primitive	make-frame	src/frame.c	580	lisp_make_frame	src/frame.c
+Lisp primitive	make-frame-command	src/frame.c	581	lisp_make_frame	src/frame.c
+Lisp primitive	delete-frame	src/frame.c	582	lisp_delete_frame	src/frame.c
+Lisp primitive	delete-other-frames	src/frame.c	583	lisp_delete_other_frames	src/frame.c
+Lisp primitive	other-frame	src/frame.c	584	lisp_other_frame	src/frame.c
+Lisp primitive	next-frame	src/frame.c	585	lisp_next_frame	src/frame.c
+Lisp primitive	previous-frame	src/frame.c	586	lisp_previous_frame	src/frame.c
+Lisp primitive	select-frame	src/frame.c	587	lisp_select_frame	src/frame.c
+Lisp primitive	frame-list	src/frame.c	588	lisp_frame_list	src/frame.c
+Lisp primitive	framep	src/frame.c	589	lisp_framep	src/frame.c
+Lisp primitive	frame-live-p	src/frame.c	590	lisp_frame_live_p	src/frame.c
+Lisp primitive	frame-visible-p	src/frame.c	591	lisp_frame_visible_p	src/frame.c
+Lisp primitive	frame-selected-window	src/frame.c	592	lisp_frame_selected_window	src/frame.c
+Lisp primitive	window-frame	src/frame.c	593	lisp_window_frame	src/frame.c
+Lisp primitive	frame-parameters	src/frame.c	594	lisp_frame_parameters	src/frame.c
+Lisp primitive	frame-parameter	src/frame.c	595	lisp_frame_parameter	src/frame.c
+Lisp primitive	frame-root-window	src/frame.c	596	lisp_frame_root_window	src/frame.c
+Lisp primitive	raise-frame	src/frame.c	597	lisp_raise_frame	src/frame.c
+Lisp primitive	set-frame-selected-window	src/frame.c	598	lisp_set_frame_selected_window	src/frame.c
+Lisp primitive	set-frame-size	src/frame.c	599	lisp_set_frame_size	src/frame.c
+Lisp primitive	define-fringe-bitmap	src/fringe.c	748	lisp_define_fringe_bitmap	src/fringe.c
+Lisp primitive	destroy-fringe-bitmap	src/fringe.c	749	lisp_destroy_fringe_bitmap	src/fringe.c
+Lisp primitive	set-fringe-bitmap-face	src/fringe.c	750	lisp_set_fringe_bitmap_face	src/fringe.c
+Lisp primitive	kill-glemax	src/glemax.c	23	lisp_kill_glemax	src/glemax.c
+Lisp primitive	kill-emacs	src/glemax.c	24	lisp_kill_emacs	src/glemax.c
+Lisp primitive	mode-line-format-visible-p	src/lisp.c	9661	lisp_mode_line_format_visible_p	src/lisp.c
+Lisp primitive	substring	src/lisp.c	9663	lisp_monad_substring	src/lisp.c
+Lisp primitive	string-rindex	src/lisp.c	9664	lisp_monad_string_rindex	src/lisp.c
+Lisp primitive	string-index	src/lisp.c	9665	lisp_monad_string_index	src/lisp.c
+Lisp primitive	string-ref	src/lisp.c	9666	lisp_monad_string_ref	src/lisp.c
+Lisp primitive	string->symbol	src/lisp.c	9667	lisp_monad_string_to_symbol	src/lisp.c
+Lisp primitive	symbol->string	src/lisp.c	9668	lisp_monad_symbol_to_string	src/lisp.c
+Lisp primitive	string=?	src/lisp.c	9669	lisp_monad_string_equal	src/lisp.c
+Lisp primitive	string-contains?	src/lisp.c	9670	lisp_monad_string_contains	src/lisp.c
+Lisp primitive	string-contains	src/lisp.c	9674	lisp_monad_string_contains	src/lisp.c
+Lisp primitive	string-position	src/lisp.c	9675	lisp_monad_string_position	src/lisp.c
+Lisp primitive	string-prefix?	src/lisp.c	9676	lisp_monad_string_prefix	src/lisp.c
+Lisp primitive	string-suffix?	src/lisp.c	9677	lisp_monad_string_suffix	src/lisp.c
+Lisp primitive	string-match	src/lisp.c	9678	lisp_monad_string_match	src/lisp.c
+Lisp primitive	match:substring	src/lisp.c	9679	lisp_monad_match_substring	src/lisp.c
+Lisp primitive	string-split	src/lisp.c	9680	lisp_monad_string_split	src/lisp.c
+Lisp primitive	string-trim-right	src/lisp.c	9681	lisp_monad_string_trim_right	src/lisp.c
+Lisp primitive	string-ci=?	src/lisp.c	9683	lisp_monad_string_ci_equal	src/lisp.c
+Lisp primitive	string-prefix-ci?	src/lisp.c	9684	lisp_monad_string_prefix_ci	src/lisp.c
+Lisp primitive	string<?	src/lisp.c	9686	lisp_monad_string_less	src/lisp.c
+Lisp primitive	char-ci=?	src/lisp.c	9687	lisp_monad_char_ci_equal	src/lisp.c
+Lisp primitive	char=?	src/lisp.c	9688	lisp_monad_char_equal	src/lisp.c
+Lisp primitive	char<?	src/lisp.c	9689	lisp_monad_char_less	src/lisp.c
+Lisp primitive	open-input-string	src/lisp.c	9690	lisp_monad_open_input_string	src/lisp.c
+Lisp primitive	open-input-file	src/lisp.c	9692	lisp_monad_open_input_file	src/lisp.c
+Lisp primitive	open-input-pipe	src/lisp.c	9693	lisp_monad_open_input_pipe	src/lisp.c
+Lisp primitive	input-port?	src/lisp.c	9694	lisp_monad_input_port_p	src/lisp.c
+Lisp primitive	current-input-port	src/lisp.c	9695	lisp_monad_current_input_port	src/lisp.c
+Lisp primitive	eof-object?	src/lisp.c	9697	lisp_monad_is_eof	src/lisp.c
+Lisp primitive	read-char	src/lisp.c	9698	lisp_monad_read_char	src/lisp.c
+Lisp primitive	read	src/lisp.c	9699	lisp_monad_read	src/lisp.c
+Lisp primitive	read-line	src/lisp.c	9700	lisp_monad_read_line	src/lisp.c
+Lisp primitive	close-input-port	src/lisp.c	9701	lisp_monad_close_input_port	src/lisp.c
+Lisp primitive	close-pipe	src/lisp.c	9702	lisp_monad_close_input_port	src/lisp.c
+Lisp primitive	string-downcase	src/lisp.c	9703	lisp_monad_string_downcase	src/lisp.c
+Lisp primitive	string-upcase	src/lisp.c	9704	lisp_monad_string_upcase	src/lisp.c
+Lisp primitive	Boolean?	src/lisp.c	9705	lisp_monad_boolean_p	src/lisp.c
+Lisp primitive	number?	src/lisp.c	9706	lisp_monad_number_p	src/lisp.c
+Lisp primitive	float?	src/lisp.c	9707	lisp_monad_float_p	src/lisp.c
+Lisp primitive	String?	src/lisp.c	9708	lisp_monad_string_p	src/lisp.c
+Lisp primitive	Char?	src/lisp.c	9709	lisp_monad_char_p	src/lisp.c
+Lisp primitive	symbol?	src/lisp.c	9710	lisp_monad_symbol_p	src/lisp.c
+Lisp primitive	pair?	src/lisp.c	9711	lisp_monad_pair_p	src/lisp.c
+Lisp primitive	nil?	src/lisp.c	9712	lisp_monad_nil_p	src/lisp.c
+Lisp primitive	procedure?	src/lisp.c	9713	lisp_monad_procedure_p	src/lisp.c
+Lisp primitive	provide	src/lisp.c	9714	lisp_monad_provide	src/lisp.c
+Lisp primitive	%feature-source-file	src/lisp.c	9715	lisp_monad_feature_source_file	src/lisp.c
+Lisp primitive	%loaded-module-source	src/lisp.c	9717	lisp_monad_loaded_module_source	src/lisp.c
+Lisp primitive	current-module	src/lisp.c	9719	lisp_monad_current_module	src/lisp.c
+Lisp primitive	module-ref	src/lisp.c	9720	lisp_monad_module_ref	src/lisp.c
+Lisp primitive	module-variable	src/lisp.c	9721	lisp_monad_module_variable	src/lisp.c
+Lisp primitive	variable-ref	src/lisp.c	9722	lisp_monad_variable_ref	src/lisp.c
+Lisp primitive	variable-bound?	src/lisp.c	9723	lisp_monad_variable_bound_p	src/lisp.c
+Lisp primitive	defalias	src/lisp.c	9724	lisp_monad_defalias	src/lisp.c
+Lisp primitive	funcall	src/lisp.c	9725	lisp_monad_funcall	src/lisp.c
+Lisp primitive	module-define!	src/lisp.c	9745	lisp_monad_module_define	src/lisp.c
+Lisp primitive	defined?	src/lisp.c	9746	lisp_monad_defined_p	src/lisp.c
+Lisp primitive	string-concatenate	src/lisp.c	9747	lisp_monad_string_concatenate	src/lisp.c
+Lisp primitive	string-append	src/lisp.c	9752	lisp_monad_string_concatenate	src/lisp.c
+Lisp primitive	string-join	src/lisp.c	9753	lisp_monad_string_join	src/lisp.c
+Lisp primitive	string->list	src/lisp.c	9754	lisp_monad_string_to_list	src/lisp.c
+Lisp primitive	list->string	src/lisp.c	9755	lisp_monad_list_to_string	src/lisp.c
+Lisp primitive	string-length	src/lisp.c	9756	lisp_monad_string_length	src/lisp.c
+Lisp primitive	monotonic-time	src/lisp.c	9757	lisp_monad_monotonic_time	src/lisp.c
+Lisp primitive	timer-note-activity-native	src/lisp.c	9758	lisp_timer_note_activity_native	src/lisp.c
+Lisp primitive	timer-last-activity-time	src/lisp.c	9760	lisp_timer_last_activity_time	src/lisp.c
+Lisp primitive	string->number	src/lisp.c	9762	lisp_monad_string_to_number	src/lisp.c
+Lisp primitive	String	src/lisp.c	9763	lisp_monad_char_to_string	src/lisp.c
+Lisp primitive	list-length	src/lisp.c	9764	lisp_monad_list_length	src/lisp.c
+Lisp primitive	list-ref	src/lisp.c	9765	lisp_monad_list_ref	src/lisp.c
+Lisp primitive	eq?	src/lisp.c	9766	lisp_monad_eq	src/lisp.c
+Lisp primitive	test-escape-text	src/lisp.c	9767	lisp_monad_test_escape_text	src/lisp.c
+Lisp primitive	test-normalize	src/lisp.c	9768	lisp_monad_test_normalize	src/lisp.c
+Lisp primitive	quotient	src/lisp.c	9769	lisp_monad_test_quotient	src/lisp.c
+Lisp primitive	remainder	src/lisp.c	9770	lisp_monad_test_remainder	src/lisp.c
+Lisp primitive	display	src/lisp.c	9771	lisp_monad_display	src/lisp.c
+Lisp primitive	write	src/lisp.c	9772	lisp_monad_write	src/lisp.c
+Lisp primitive	force-output	src/lisp.c	9773	lisp_monad_force_output	src/lisp.c
+Lisp primitive	open-output-string	src/lisp.c	9774	lisp_open_output_string	src/lisp_compat.c
+Lisp primitive	get-output-string	src/lisp.c	9775	lisp_get_output_string	src/lisp_compat.c
+Lisp primitive	open-output-file	src/lisp.c	9776	lisp_monad_open_output_file	src/lisp.c
+Lisp primitive	output-port?	src/lisp.c	9777	lisp_monad_output_port_p	src/lisp.c
+Lisp primitive	port-closed?	src/lisp.c	9778	lisp_monad_port_closed_p	src/lisp.c
+Lisp primitive	current-output-port	src/lisp.c	9779	lisp_monad_current_output_port	src/lisp.c
+Lisp primitive	close-output-port	src/lisp.c	9781	lisp_monad_close_output_port	src/lisp.c
+Lisp primitive	format	src/lisp.c	9783	lisp_monad_format	src/lisp.c
+Lisp primitive	with-output-to-file	src/lisp.c	9784	lisp_monad_with_output_to_file	src/lisp.c
+Lisp primitive	dirname	src/lisp.c	9786	lisp_monad_dirname	src/lisp.c
+Lisp primitive	mkdir	src/lisp.c	9787	lisp_monad_mkdir	src/lisp.c
+Lisp primitive	primitive-load	src/lisp.c	9788	lisp_c_primitive_load	src/lisp_compat.c
+Lisp primitive	call-with-output-string	src/lisp.c	9789	lisp_monad_call_with_output_string	src/lisp.c
+Lisp primitive	make-hash-table	src/lisp.c	9791	lisp_monad_make_hash_table	src/lisp.c
+Lisp primitive	hash-ref	src/lisp.c	9792	lisp_monad_hash_ref	src/lisp.c
+Lisp primitive	hash-set!	src/lisp.c	9793	lisp_monad_hash_set	src/lisp.c
+Lisp primitive	hash-map->list	src/lisp.c	9794	lisp_monad_hash_map_to_list	src/lisp.c
+Lisp primitive	memq	src/lisp.c	9795	lisp_monad_memq	src/lisp.c
+Lisp primitive	member	src/lisp.c	9796	lisp_monad_member	src/lisp.c
+Lisp primitive	memv	src/lisp.c	9797	lisp_monad_memv	src/lisp.c
+Lisp primitive	for-each	src/lisp.c	9798	lisp_monad_for_each	src/lisp.c
+Lisp primitive	assq	src/lisp.c	9799	lisp_monad_assq	src/lisp.c
+Lisp primitive	assq-ref	src/lisp.c	9800	lisp_monad_assq_ref	src/lisp.c
+Lisp primitive	acons	src/lisp.c	9801	lisp_monad_acons	src/lisp.c
+Lisp primitive	catch	src/lisp.c	9802	lisp_monad_catch	src/lisp.c
+Lisp primitive	error	src/lisp.c	9803	lisp_error_primitive	src/lisp.c
+Lisp primitive	run-hooks	src/lisp.c	9808	lisp_run_hooks	src/lisp.c
+Lisp primitive	add-hook	src/lisp.c	9809	lisp_add_hook	src/lisp.c
+Lisp primitive	remove-hook	src/lisp.c	9810	lisp_remove_hook	src/lisp.c
+Lisp primitive	object-property	src/lisp.c	9821	lisp_object_property_primitive	src/lisp.c
+Lisp primitive	set-object-property!	src/lisp.c	9823	lisp_set_object_property_primitive	src/lisp.c
+Lisp primitive	set-procedure-property!	src/lisp.c	9825	lisp_set_procedure_property_primitive	src/lisp.c
+interactive command	garbage-collect	src/lisp.c	9851	lisp_garbage_collect	src/lisp.c
+Lisp primitive	set-buffer	src/lisp.c	9853	lisp_set_buffer	src/lisp.c
+interactive command	goto-char	src/lisp.c	9865	lisp_goto_char	src/buffer.c
+Lisp primitive	window--try-horizontal-split	src/lisp.c	9867	lisp_window_try_horizontal_split	src/lisp.c
+Lisp primitive	window--try-vertical-split	src/lisp.c	9869	lisp_window_try_vertical_split	src/lisp.c
+Lisp primitive	split-window-sensibly	src/lisp.c	9871	lisp_split_window_sensibly	src/lisp.c
+Lisp primitive	display-buffer	src/lisp.c	9873	lisp_display_buffer	src/lisp.c
+Lisp primitive	show-cursor	src/lisp.c	9875	lisp_show_cursor	src/lisp.c
+Lisp primitive	hide-cursor	src/lisp.c	9876	lisp_hide_cursor	src/lisp.c
+Lisp primitive	make-sparse-keymap	src/lisp.c	9879	lisp_make_sparse_keymap	src/lisp.c
+Lisp primitive	use-local-map	src/lisp.c	9880	lisp_use_local_map	src/lisp.c
+Lisp primitive	current-local-map	src/lisp.c	9881	lisp_current_local_map	src/lisp.c
+Lisp primitive	keymap-binding-command	src/lisp.c	9882	lisp_keymap_binding_command	src/lisp.c
+Lisp primitive	%active-keymap-binding-command	src/lisp.c	9884	lisp_active_keymap_binding_command	src/lisp.c
+Lisp primitive	%keymap-bindings	src/lisp.c	9886	lisp_keymap_bindings	src/lisp.c
+Lisp primitive	current-global-map	src/lisp.c	9887	lisp_current_global_map	src/lisp.c
+Lisp primitive	keymap-set-overriding	src/lisp.c	9888	lisp_keymap_set_overriding	src/lisp.c
+Lisp primitive	keymap-clear-overriding	src/lisp.c	9890	lisp_keymap_clear_overriding	src/lisp.c
+Lisp primitive	keymap-overriding-binding-seen?	src/lisp.c	9892	lisp_keymap_overriding_binding_seen	src/lisp.c
+Lisp primitive	keymap-overriding-binding-command	src/lisp.c	9894	lisp_keymap_overriding_binding_command	src/lisp.c
+Lisp primitive	define-key	src/lisp.c	9896	lisp_define_key	src/lisp.c
+Lisp primitive	define-character-range	src/lisp.c	9897	lisp_define_character_range	src/lisp.c
+Lisp primitive	set-default!	src/lisp.c	9901	lisp_set_default	src/lisp.c
+Lisp primitive	setq-default	src/lisp.c	9902	lisp_set_default	src/lisp.c
+Lisp primitive	default-value	src/lisp.c	9903	lisp_default_value	src/lisp.c
+Lisp primitive	buffer-local-value	src/lisp.c	9904	lisp_buffer_local_value	src/lisp.c
+Lisp primitive	text-scale-invalidate	src/lisp.c	9905	lisp_text_scale_invalidate	src/lisp.c
+Lisp primitive	text-scale-invalidate-all	src/lisp.c	9907	lisp_text_scale_invalidate_all	src/lisp.c
+Lisp primitive	text-scale-prepare	src/lisp.c	9909	lisp_text_scale_prepare	src/lisp.c
+Lisp primitive	set	src/lisp.c	9911	lisp_set	src/lisp.c
+Lisp primitive	setq-impl	src/lisp.c	9912	lisp_setq_impl	src/lisp.c
+Lisp primitive	local-variable?	src/lisp.c	9914	lisp_local_variable_p	src/lisp.c
+Lisp primitive	local-variable-if-set?	src/lisp.c	9915	lisp_local_variable_if_set_p	src/lisp.c
+Lisp primitive	kill-local-variable	src/lisp.c	9917	lisp_kill_local_variable	src/lisp.c
+Lisp primitive	kill-all-local-variables	src/lisp.c	9918	lisp_kill_all_local_variables	src/lisp.c
+Lisp primitive	buffer-local-variables	src/lisp.c	9920	lisp_buffer_local_variables	src/lisp.c
+Lisp primitive	make-local-variable	src/lisp.c	9922	lisp_make_local_variable	src/lisp.c
+Lisp primitive	make-variable-buffer-local	src/lisp.c	9923	lisp_make_variable_buffer_local	src/lisp.c
+Lisp primitive	automatically-buffer-local?	src/lisp.c	9925	lisp_automatically_buffer_local_p	src/lisp.c
+Lisp primitive	load	src/lisp.c	9937	lisp_load	src/lisp.c
+Lisp primitive	directory-files	src/lisp.c	9938	lisp_directory_files	src/lisp.c
+interactive command	eval-last-sexp	src/lisp.c	9957	lisp_eval_last_sexp	src/lisp.c
+interactive command	eval-print-last-sexp	src/lisp.c	9958	lisp_eval_print_last_sexp	src/lisp.c
+interactive command	eval-buffer	src/lisp.c	9980	lisp_eval_buffer	src/lisp.c
+interactive command	eval-region	src/lisp.c	9996	lisp_eval_region	src/lisp.c
+interactive command	universal-argument	src/lisp.c	10013	lisp_universal_argument	src/lisp.c
+interactive command	negative-argument	src/lisp.c	10019	lisp_negative_argument	src/lisp.c
+interactive command	digit-argument	src/lisp.c	10026	lisp_digit_argument	src/lisp.c
+Lisp primitive	interactive	src/lisp.c	10029	lisp_interactive	src/lisp.c
+Lisp primitive	call-interactively	src/lisp.c	10030	lisp_call_interactively	src/lisp.c
+Lisp primitive	called-interactively-p	src/lisp.c	10031	lisp_called_interactively_p	src/lisp.c
+Lisp primitive	interactive-form	src/lisp.c	10033	lisp_interactive_form	src/lisp.c
+Lisp primitive	commandp	src/lisp.c	10034	lisp_commandp	src/lisp.c
+Lisp primitive	command-names	src/lisp.c	10035	lisp_command_names_primitive	src/lisp.c
+Lisp primitive	buffer?	src/lisp.c	10038	buffer_p	src/lisp.c
+interactive command	switch-to-buffer	src/lisp.c	10092	lisp_switch_to_buffer	src/lisp.c
+interactive command	kill-buffer	src/lisp.c	10113	lisp_kill_buffer	src/lisp.c
+interactive command	kill-buffer-and-window	src/lisp.c	10117	lisp_kill_buffer_and_window	src/lisp.c
+interactive command	kill-current-buffer	src/lisp.c	10126	lisp_kill_current_buffer	src/lisp.c
+Lisp primitive	buffer-name	src/lisp.c	10128	lisp_buffer_name	src/lisp.c
+Lisp primitive	buffer-live-p	src/lisp.c	10129	lisp_buffer_live_p	src/lisp.c
+Lisp primitive	buffer-list	src/lisp.c	10130	lisp_buffer_list	src/lisp.c
+Lisp primitive	other-buffer	src/lisp.c	10131	lisp_other_buffer	src/lisp.c
+Lisp primitive	get-buffer	src/lisp.c	10132	lisp_get_buffer	src/lisp.c
+Lisp primitive	get-buffer-create	src/lisp.c	10133	lisp_get_buffer_create	src/lisp.c
+Lisp primitive	current-buffer	src/lisp.c	10134	lisp_current_buffer	src/lisp.c
+interactive command	next-buffer	src/lisp.c	10140	lisp_next_buffer	src/lisp.c
+interactive command	previous-buffer	src/lisp.c	10146	lisp_previous_buffer	src/lisp.c
+interactive command	append-to-buffer	src/lisp.c	10157	lisp_append_to_buffer	src/lisp.c
+Lisp primitive	buffer-file-name	src/lisp.c	10160	lisp_buffer_file_name	src/lisp.c
+Lisp primitive	enable-minor-mode	src/lisp.c	10163	lisp_enable_minor_mode	src/lisp.c
+Lisp primitive	disable-minor-mode	src/lisp.c	10164	lisp_disable_minor_mode	src/lisp.c
+Lisp primitive	minor-mode-active?	src/lisp.c	10165	lisp_minor_mode_active_p	src/lisp.c
+Lisp primitive	active-minor-modes-list	src/lisp.c	10166	lisp_active_minor_modes_list	src/lisp.c
+Lisp primitive	window?	src/lisp.c	10170	window_p	src/wm.c
+Lisp primitive	window-live-p	src/lisp.c	10171	lisp_window_live_p	src/lisp.c
+Lisp primitive	selected-window	src/lisp.c	10172	lisp_selected_window	src/lisp.c
+Lisp primitive	minibuffer-window	src/lisp.c	10173	lisp_minibuffer_window	src/lisp.c
+Lisp primitive	window-buffer	src/lisp.c	10174	lisp_window_buffer	src/lisp.c
+Lisp primitive	window-point	src/lisp.c	10175	lisp_window_point	src/lisp.c
+Lisp primitive	window-start	src/lisp.c	10176	lisp_window_start	src/lisp.c
+Lisp primitive	set-window-point	src/lisp.c	10177	lisp_set_window_point	src/lisp.c
+Lisp primitive	window-list	src/lisp.c	10178	lisp_window_list	src/lisp.c
+Lisp primitive	next-window	src/lisp.c	10180	lisp_next_window	src/lisp.c
+Lisp primitive	previous-window	src/lisp.c	10181	lisp_previous_window	src/lisp.c
+Lisp primitive	select-window	src/lisp.c	10182	lisp_select_window	src/lisp.c
+Lisp primitive	window-pixel-width	src/lisp.c	10183	lisp_window_pixel_width	src/lisp.c
+Lisp primitive	window-pixel-height	src/lisp.c	10184	lisp_window_pixel_height	src/lisp.c
+Lisp primitive	window-min-pixel-width	src/lisp.c	10185	lisp_window_min_pixel_width	src/wm.c
+Lisp primitive	window-min-pixel-height	src/lisp.c	10187	lisp_window_min_pixel_height	src/wm.c
+Lisp primitive	minibuffer-window?	src/lisp.c	10190	lisp_minibuffer_window_p	src/lisp.c
+Lisp primitive	set-window-buffer	src/lisp.c	10191	lisp_set_window_buffer	src/lisp.c
+interactive command	fit-window-to-buffer	src/lisp.c	10230	lisp_fit_window_to_buffer	src/lisp.c
+Lisp primitive	get-buffer-window	src/lisp.c	10232	lisp_get_buffer_window	src/lisp.c
+Lisp primitive	keymap?	src/lisp.c	10235	keymap_p	src/lisp.c
+Lisp primitive	keymap-global-set	src/lisp.c	10258	lisp_keymap_global_set	src/lisp.c
+Lisp primitive	keymap-global-unset	src/lisp.c	10265	lisp_keymap_global_unset	src/lisp.c
+Lisp primitive	keychord-documentation	src/lisp.c	10266	lisp_keychord_documentation	src/lisp.c
+Lisp primitive	keychord-binding-command	src/lisp.c	10268	lisp_keychord_binding_command	src/lisp.c
+Lisp primitive	keychord-process-key	src/lisp.c	10270	lisp_keychord_process_key	src/lisp.c
+Lisp primitive	keychord-process-key-action	src/lisp.c	10272	lisp_keychord_process_key_with_action	src/lisp.c
+Lisp primitive	keychord-bindings	src/lisp.c	10274	lisp_keychord_bindings	src/lisp.c
+Lisp primitive	keychord-current-prefix-bindings	src/lisp.c	10275	lisp_keychord_current_prefix_bindings	src/lisp.c
+Lisp primitive	which-key-call-command-at-point	src/lisp.c	10277	lisp_which_key_call_command_at_point	src/lisp.c
+Lisp primitive	which-key-render-prefix	src/lisp.c	10279	lisp_which_key_render_prefix	src/lisp.c
+interactive command	forward-char	src/lisp.c	10283	lisp_forward_char	src/lisp.c
+interactive command	backward-char	src/lisp.c	10284	lisp_backward_char	src/lisp.c
+interactive command	line-move	src/lisp.c	10285	lisp_line_move	src/lisp.c
+interactive command	line-move-logical	src/lisp.c	10286	lisp_line_move_logical	src/lisp.c
+interactive command	line-move-visual	src/lisp.c	10287	lisp_line_move_visual	src/lisp.c
+interactive command	next-line	src/lisp.c	10288	lisp_next_line	src/lisp.c
+interactive command	previous-line	src/lisp.c	10289	lisp_previous_line	src/lisp.c
+interactive command	next-logical-line	src/lisp.c	10290	lisp_next_logical_line	src/lisp.c
+interactive command	previous-logical-line	src/lisp.c	10291	lisp_previous_logical_line	src/lisp.c
+interactive command	forward-word	src/lisp.c	10307	lisp_forward_word	src/lisp.c
+interactive command	backward-word	src/lisp.c	10321	lisp_backward_word	src/lisp.c
+interactive command	forward-paragraph	src/lisp.c	10335	lisp_forward_paragraph	src/lisp.c
+interactive command	backward-paragraph	src/lisp.c	10349	lisp_backward_paragraph	src/lisp.c
+interactive command	forward-page	src/lisp.c	10351	lisp_forward_page	src/lisp.c
+interactive command	backward-page	src/lisp.c	10352	lisp_backward_page	src/lisp.c
+interactive command	mark-page	src/lisp.c	10353	lisp_mark_page	src/lisp.c
+interactive command	count-lines-page	src/lisp.c	10354	lisp_count_lines_page	src/lisp.c
+interactive command	beginning-of-line	src/lisp.c	10356	lisp_beginning_of_line	src/lisp.c
+interactive command	end-of-line	src/lisp.c	10357	lisp_end_of_line	src/lisp.c
+interactive command	beginning-of-visual-line	src/lisp.c	10358	lisp_beginning_of_visual_line	src/lisp.c
+interactive command	end-of-visual-line	src/lisp.c	10360	lisp_end_of_visual_line	src/lisp.c
+interactive command	end-of-buffer	src/lisp.c	10371	lisp_end_of_buffer	src/lisp.c
+interactive command	beginning-of-buffer	src/lisp.c	10382	lisp_beginning_of_buffer	src/lisp.c
+Lisp primitive	char-or-string?	src/lisp.c	10385	lisp_char_or_string_p	src/lisp.c
+Lisp primitive	insert	src/lisp.c	10386	lisp_monad_insert_one	src/lisp.c
+interactive command	self-insert-command	src/lisp.c	10387	lisp_self_insert_command	src/lisp.c
+native command publication	self-insert-command	src/lisp.c	10387	lisp_self_insert_command_native	src/lisp.c
+interactive command	quoted-insert	src/lisp.c	10415	lisp_quoted_insert	src/lisp.c
+interactive command	delete-backward-char	src/lisp.c	10435	lisp_delete_backward_char	src/lisp.c
+interactive command	delete-char	src/lisp.c	10448	lisp_delete_char	src/lisp.c
+interactive command	delete-blank-lines	src/lisp.c	10454	lisp_delete_blank_lines	src/lisp.c
+interactive command	delete-indentation	src/lisp.c	10456	lisp_delete_indentation	src/lisp.c
+interactive command	back-to-indentation	src/lisp.c	10460	lisp_back_to_indentation	src/lisp.c
+interactive command	read-only-mode	src/lisp.c	10461	lisp_read_only_mode	src/lisp.c
+interactive command	set-goal-column	src/lisp.c	10462	lisp_set_goal_column	src/lisp.c
+interactive command	save-buffer	src/lisp.c	10463	lisp_save_buffer	src/lisp.c
+interactive command	newline	src/lisp.c	10464	my_lisp_newline	src/lisp.c
+interactive command	beginning-of-defun	src/lisp.c	10465	lisp_beginning_of_defun	src/lisp.c
+interactive command	end-of-defun	src/lisp.c	10466	lisp_end_of_defun	src/lisp.c
+interactive command	open-line	src/lisp.c	10467	lisp_open_line	src/lisp.c
+interactive command	split-line	src/lisp.c	10468	lisp_split_line	src/lisp.c
+interactive command	capitalize-word	src/lisp.c	10469	lisp_capitalize_word	src/lisp.c
+interactive command	downcase-word	src/lisp.c	10470	lisp_downcase_word	src/lisp.c
+interactive command	upcase-word	src/lisp.c	10471	lisp_upcase_word	src/lisp.c
+interactive command	transpose-chars	src/lisp.c	10474	lisp_transpose_chars	src/lisp.c
+interactive command	transpose-words	src/lisp.c	10475	lisp_transpose_words	src/lisp.c
+interactive command	transpose-lines	src/lisp.c	10476	lisp_transpose_lines	src/lisp.c
+interactive command	forward-list	src/lisp.c	10479	lisp_forward_list	src/lisp.c
+interactive command	backward-list	src/lisp.c	10480	lisp_backward_list	src/lisp.c
+interactive command	down-list	src/lisp.c	10481	lisp_down_list	src/lisp.c
+interactive command	forward-sexp	src/lisp.c	10485	lisp_forward_sexp	src/lisp.c
+interactive command	backward-sexp	src/lisp.c	10486	lisp_backward_sexp	src/lisp.c
+interactive command	kill-sexp	src/lisp.c	10487	lisp_kill_sexp	src/lisp.c
+interactive command	mark-sexp	src/lisp.c	10488	lisp_mark_sexp	src/lisp.c
+interactive command	kill-line	src/lisp.c	10491	lisp_kill_line	src/lisp.c
+interactive command	kill-word	src/lisp.c	10492	lisp_kill_word	src/lisp.c
+interactive command	kill-region	src/lisp.c	10493	lisp_kill_region	src/lisp.c
+interactive command	copy-region-as-kill	src/lisp.c	10494	lisp_copy_region_as_kill	src/lisp.c
+interactive command	yank	src/lisp.c	10495	lisp_yank	src/lisp.c
+interactive command	duplicate-line	src/lisp.c	10496	lisp_duplicate_line	src/lisp.c
+interactive command	duplicate-region	src/lisp.c	10497	lisp_duplicate_region	src/lisp.c
+interactive command	duplicate-dwim	src/lisp.c	10498	lisp_duplicate_dwim	src/lisp.c
+interactive command	backward-kill-word	src/lisp.c	10499	lisp_backward_kill_word	src/lisp.c
+interactive command	set-mark-command	src/lisp.c	10502	lisp_set_mark_command	src/lisp.c
+Lisp primitive	set-mark	src/lisp.c	10503	lisp_set_mark	src/lisp.c
+interactive command	exchange-point-and-mark	src/lisp.c	10519	lisp_exchange_point_and_mark	src/lisp.c
+interactive command	delete-region	src/lisp.c	10526	lisp_delete_region	src/lisp.c
+interactive command	exit-recursive-edit	src/lisp.c	10528	lisp_exit_recursive_edit	src/lisp.c
+Lisp primitive	activate-mark	src/lisp.c	10532	lisp_activate_mark	src/lisp.c
+Lisp primitive	deactivate-mark	src/lisp.c	10533	lisp_deactivate_mark	src/lisp.c
+Lisp primitive	split-window-below	src/lisp.c	10536	lisp_split_window_below	src/lisp.c
+Lisp primitive	split-window-right	src/lisp.c	10537	lisp_split_window_right	src/lisp.c
+Lisp primitive	delete-window	src/lisp.c	10538	lisp_delete_window	src/lisp.c
+Lisp primitive	delete-other-windows	src/lisp.c	10539	lisp_delete_other_windows	src/lisp.c
+Lisp primitive	other-window	src/lisp.c	10541	lisp_other_window	src/lisp.c
+Lisp primitive	balance-windows	src/lisp.c	10542	lisp_balance_windows	src/lisp.c
+Lisp primitive	enlarge-window	src/lisp.c	10543	lisp_enlarge_window	src/lisp.c
+Lisp primitive	recenter	src/lisp.c	10544	lisp_recenter	src/lisp.c
+Lisp primitive	recenter-top-bottom	src/lisp.c	10545	lisp_recenter_top_bottom	src/lisp.c
+Lisp primitive	scroll-down-command	src/lisp.c	10546	lisp_scroll_down_command	src/lisp.c
+Lisp primitive	scroll-up-command	src/lisp.c	10547	lisp_scroll_up_command	src/lisp.c
+Lisp primitive	scroll-other-window	src/lisp.c	10548	lisp_scroll_other_window	src/lisp.c
+Lisp primitive	scroll-other-window-down	src/lisp.c	10549	lisp_scroll_other_window_down	src/lisp.c
+Lisp primitive	move-to-window-line	src/lisp.c	10551	lisp_move_to_window_line	src/lisp.c
+Lisp primitive	move-to-window-line-top-bottom	src/lisp.c	10552	lisp_move_to_window_line_top_bottom	src/lisp.c
+Lisp primitive	point	src/lisp.c	10556	lisp_point	src/lisp.c
+Lisp primitive	point-min	src/lisp.c	10557	lisp_point_min	src/lisp.c
+Lisp primitive	point-max	src/lisp.c	10558	lisp_point_max	src/lisp.c
+Lisp primitive	mark	src/lisp.c	10559	lisp_mark	src/lisp.c
+Lisp primitive	mark-active?	src/lisp.c	10560	lisp_mark_active_p	src/lisp.c
+Lisp primitive	buffer-size	src/lisp.c	10563	lisp_buffer_size	src/lisp.c
+Lisp primitive	buffer-size-current	src/lisp.c	10564	lisp_buffer_size_current	src/lisp.c
+Lisp primitive	current-column	src/lisp.c	10565	lisp_current_column	src/lisp.c
+Lisp primitive	line-beginning-position	src/lisp.c	10585	lisp_line_beginning_position	src/lisp.c
+Lisp primitive	line-end-position	src/lisp.c	10587	lisp_line_end_position	src/lisp.c
+Lisp primitive	buffer-substring	src/lisp.c	10590	lisp_buffer_substring	src/lisp.c
+Lisp primitive	%buffer-search-regexp	src/lisp.c	10591	lisp_buffer_search_regexp	src/lisp.c
+Lisp primitive	%file-search-regexp	src/lisp.c	10593	lisp_file_search_regexp	src/lisp.c
+Lisp primitive	char-after	src/lisp.c	10594	lisp_char_after	src/lisp.c
+Lisp primitive	char-before	src/lisp.c	10595	lisp_char_before	src/lisp.c
+Lisp primitive	symbol-at-point	src/lisp.c	10596	lisp_symbol_at_point	src/lisp.c
+Lisp primitive	message	src/lisp.c	10607	lisp_message	src/lisp.c
+Lisp primitive	message-with-text-property	src/lisp.c	10608	lisp_message_with_text_property	src/lisp.c
+Lisp primitive	message-apply-text-property-range	src/lisp.c	10610	lisp_message_apply_text_property_range	src/lisp.c
+Lisp primitive	current-command-key	src/lisp.c	10612	lisp_current_command_key	src/lisp.c
+interactive command	load-theme	src/lisp.c	10635	lisp_load_theme	src/theme.c
+interactive command	disable-theme	src/lisp.c	10642	lisp_disable_theme	src/theme.c
+Lisp primitive	describe-key-briefly	src/lisp.c	10645	lisp_describe_key_briefly	src/lisp.c
+Lisp primitive	help-display-report	src/lisp.c	10647	lisp_help_display_report	src/lisp.c
+Lisp primitive	%help-function-documentation	src/lisp.c	10648	lisp_help_function_documentation	src/lisp.c
+Lisp primitive	%find-library-in-path	src/lisp.c	10650	lisp_find_library_in_path	src/lisp.c
+Lisp primitive	%definition-source-location	src/lisp.c	10652	lisp_definition_source_location	src/lisp.c
+Lisp primitive	%definition-source-buffer-position	src/lisp.c	10654	lisp_definition_source_buffer_position	src/lisp.c
+Lisp primitive	%native-function-source-buffer-position	src/lisp.c	10656	lisp_native_function_source_buffer_position	src/lisp.c
+Lisp primitive	%buffer-set-read-only	src/lisp.c	10658	lisp_buffer_set_read_only	src/lisp.c
+Lisp primitive	%function-type-search-candidates	src/lisp.c	10660	lisp_function_type_search_candidates	src/lisp.c
+Lisp primitive	%function-type-search-results	src/lisp.c	10662	lisp_function_type_search_results	src/lisp.c
+Lisp primitive	%find-function-completion-candidates	src/lisp.c	10664	lisp_find_function_completion_candidates	src/lisp.c
+Lisp primitive	%find-variable-completion-candidates	src/lisp.c	10666	lisp_find_variable_completion_candidates	src/lisp.c
+Lisp primitive	%backtrace-details	src/lisp.c	10668	lisp_backtrace_details	src/lisp.c
+Lisp primitive	%backtrace-describe-frame	src/lisp.c	10669	lisp_backtrace_describe_frame	src/lisp.c
+Lisp primitive	%backtrace-visit-frame	src/lisp.c	10671	lisp_backtrace_visit_frame	src/lisp.c
+Lisp primitive	help-find-source	src/lisp.c	10673	lisp_help_find_source	src/lisp.c
+native command publication	help-find-source	src/lisp.c	10675	lisp_help_find_source_native	src/lisp.c
+Lisp primitive	apropos-documentation	src/lisp.c	10677	lisp_apropos_documentation	src/lisp.c
+native command publication	apropos-documentation	src/lisp.c	10680	lisp_apropos_documentation_native	src/lisp.c
+native command publication	describe-key-briefly	src/lisp.c	10683	lisp_describe_key_briefly_native	src/lisp.c
+interactive command	describe-face	src/lisp.c	10685	lisp_describe_face	src/lisp.c
+interactive command	describe-variable	src/lisp.c	10686	lisp_describe_variable	src/lisp.c
+interactive command	describe-function	src/lisp.c	10687	lisp_describe_function	src/lisp.c
+Lisp primitive	%describe-function-by-name	src/lisp.c	10689	lisp_describe_function_by_name	src/lisp.c
+Lisp primitive	%describe-variable-by-name	src/lisp.c	10691	lisp_describe_variable_by_name	src/lisp.c
+Lisp primitive	%helpful-describe-procedure	src/lisp.c	10693	lisp_helpful_describe_procedure	src/lisp.c
+Lisp primitive	variable-completion-cache-builds	src/lisp.c	10695	lisp_variable_completion_cache_builds	src/lisp.c
+Lisp primitive	function-completion-cache-builds	src/lisp.c	10697	lisp_function_completion_cache_builds	src/lisp.c
+native key action	self-insert-command	src/lisp.c	10766	lisp_self_insert_command	src/lisp.c
+native command publication	forward-char	src/lisp.c	10767	lisp_forward_char_native	src/lisp.c
+native command publication	backward-char	src/lisp.c	10768	lisp_backward_char_native	src/lisp.c
+native key action	newline	src/lisp.c	10769	my_lisp_newline	src/lisp.c
+native key action	open-line	src/lisp.c	10770	lisp_open_line	src/lisp.c
+native key action	split-line	src/lisp.c	10771	lisp_split_line	src/lisp.c
+native key action	kill-line	src/lisp.c	10772	lisp_kill_line	src/lisp.c
+native key action	kill-word	src/lisp.c	10773	lisp_kill_word	src/lisp.c
+native key action	backward-kill-word	src/lisp.c	10774	lisp_backward_kill_word	src/lisp.c
+native key action	copy-region-as-kill	src/lisp.c	10775	lisp_copy_region_as_kill	src/lisp.c
+native key action	yank	src/lisp.c	10776	lisp_yank	src/lisp.c
+native key action	duplicate-line	src/lisp.c	10777	lisp_duplicate_line	src/lisp.c
+native key action	duplicate-region	src/lisp.c	10778	lisp_duplicate_region	src/lisp.c
+native key action	duplicate-dwim	src/lisp.c	10779	lisp_duplicate_dwim	src/lisp.c
+native key action	set-goal-column	src/lisp.c	10780	lisp_set_goal_column	src/lisp.c
+native key action	read-only-mode	src/lisp.c	10781	lisp_read_only_mode	src/lisp.c
+native key action	save-buffer	src/lisp.c	10782	lisp_save_buffer	src/lisp.c
+native key action	delete-indentation	src/lisp.c	10783	lisp_delete_indentation	src/lisp.c
+native key action	delete-char	src/lisp.c	10784	lisp_delete_char	src/lisp.c
+native key action	delete-backward-char	src/lisp.c	10785	lisp_delete_backward_char	src/lisp.c
+native key action	capitalize-word	src/lisp.c	10786	lisp_capitalize_word	src/lisp.c
+native key action	downcase-word	src/lisp.c	10787	lisp_downcase_word	src/lisp.c
+native key action	upcase-word	src/lisp.c	10788	lisp_upcase_word	src/lisp.c
+native key action	transpose-chars	src/lisp.c	10789	lisp_transpose_chars	src/lisp.c
+native key action	transpose-words	src/lisp.c	10790	lisp_transpose_words	src/lisp.c
+native key action	transpose-lines	src/lisp.c	10791	lisp_transpose_lines	src/lisp.c
+native key action	forward-list	src/lisp.c	10792	lisp_forward_list	src/lisp.c
+native key action	backward-list	src/lisp.c	10793	lisp_backward_list	src/lisp.c
+native key action	down-list	src/lisp.c	10794	lisp_down_list	src/lisp.c
+native key action	forward-sexp	src/lisp.c	10795	lisp_forward_sexp	src/lisp.c
+native key action	backward-sexp	src/lisp.c	10796	lisp_backward_sexp	src/lisp.c
+native key action	kill-sexp	src/lisp.c	10797	lisp_kill_sexp	src/lisp.c
+native key action	mark-sexp	src/lisp.c	10798	lisp_mark_sexp	src/lisp.c
+native key action	next-line	src/lisp.c	10799	lisp_next_line	src/lisp.c
+native key action	previous-line	src/lisp.c	10800	lisp_previous_line	src/lisp.c
+native key action	line-move	src/lisp.c	10801	lisp_line_move	src/lisp.c
+native key action	line-move-logical	src/lisp.c	10802	lisp_line_move_logical	src/lisp.c
+native key action	line-move-visual	src/lisp.c	10803	lisp_line_move_visual	src/lisp.c
+native key action	next-logical-line	src/lisp.c	10804	lisp_next_logical_line	src/lisp.c
+native key action	previous-logical-line	src/lisp.c	10805	lisp_previous_logical_line	src/lisp.c
+native key action	forward-word	src/lisp.c	10806	lisp_forward_word	src/lisp.c
+native key action	backward-word	src/lisp.c	10807	lisp_backward_word	src/lisp.c
+native key action	forward-paragraph	src/lisp.c	10808	lisp_forward_paragraph	src/lisp.c
+native key action	backward-paragraph	src/lisp.c	10809	lisp_backward_paragraph	src/lisp.c
+native key action	forward-page	src/lisp.c	10810	lisp_forward_page	src/lisp.c
+native key action	backward-page	src/lisp.c	10811	lisp_backward_page	src/lisp.c
+native key action	mark-page	src/lisp.c	10812	lisp_mark_page	src/lisp.c
+native key action	count-lines-page	src/lisp.c	10813	lisp_count_lines_page	src/lisp.c
+native key action	beginning-of-line	src/lisp.c	10814	lisp_beginning_of_line	src/lisp.c
+native key action	end-of-line	src/lisp.c	10815	lisp_end_of_line	src/lisp.c
+native key action	beginning-of-visual-line	src/lisp.c	10816	lisp_beginning_of_visual_line	src/lisp.c
+native key action	end-of-visual-line	src/lisp.c	10818	lisp_end_of_visual_line	src/lisp.c
+native key action	beginning-of-buffer	src/lisp.c	10819	lisp_beginning_of_buffer	src/lisp.c
+native key action	end-of-buffer	src/lisp.c	10820	lisp_end_of_buffer	src/lisp.c
+native key action	split-window-below	src/lisp.c	10821	lisp_split_window_below	src/lisp.c
+native key action	split-window-right	src/lisp.c	10822	lisp_split_window_right	src/lisp.c
+native key action	delete-window	src/lisp.c	10823	lisp_delete_window	src/lisp.c
+native key action	delete-other-windows	src/lisp.c	10824	lisp_delete_other_windows	src/lisp.c
+native key action	other-window	src/lisp.c	10825	lisp_other_window	src/lisp.c
+native key action	balance-windows	src/lisp.c	10826	lisp_balance_windows	src/lisp.c
+native key action	enlarge-window	src/lisp.c	10827	lisp_enlarge_window	src/lisp.c
+native key action	recenter	src/lisp.c	10828	lisp_recenter	src/lisp.c
+native key action	recenter-top-bottom	src/lisp.c	10829	lisp_recenter_top_bottom	src/lisp.c
+native key action	scroll-down-command	src/lisp.c	10830	lisp_scroll_down_command	src/lisp.c
+native key action	scroll-up-command	src/lisp.c	10831	lisp_scroll_up_command	src/lisp.c
+native key action	scroll-other-window	src/lisp.c	10832	lisp_scroll_other_window	src/lisp.c
+native key action	scroll-other-window-down	src/lisp.c	10833	lisp_scroll_other_window_down	src/lisp.c
+native key action	move-to-window-line	src/lisp.c	10835	lisp_move_to_window_line	src/lisp.c
+native key action	move-to-window-line-top-bottom	src/lisp.c	10836	lisp_move_to_window_line_top_bottom	src/lisp.c
+native key action	next-buffer	src/lisp.c	10838	lisp_next_buffer	src/lisp.c
+native key action	previous-buffer	src/lisp.c	10839	lisp_previous_buffer	src/lisp.c
+native key action	beginning-of-defun	src/lisp.c	10840	lisp_beginning_of_defun	src/lisp.c
+native key action	end-of-defun	src/lisp.c	10841	lisp_end_of_defun	src/lisp.c
+native key action	describe-face	src/lisp.c	10842	lisp_describe_face	src/lisp.c
+native key action	describe-variable	src/lisp.c	10843	lisp_describe_variable	src/lisp.c
+native key action	exit-recursive-edit	src/lisp.c	10844	lisp_exit_recursive_edit	src/lisp.c
+callback registration	register_call_interactively	src/main.c	1710	call_interactively_monad	src/lisp.c
+callback registration	register_call_interactively_named	src/main.c	1711	call_interactively_monad_named	src/lisp.c
+callback registration	register_keychord_native_action_guard	src/main.c	1712	lisp_run_native_command	src/lisp.c
+callback registration	register_after_keychord_hook	src/main.c	1733	after_keychord_hook	src/main.c
+callback registration	register_before_keychord_hook	src/main.c	1734	before_keychord_hook	src/main.c
+callback registration	registerMouseButtonCallback	src/main.c	1942	mouse_button_callback	src/main.c
+callback registration	registerCursorPosCallback	src/main.c	1943	cursor_pos_callback	src/main.c
+callback registration	registerWindowResizeCallback	src/main.c	1944	window_resize_callback	src/main.c
+callback registration	registerWindowFocusCallback	src/main.c	1945	window_focus_callback	src/main.c
+callback registration	registerWindowPosCallback	src/main.c	1946	window_pos_callback	src/main.c
+callback registration	registerScrollCallback	src/main.c	1947	scroll_callback	src/main.c
+callback registration	register_after_keychord_hook	src/main.c	1948	after_keychord_hook	src/main.c
+callback registration	register_before_keychord_hook	src/main.c	1949	before_keychord_hook	src/main.c
+callback registration	register_raw_key_interceptor	src/main.c	1951	quoted_insert_interceptor	src/edit.c
+callback registration	register_raw_key_interceptor	src/main.c	1952	describe_key_interceptor	src/edit.c
+callback registration	register_call_interactively	src/main.c	1975	call_interactively_monad	src/lisp.c
+callback registration	register_call_interactively_named	src/main.c	1976	call_interactively_monad_named	src/lisp.c
+Lisp primitive	marker?	src/marker.c	300	marker_p	src/marker.c
+Lisp primitive	markerp	src/marker.c	301	marker_p	src/marker.c
+Lisp primitive	make-marker	src/marker.c	302	lisp_make_marker	src/marker.c
+Lisp primitive	copy-marker	src/marker.c	303	lisp_copy_marker	src/marker.c
+Lisp primitive	marker-position	src/marker.c	304	lisp_marker_position	src/marker.c
+Lisp primitive	marker-buffer	src/marker.c	305	lisp_marker_buffer	src/marker.c
+Lisp primitive	set-marker	src/marker.c	306	lisp_set_marker	src/marker.c
+Lisp primitive	marker-insertion-type	src/marker.c	307	lisp_marker_insertion_type	src/marker.c
+Lisp primitive	set-marker-insertion-type	src/marker.c	309	lisp_set_marker_insertion_type	src/marker.c
+Lisp primitive	read-from-minibuffer	src/minibuf.c	3487	lisp_read_from_minibuffer	src/minibuf.c
+Lisp primitive	read-from-minibuffer-with-completion	src/minibuf.c	3489	lisp_read_from_minibuffer_with_completion	src/minibuf.c
+Lisp primitive	read-file-name	src/minibuf.c	3491	lisp_read_file_name	src/minibuf.c
+Lisp primitive	file-name-completion	src/minibuf.c	3492	lisp_file_name_completion	src/minibuf.c
+Lisp primitive	execute-extended-command	src/minibuf.c	3494	lisp_execute_extended_command	src/minibuf.c
+Lisp primitive	eval-expression	src/minibuf.c	3496	lisp_eval_expression	src/minibuf.c
+Lisp primitive	find-file	src/minibuf.c	3497	lisp_find_file	src/minibuf.c
+Lisp primitive	find-file-noselect	src/minibuf.c	3498	lisp_find_file_noselect	src/minibuf.c
+native command publication	execute-extended-command	src/minibuf.c	3516	execute_extended_command	src/minibuf.c
+native command publication	eval-expression	src/minibuf.c	3518	eval_expression	src/minibuf.c
+Lisp primitive	switch-to-buffer-other-frame	src/minibuf.c	3520	lisp_switch_to_buffer_other_frame	src/minibuf.c
+Lisp primitive	find-file-other-frame	src/minibuf.c	3522	lisp_find_file_other_frame	src/minibuf.c
+Lisp primitive	find-file-read-only-other-frame	src/minibuf.c	3524	lisp_find_file_read_only_other_frame	src/minibuf.c
+Lisp primitive	dired-other-frame	src/minibuf.c	3526	lisp_dired_other_frame	src/minibuf.c
+Lisp primitive	display-buffer-other-frame	src/minibuf.c	3527	lisp_display_buffer_other_frame	src/minibuf.c
+Lisp primitive	keyboard-quit	src/minibuf.c	3537	lisp_keyboard_quit	src/minibuf.c
+Lisp primitive	clear-minibuffer-message	src/minibuf.c	3538	lisp_clear_minibuffer_message	src/minibuf.c
+Lisp primitive	minibuffer-complete-and-exit	src/minibuf.c	3540	lisp_minibuffer_complete_and_exit	src/minibuf.c
+Lisp primitive	minibuffer-complete	src/minibuf.c	3542	lisp_minibuffer_complete	src/minibuf.c
+native command publication	minibuffer-complete	src/minibuf.c	3550	minibuffer_complete	src/minibuf.c
+native command publication	minibuffer-complete-and-exit	src/minibuf.c	3551	minibuffer_complete_and_exit	src/minibuf.c
+Lisp primitive	all-completions	src/minibuf.c	3553	lisp_all_completions	src/minibuf.c
+Lisp primitive	try-completion	src/minibuf.c	3554	lisp_try_completion	src/minibuf.c
+Lisp primitive	test-completion	src/minibuf.c	3555	lisp_test_completion	src/minibuf.c
+Lisp primitive	minibuffer-next-completion	src/minibuf.c	3556	lisp_minibuffer_next_completion	src/minibuf.c
+Lisp primitive	minibuffer-previous-completion	src/minibuf.c	3558	lisp_minibuffer_previous_completion	src/minibuf.c
+Lisp primitive	minibuffer-choose-completion	src/minibuf.c	3560	lisp_minibuffer_choose_completion	src/minibuf.c
+Lisp primitive	previous-history-element	src/minibuf.c	3562	lisp_previous_history_element	src/minibuf.c
+Lisp primitive	next-history-element	src/minibuf.c	3564	lisp_next_history_element	src/minibuf.c
+native command publication	minibuffer-next-completion	src/minibuf.c	3574	minibuffer_next_completion_command	src/minibuf.c
+native command publication	minibuffer-previous-completion	src/minibuf.c	3576	minibuffer_previous_completion_command	src/minibuf.c
+native command publication	previous-history-element	src/minibuf.c	3578	previous_history_element_command	src/minibuf.c
+native command publication	next-history-element	src/minibuf.c	3580	next_history_element_command	src/minibuf.c
+Lisp primitive	current-message	src/minibuf.c	3582	lisp_current_message	src/minibuf.c
+Lisp primitive	restore-message	src/minibuf.c	3583	lisp_restore_message	src/minibuf.c
+Lisp primitive	with-temp-message	src/minibuf.c	3584	lisp_with_temp_message	src/minibuf.c
+Lisp primitive	paren-select-matching-delimiter-at-point	src/paren.c	559	lisp_paren_select_matching_delimiter	src/paren.c
+Lisp primitive	paren-handle-delimiter-click-at-point	src/paren.c	561	lisp_paren_handle_delimiter_click	src/paren.c
+Lisp primitive	show-paren-function	src/paren.c	563	lisp_show_paren_function	src/paren.c
+Lisp primitive	show-paren-native-function	src/paren.c	568	lisp_show_paren_function	src/paren.c
+Lisp primitive	show-paren-native-tick	src/paren.c	570	lisp_show_paren_native_tick	src/paren.c
+Lisp primitive	show-paren-mode	src/paren.c	572	lisp_show_paren_mode	src/paren.c
+Lisp primitive	show-paren-local-mode	src/paren.c	574	lisp_show_paren_mode	src/paren.c
+Lisp primitive	show-paren-clear	src/paren.c	590	lisp_show_paren_clear	src/paren.c
+Lisp primitive	%text-property-hover	src/textprop.c	1777	lisp_text_property_hover	src/textprop.c
+Lisp primitive	make-text-button	src/textprop.c	1779	lisp_make_text_button	src/textprop.c
+Lisp primitive	button-get	src/textprop.c	1780	lisp_button_get	src/textprop.c
+Lisp primitive	push-button	src/textprop.c	1781	lisp_push_button	src/textprop.c
+Lisp primitive	put-text-property	src/textprop.c	1782	lisp_put_text_property	src/textprop.c
+Lisp primitive	get-text-property	src/textprop.c	1783	lisp_get_text_property	src/textprop.c
+Lisp primitive	face-id-at-position	src/textprop.c	1784	lisp_face_id_at_position	src/textprop.c
+Lisp primitive	remove-text-properties	src/textprop.c	1785	lisp_remove_text_properties	src/textprop.c
+Lisp primitive	next-property-change	src/textprop.c	1787	lisp_next_property_change	src/textprop.c
+Lisp primitive	previous-property-change	src/textprop.c	1789	lisp_previous_property_change	src/textprop.c
+Lisp primitive	next-single-property-change	src/textprop.c	1791	lisp_next_single_property_change	src/textprop.c
+Lisp primitive	previous-single-property-change	src/textprop.c	1793	lisp_previous_single_property_change	src/textprop.c
+Lisp primitive	deftheme	src/theme.c	1161	lisp_deftheme	src/theme.c
+Lisp primitive	custom-theme-set-faces	src/theme.c	1162	lisp_custom_theme_set_faces	src/theme.c
+Lisp primitive	enable-theme	src/theme.c	1166	lisp_enable_theme	src/theme.c
+Lisp primitive	custom-available-themes	src/theme.c	1169	lisp_custom_available_themes	src/theme.c
+Lisp primitive	custom-enabled-themes	src/theme.c	1171	lisp_custom_enabled_themes	src/theme.c
+Lisp primitive	treesit-available?	src/treesit.c	1523	lisp_treesit_available_p	src/treesit.c
+Lisp primitive	treesit-language-available?	src/treesit.c	1524	lisp_treesit_language_available_p	src/treesit.c
+Lisp primitive	treesit-parser-create	src/treesit.c	1526	lisp_treesit_parser_create	src/treesit.c
+Lisp primitive	treesit-parser-delete	src/treesit.c	1528	lisp_treesit_parser_delete	src/treesit.c
+Lisp primitive	treesit-set-highlight-query!	src/treesit.c	1530	lisp_treesit_set_highlight_query	src/treesit.c
+Lisp primitive	treesit-comment-ranges	src/treesit.c	1532	lisp_treesit_comment_ranges	src/treesit.c
+Lisp primitive	treesit-comment-matches	src/treesit.c	1534	lisp_treesit_comment_matches	src/treesit.c
+Lisp primitive	treesit-apply-highlights	src/treesit.c	1536	lisp_treesit_apply_highlights	src/treesit.c
+Lisp primitive	treesit-set-rainbow-delimiters!	src/treesit.c	1538	lisp_treesit_set_rainbow_delimiters	src/treesit.c
+Lisp primitive	treesit-debug-tree-native	src/treesit.c	1543	lisp_treesit_debug_tree	src/treesit.c
+Lisp primitive	treesit-debug-tree-string	src/treesit.c	1545	lisp_treesit_debug_tree	src/treesit.c
+Lisp primitive	undo-boundary	src/undo.c	1089	lisp_undo_boundary	src/undo.c
+Lisp primitive	primitive-undo	src/undo.c	1090	lisp_primitive_undo	src/undo.c
+Lisp primitive	undo	src/undo.c	1091	lisp_undo	src/undo.c
+Lisp primitive	undo-redo	src/undo.c	1092	lisp_undo_redo	src/undo.c
+Lisp primitive	undo-only	src/undo.c	1093	lisp_undo_only	src/undo.c
+Lisp primitive	buffer-undo-list	src/undo.c	1094	lisp_buffer_undo_list	src/undo.c
+Lisp primitive	set-buffer-undo-list!	src/undo.c	1095	lisp_set_buffer_undo_list	src/undo.c
+Lisp primitive	split-root-window-below	src/wm.c	2805	lisp_split_root_window_below	src/wm.c

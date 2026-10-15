@@ -1,0 +1,73 @@
+(primitive-load "init.mon")
+
+;; Regression: window-start must name the first character of the visual line the
+;; renderer draws from, even when earlier lines have wrapped.
+;;
+;; find_start_position() read the scrolled visual line index as a logical line
+;; index and walked wraps from there.  Once earlier lines had wrapped, that
+;; logical line sat several visual rows *below* the top row, so window-start
+;; pointed past the top of the viewport: the top line was clipped and C-n/C-p
+;; paged before the cursor reached the bottom.  *Completions* pages through the
+;; same geometry, so a plain wrapped window reproduces the defect.
+
+(define erase-buffer-helper (module-ref (current-module) 'erase-buffer))
+
+(define (build-scroll-buffer name line truncate)
+  (let ((buf (get-buffer-create name)))
+    (set-buffer buf)
+    (erase-buffer-helper)
+    (setq-impl (quote truncate-lines) truncate)
+    (let ((remaining 40))
+      (def (fill)
+        (if (> remaining 0)
+            (begin (insert line) (set! remaining (- remaining 1)) (fill))
+            #f))
+      (fill))
+    buf))
+
+(define wrap-window (selected-window))
+
+;; next-line keeps its goal column, and column 0 makes every step land exactly
+;; on a visual line start, so this enumerates the window's visual lines.
+(define (visual-line-index-of buf pos)
+  (set-window-buffer wrap-window buf)
+  (set-buffer buf)
+  (select-window wrap-window)
+  (goto-char 0)
+  (let ((index 0))
+    (def (walk)
+      (if (>= (point) pos)
+          index
+          (begin (next-line 1) (set! index (+ index 1)) (walk))))
+    (walk)))
+
+(define (scroll-one-page buf)
+  (set-window-buffer wrap-window buf)
+  (set-buffer buf)
+  (select-window wrap-window)
+  (goto-char (point-max))
+  (keychord-process-key "C-v")
+  (window-start wrap-window))
+
+;; A page over unwrapped lines names the rendered visual line directly.
+(define short-line (string-append (make-string 10 (Char 120)) "\n"))
+(define reference-buffer (build-scroll-buffer "*scroll-reference*" short-line t))
+(define reference-start (scroll-one-page reference-buffer))
+(define reference-line (visual-line-index-of reference-buffer reference-start))
+
+;; The same page over wrapped lines must name the same visual line.
+(define long-line (string-append (make-string 200 (Char 120)) "\n"))
+(define wrapped-buffer (build-scroll-buffer "*wrapped-window-scroll*" long-line nil))
+(define wrapped-start (scroll-one-page wrapped-buffer))
+(define wrapped-line (visual-line-index-of wrapped-buffer wrapped-start))
+
+(display "reference-line=")
+(display reference-line)
+(display " wrapped-line=")
+(display wrapped-line)
+(display "\n")
+
+(unless (= wrapped-line reference-line)
+  (error "wrapped window scrolled by logical lines, not rendered visual lines"))
+
+(display "ok: wrapped windows scroll by rendered visual lines\n")

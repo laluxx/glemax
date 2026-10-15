@@ -1,0 +1,111 @@
+(primitive-load "init.mon")
+(primitive-load "lisp/vertico-mouse.mon")
+(vertico-mode 1)
+(vertico-mouse-mode 1)
+
+(define (vertico-interaction--position text needle)
+  (let ([needle-length (string-length needle)]
+        [text-length (string-length text)]
+        [position 0])
+    (while (and (< position (- text-length needle-length))
+                (not (string=? (substring text position
+                                          (+ position needle-length))
+                               needle)))
+      (set! position (+ position 1)))
+    (if (and (<= (+ position needle-length) text-length)
+             (string=? (substring text position
+                                  (+ position needle-length))
+                       needle))
+        position
+        -1)))
+
+(define (vertico-interaction--selected-p candidate)
+  (minibuffer-vertico-render)
+  (let* ([text (buffer-substring 0 (buffer-size))]
+         [position (vertico-interaction--position text candidate)])
+    (and (>= position 0)
+         (= (get-text-property position 'face)
+            (face-id-from-name "vertico-current")))))
+
+(define (vertico-interaction--require condition detail)
+  (unless condition
+    (with-output-to-file "/tmp/glemax-vertico-interaction-setup"
+      (lambda () (display detail)))
+    (error "Vertico interaction regression: ~a" detail)))
+
+(define (vertico-interaction--setup)
+  (with-output-to-file "/tmp/glemax-vertico-interaction-setup"
+    (lambda () (display "started")))
+  (vertico--setup)
+  (minibuffer-vertico-clear)
+  (insert "vertico-c")
+  (minibuffer-vertico-render)
+  (with-output-to-file "/tmp/glemax-vertico-interaction-rows"
+    (lambda () (display (buffer-substring 0 (buffer-size)))))
+  (vertico-interaction--require
+   (vertico-interaction--selected-p "vertico-count")
+   "initial candidate selection")
+  (vertico-interaction--require
+   (string-contains (buffer-substring 0 (buffer-size)) "vertico-cycle")
+   "candidate filtering omitted the second expected variable")
+  (vertico-interaction--require
+   (not (string-contains (buffer-substring 0 (buffer-size))
+                         "vertico-mode--enabled"))
+   "candidate filter included an unrelated variable")
+  (vertico-interaction--require
+   (buffer-local-value 'vertico-minibuffer-mode (current-buffer))
+   "Vertico local minor mode did not activate")
+  (vertico-interaction--require
+   vertico-mouse-mode--enabled
+   "Vertico mouse selection mode did not activate")
+  (vertico-previous)
+  (vertico-interaction--require
+   (vertico-interaction--selected-p "vertico-count")
+   "previous clamps at the first candidate")
+  (vertico-next)
+  (vertico-interaction--require
+   (vertico-interaction--selected-p "vertico-cycle")
+   "next selects the following candidate")
+  (vertico-next)
+  (vertico-interaction--require
+   (vertico-interaction--selected-p "vertico-cycle")
+   "next clamps at the last candidate")
+  (setq vertico-cycle t)
+  (vertico-first)
+  (vertico-interaction--require
+   (and (vertico-interaction--selected-p "vertico-count")
+        vertico-cycle)
+   "first selects the boundary without changing cycle configuration")
+  (vertico-last)
+  (vertico-interaction--require
+   (and (vertico-interaction--selected-p "vertico-cycle")
+        vertico-cycle)
+   "last selects the boundary without changing cycle configuration")
+  (vertico-next)
+  (vertico-interaction--require
+   (vertico-interaction--selected-p "vertico-count")
+   "next wraps when cycling is enabled")
+  (setq vertico-cycle f)
+  (with-output-to-file "/tmp/glemax-vertico-interaction-setup"
+    (lambda () (display "passed"))))
+
+(add-hook 'minibuffer-setup-hook vertico-interaction--setup)
+
+(define (vertico-interaction--exit)
+  (let ([input (minibuffer-contents)]
+        [mode-active
+         (buffer-local-value 'vertico-minibuffer-mode (current-buffer))])
+    (with-output-to-file "/tmp/glemax-vertico-interaction-input"
+      (lambda () (display input)))
+    (with-output-to-file "/tmp/glemax-vertico-interaction-result"
+      (lambda ()
+        (display
+         (cond
+          [mode-active "mode-leaked"]
+          [(string-contains input "[Quit]") "cancelled"]
+          [(string=? input "vertico-cycle") "accepted"]
+          [else "unexpected"]))))))
+
+(remove-hook 'minibuffer-exit-hook vertico--teardown)
+(add-hook 'minibuffer-exit-hook vertico-interaction--exit)
+(add-hook 'minibuffer-exit-hook vertico--teardown)

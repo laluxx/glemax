@@ -1,0 +1,183 @@
+(primitive-load "init.mon")
+
+(define face-remap-test-buffer
+  (get-buffer-create "*face-remap-test*"))
+(set-buffer face-remap-test-buffer)
+(insert "plain text\n")
+
+(define face-remap-test-default (face-id-from-name "default"))
+(define face-remap-test-warning (face-id-from-name "warning"))
+(define face-remap-test-error (face-id-from-name "error"))
+(define face-remap-test-variable-pitch
+  (face-id-from-name "variable-pitch"))
+
+(unless (= (face-id-at-position 0) face-remap-test-default)
+  (error "unremapped text did not use the default face"))
+(unless (face-attribute-relative-p :height 1.25)
+  (error "fractional face heights were not treated as relative"))
+(unless (face-attribute-relative-p :weight 'bolder)
+  (error "relative face weights were not recognized"))
+(unless (not (face-attribute-relative-p :height 120))
+  (error "absolute integer face heights were treated as relative"))
+(unless (face-attrs-more-relative-p '(:height 1.25) 'warning)
+  (error "face-attrs-more-relative-p ignored relative height specs"))
+(define face-remap-test-ordered
+  (face-remap-order
+   '(default warning (:height 1.25) default)))
+(unless (face-remap--attribute-plist? (cadr face-remap-test-ordered))
+  (error "face-remap-order did not prioritize relative face attributes"))
+
+(define face-remap-test-cookie
+  (face-remap-add-relative 'default 'warning))
+(unless (pair? (buffer-local-value 'face-remapping-alist
+                                   (current-buffer)))
+  (error "face-remap-add-relative did not retain its mapping entry"))
+(unless (= (face-id-at-position 0) face-remap-test-warning)
+  (error "face-remap-add-relative did not remap rendered buffer text"))
+
+(define face-remap-test-error-cookie
+  (face-remap-add-relative 'default 'error))
+(unless (pair? (buffer-local-value 'face-remapping-alist
+                                   (current-buffer)))
+  (error "adding a second relative mapping cleared the remapping alist"))
+(unless (= (face-id-at-position 0) face-remap-test-error)
+  (error "newer relative face mapping did not take precedence"))
+
+(face-remap-remove-relative face-remap-test-cookie)
+(unless (= (face-id-at-position 0) face-remap-test-error)
+  (error "removing a remap cookie removed another relative mapping"))
+(unless (equal? (buffer-local-value 'face-remapping-alist
+                                    (current-buffer))
+                '((default error default)))
+  (error "face-remap-remove-relative retained incorrect mapping entries"))
+
+(face-remap-set-base 'default 'warning)
+(unless (equal? (buffer-local-value 'face-remapping-alist
+                                    (current-buffer))
+                '((default error warning)))
+  (error "face-remap-set-base did not preserve relative mapping order"))
+(unless (= (face-id-at-position 0) face-remap-test-error)
+  (error "setting a base remap incorrectly overrode a relative remap"))
+(face-remap-reset-base 'default)
+(unless (= (face-id-at-position 0) face-remap-test-error)
+  (error "resetting a base remap removed relative mappings"))
+
+(face-remap-remove-relative face-remap-test-error-cookie)
+(unless (= (face-id-at-position 0) face-remap-test-default)
+  (error "removing the last relative mapping did not restore the global face"))
+(define face-remap-test-duplicate-cookie-a
+  (face-remap-add-relative 'default 'warning))
+(define face-remap-test-duplicate-cookie-b
+  (face-remap-add-relative 'default 'warning))
+(face-remap-remove-relative face-remap-test-duplicate-cookie-a)
+(unless (= (face-id-at-position 0) face-remap-test-warning)
+  (error "removing one duplicate cookie removed both matching remaps"))
+(face-remap-remove-relative face-remap-test-duplicate-cookie-b)
+(unless (= (face-id-at-position 0) face-remap-test-default)
+  (error "removing a duplicate cookie did not restore the base face"))
+(unless (not (face-remap-remove-relative
+              '(default (:foreground "#123456"))))
+  (error "removing an unknown remap cookie reported success"))
+
+(define face-remap-test-plist-cookie
+  (face-remap-add-relative
+   'default '(:height 1.25 :foreground "#00ff00" :weight bolder)))
+(define face-remap-test-plist-face
+  (cadr (car (buffer-local-value 'face-remapping--resolved-alist
+                                 (current-buffer)))))
+(unless (= (face-id-at-position 0)
+           (face-id-from-name (symbol->string face-remap-test-plist-face)))
+  (error "attribute-plist remap did not affect rendered text"))
+(unless (= (face-attribute face-remap-test-plist-face :height) 250)
+  (error "relative :height face remap was not scaled from its base"))
+(unless (equal? (face-attribute face-remap-test-plist-face :foreground)
+                "#00ff00")
+  (error "face-remap foreground attribute was not applied"))
+(unless (eq? (face-attribute face-remap-test-plist-face :weight) 'bold)
+  (error "relative bolder weight was not translated to the renderer's bold weight"))
+(face-remap-remove-relative face-remap-test-plist-cookie)
+(unless (nil? (buffer-local-value 'face-remapping-alist
+                                  (current-buffer)))
+  (error "removing the final plist remap retained source alist data"))
+(unless (nil? (buffer-local-value 'face-remapping--resolved-alist
+                                  (current-buffer)))
+  (error "removing the final plist remap retained its rendered face"))
+(unless (= (face-id-at-position 0) face-remap-test-default)
+  (error "removing a plist remap did not restore the base face"))
+(face-remap-set-base 'default '(:foreground "#0000ff"))
+(define face-remap-test-base-face
+  (cadr (car (buffer-local-value 'face-remapping--resolved-alist
+                                 (current-buffer)))))
+(unless (equal? (face-attribute face-remap-test-base-face :foreground)
+                "#0000ff")
+  (error "base attribute-plist remap did not set its face attributes"))
+(unless (= (face-id-at-position 0)
+           (face-id-from-name (symbol->string face-remap-test-base-face)))
+  (error "base attribute-plist remap did not affect rendered text"))
+(face-remap-set-base 'default)
+(unless (= (face-id-at-position 0) face-remap-test-default)
+  (error "resetting a base attribute-plist remap did not restore the face"))
+(face-remap-set-base 'default nil)
+(define face-remap-test-uninherited-base
+  (cadr (car (buffer-local-value 'face-remapping--resolved-alist
+                                 (current-buffer)))))
+(unless (= (face-id-at-position 0)
+           (face-id-from-name
+            (symbol->string face-remap-test-uninherited-base)))
+  (error "an explicit nil base was confused with reset-base"))
+(face-remap-set-base 'default)
+(unless (= (face-id-at-position 0) face-remap-test-default)
+  (error "calling face-remap-set-base without specs did not reset the base"))
+(face-remap-set-base 'default 'warning)
+(face-remap-set-base 'default 'default)
+(unless (= (face-id-at-position 0) face-remap-test-default)
+  (error "using the original face as the base did not reset the remapping"))
+
+(buffer-face-mode 1)
+(unless (= (face-id-at-position 0) face-remap-test-variable-pitch)
+  (error "buffer-face-mode did not apply its buffer-local face"))
+(buffer-face-mode -1)
+(unless (= (face-id-at-position 0) face-remap-test-default)
+  (error "disabling buffer-face-mode did not restore the default face"))
+
+(variable-pitch-mode 1)
+(unless (buffer-face--enabled-p)
+  (error "variable-pitch-mode did not enable buffer-face-mode"))
+(unless (= (face-id-at-position 0) face-remap-test-variable-pitch)
+  (error "variable-pitch-mode did not select the variable-pitch face"))
+(variable-pitch-mode -1)
+(buffer-face-set '(:foreground "#ff00ff"))
+(define face-remap-test-buffer-face
+  (cadr (car (buffer-local-value 'face-remapping--resolved-alist
+                                 (current-buffer)))))
+(unless (equal? (face-attribute face-remap-test-buffer-face :foreground)
+                "#ff00ff")
+  (error "buffer-face-set did not accept an attribute plist"))
+(unless (= (face-id-at-position 0)
+           (face-id-from-name (symbol->string face-remap-test-buffer-face)))
+  (error "buffer-face-set plist did not affect rendered text"))
+(buffer-face-toggle '(:foreground "#ff00ff"))
+(unless (not (buffer-face--enabled-p))
+  (error "buffer-face-toggle did not disable an identical plist specification"))
+
+(define face-remap-test-original-height
+  (face-attribute 'default :height))
+(unless (keychord-process-key "C-M-+")
+  (error "C-M-+ did not dispatch global-text-scale-adjust"))
+(unless (= (face-attribute 'default :height)
+           (+ face-remap-test-original-height 5))
+  (error "global text scaling did not raise the default face height"))
+(unless (keychord-process-key "C-M--")
+  (error "C-M-- did not dispatch global-text-scale-adjust"))
+(unless (= (face-attribute 'default :height)
+           face-remap-test-original-height)
+  (error "global text scaling decrement did not restore the original height"))
+(unless (keychord-process-key "C-M-+")
+  (error "C-M-+ did not re-enter global text scaling"))
+(unless (keychord-process-key "C-M-0")
+  (error "C-M-0 did not reset global text scaling"))
+(unless (= (face-attribute 'default :height)
+           face-remap-test-original-height)
+  (error "global text-scale reset did not restore its captured baseline"))
+
+(display "ok: buffer-local symbol face remapping\n")

@@ -1,5 +1,28 @@
-*.o
+# Build products
+build/
 glemax
 glemax_asan
+*.o
 *.d
+*.a
+
+# Generated test binaries / profiler output
+perf.data
+*.perf
+*.log
+*.orig
+*.bak
+tests/debugger-report
+tests/mouse-wheel-scroll
+tests/completion-core
+tests/completion-core-asan
 tests/monad-host
+tests/monad-editor
+tests/monad-image
+tests/bench/__pycache__/
+tests/render/__pycache__/
+
+# Runtime scratch
+history
+font
+.before

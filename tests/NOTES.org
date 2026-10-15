@@ -1,0 +1,3 @@
+The .input should be a :input toplevel metadata written in monad itself!
+we should have more metadatas in the entire tests/ directory
+i also think that we should write and ert compatible library to test the elisp

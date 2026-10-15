@@ -1,0 +1,21 @@
+:TEST-ID glemax.vertico.reverse
+:TEST-CONTEXT vertico.reverse rendering
+:TEST-PURPOSE Reverse candidate display without changing selection identity.
+:TEST-ATOM The selected candidate keeps its face after display reversal.
+:TEST-EXPECT Reversed order maps the selected index to the same candidate.
+:TEST-TIER editor
+
+(primitive-load "init.mon")
+(primitive-load "lisp/vertico-reverse.mon")
+
+(let ([buffer (get-buffer-create "*Vertico Reverse Test*")])
+  (set-buffer buffer)
+  (setq vertico-reverse-candidates t)
+  (vertico-reverse--render (list "" '("alpha" "beta") 0 2))
+  (unless (string=? (buffer-substring 0 (buffer-size)) "beta\nalpha")
+    (error "Vertico reverse did not reverse candidate order"))
+  (unless (= (get-text-property 5 'face)
+             (face-id-from-name "vertico-current"))
+    (error "Vertico reverse changed selected candidate identity")))
+
+(display "ok: Vertico reverse ordering preserves selected candidate identity\n")

@@ -1,0 +1,197 @@
+(define vertico-mode--enabled f
+  "Non-nil enables the live vertical minibuffer completion interface.")
+(define vertico-count 10
+  "Maximum number of completion candidates shown in the minibuffer.")
+(define vertico-preselect 'first
+  "Candidate selection policy; `first' selects the first match and `prompt' the input.")
+(define vertico-cycle f
+  "Non-nil makes Vertico candidate movement wrap at either end.")
+(define vertico-scroll-margin 2
+  "Preferred number of visible candidates around the selection.")
+(define vertico-resize t
+  "Non-nil lets the minibuffer grow to show Vertico candidates.")
+
+(defface 'vertico-current
+  '((t (:inherit completions-highlight)))
+  "Face used for the currently selected Vertico candidate.")
+
+(define (vertico--candidate-string candidate)
+  (if (symbol? candidate) (symbol->string candidate) candidate))
+
+(define (vertico--style-annotation-span start offset chars face)
+  (when (and (Number? face) (>= face 0) (> chars 0))
+    (put-text-property (+ start offset) (+ start offset chars) 'face face))
+  f)
+
+(define (vertico--insert-annotation candidate annotation)
+  (when (< (string-length candidate) 38)
+    (insert (make-string (- 38 (string-length candidate)) (Char 32))))
+  (insert "  ")
+  (let ([start (point-max)])
+    (insert (car annotation))
+    (put-text-property start (point-max) 'face (face-id-from-name "shadow"))
+    (vertico--style-annotation-span start 0 (list-ref annotation 4)
+                                    (list-ref annotation 1))
+    (vertico--style-annotation-span start (list-ref annotation 8)
+                                    (list-ref annotation 5)
+                                    (list-ref annotation 2))
+    (let ([documentation-face (list-ref annotation 3)]
+          [path-face (list-ref annotation 9)])
+      (vertico--style-annotation-span
+       start (list-ref annotation 6) (list-ref annotation 7)
+       (if (and (Number? path-face) (>= path-face 0))
+           path-face
+         documentation-face))))
+  f)
+
+(define (vertico--insert-candidate candidate index selected style)
+  (let* ([candidate (vertico--candidate-string candidate)]
+         [candidate-start (point-max)]
+         [annotation
+          (if (eq? style 'none)
+              '()
+              (if (nil? style)
+                  (minibuffer-completion-annotation candidate)
+                  (minibuffer-completion-annotation candidate style)))])
+    (insert candidate)
+    (put-text-property candidate-start (point-max) 'vertico-index index)
+    (when (= index selected)
+      (put-text-property candidate-start (point-max) 'face
+                         (face-id-from-name "vertico-current")))
+    (when (pair? annotation)
+      (vertico--insert-annotation candidate annotation)))
+  f)
+
+(define (vertico--render-candidates candidates row-index first last selected)
+  (let ([index row-index]
+        [tail candidates])
+    (while (and (pair? tail) (< index first))
+      (set! tail (cdr tail))
+      (set! index (+ index 1)))
+    (while (and (pair? tail) (< index last))
+      (when (> index first)
+        (insert "\n"))
+      (vertico--insert-candidate (car tail) index selected nil)
+      (set! tail (cdr tail))
+      (set! index (+ index 1))))
+  f)
+
+(define (vertico--render state)
+  "Render STATE into the active minibuffer buffer, preserving face spans."
+  (let* ([candidates (cadr state)]
+         [selected (caddr state)]
+         [total (cadddr state)]
+         [count (if (> vertico-count 0) vertico-count 10)]
+         [margin (if (> vertico-scroll-margin 0)
+                     (min-int vertico-scroll-margin (quotient count 2))
+                   0)]
+         [maximum-first (if (> total count) (- total count) 0)]
+         [first (if (>= selected (- count margin))
+                    (min-int maximum-first
+                             (- (+ selected margin 1) count))
+                  0)]
+         [last (min-int total (+ first count))])
+    (goto-char (point-max))
+    (vertico--render-candidates candidates 0 first last selected)
+    f))
+
+(define (vertico--prepare)
+  (when vertico-mode--enabled
+    (minibuffer-vertico-clear)))
+
+(define (vertico--exhibit)
+  (when vertico-mode--enabled
+    (minibuffer-vertico-render)))
+
+(define (vertico-mode . arguments)
+  "Toggle live vertical minibuffer completion, or set it from ARGUMENTS."
+  (let ([arg (if (or (nil? arguments) (nil? (car arguments)))
+                 'toggle
+                 (car arguments))])
+    (setq vertico-mode--enabled
+          (cond
+           [(eq? arg 'toggle) (not vertico-mode--enabled)]
+           [(Number? arg) (> arg 0)]
+           [else (not (nil? arg))]))
+    (minibuffer-set-completion-render-function
+     (if vertico-mode--enabled vertico--render f)))
+  vertico-mode--enabled)
+(set-procedure-property! vertico-mode 'interactive-spec "")
+(set-procedure-property! vertico-mode 'interactive-arguments-as-list t)
+(set-procedure-property! vertico-mode 'documentation
+                         "Toggle live vertical minibuffer completion.")
+
+(define (vertico-next . arguments)
+  "Move to the next candidate."
+  (minibuffer-next-completion
+   (if (nil? arguments) 1 (car arguments))))
+(define (vertico-previous . arguments)
+  "Move to the previous candidate."
+  (minibuffer-previous-completion
+   (if (nil? arguments) 1 (car arguments))))
+(define (vertico-first)
+  "Select the first candidate."
+  (let ([cycle vertico-cycle])
+    (setq vertico-cycle f)
+    (minibuffer-previous-completion 1000000)
+    (setq vertico-cycle cycle)))
+(define (vertico-last)
+  "Select the last candidate."
+  (let ([cycle vertico-cycle])
+    (setq vertico-cycle f)
+    (minibuffer-next-completion 1000000)
+    (setq vertico-cycle cycle)))
+(define (vertico-insert)
+  "Insert the selected candidate into the minibuffer."
+  (minibuffer-complete))
+(define (vertico-exit)
+  "Accept the selected candidate or exact minibuffer input."
+  (minibuffer-complete-and-exit))
+(define (vertico-exit-input)
+  "Accept the literal minibuffer input."
+  (minibuffer-vertico-clear)
+  (minibuffer-complete-and-exit))
+
+(define vertico-minibuffer-mode-map (make-sparse-keymap))
+(define vertico-minibuffer-mode f)
+(make-variable-buffer-local 'vertico-minibuffer-mode)
+(register-minor-mode
+ (minor-mode-symbol "vertico-minibuffer-mode")
+ (make-minor-mode-info "" vertico-minibuffer-mode-map f f f))
+
+(define-key vertico-minibuffer-mode-map "TAB" vertico-insert)
+(define-key vertico-minibuffer-mode-map "RET" vertico-exit)
+(define-key vertico-minibuffer-mode-map "M-RET" vertico-exit-input)
+(define-key vertico-minibuffer-mode-map "<up>" vertico-previous)
+(define-key vertico-minibuffer-mode-map "<down>" vertico-next)
+(define-key vertico-minibuffer-mode-map "C-p" vertico-previous)
+(define-key vertico-minibuffer-mode-map "C-n" vertico-next)
+(define-key vertico-minibuffer-mode-map "M-<up>" vertico-previous)
+(define-key vertico-minibuffer-mode-map "M-<down>" vertico-next)
+(define-key vertico-minibuffer-mode-map "M-<" vertico-first)
+(define-key vertico-minibuffer-mode-map "M->" vertico-last)
+
+(for-each
+ (lambda (command)
+   (set-procedure-property! command 'interactive-spec ""))
+ (list vertico-next vertico-previous vertico-first vertico-last
+       vertico-insert vertico-exit vertico-exit-input))
+
+(define (vertico--setup)
+  (when vertico-mode--enabled
+    (make-local-variable 'vertico-minibuffer-mode)
+    (setq vertico-minibuffer-mode t)
+    (enable-minor-mode 'vertico-minibuffer-mode (current-buffer))
+    (minibuffer-vertico-render)))
+
+(define (vertico--teardown)
+  (when (buffer-local-value 'vertico-minibuffer-mode (current-buffer))
+    (setq vertico-minibuffer-mode f)
+    (disable-minor-mode 'vertico-minibuffer-mode (current-buffer))))
+
+(add-hook 'pre-command-hook vertico--prepare)
+(add-hook 'post-command-hook vertico--exhibit)
+(add-hook 'minibuffer-setup-hook vertico--setup)
+(add-hook 'minibuffer-exit-hook vertico--teardown)
+
+(provide 'vertico)

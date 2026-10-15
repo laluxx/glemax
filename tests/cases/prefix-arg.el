@@ -1,6 +1,4 @@
-;;; Prefix-argument contract.  Mirrors cases/prefix-arg.scm.
-;;;
-;;; Expected to FAIL on glemax as of this writing; that is the point.
+;;; Prefix-argument contract.  Mirrors cases/prefix-arg.mon.
 
 ;; Return the string "nil" rather than the symbol nil: `nil' is falsey,
 ;; so the shared `norm' would flatten it to "false".
@@ -47,3 +45,11 @@
 (insert "R")
 (t "two-inserts-after-prefixed-insert"
    (esc (buffer-substring (point-min) (point-max))))
+
+;; --- insert itself never interprets prefix-arg --------------------------
+(reset!)
+(setq prefix-arg 4)
+(insert "X")
+(t "insert-ignores-ambient-prefix"
+   (esc (buffer-substring (point-min) (point-max))))
+(t "insert-preserves-ambient-prefix" (parg))

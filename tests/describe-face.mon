@@ -1,0 +1,17 @@
+(unless (= (face-id-from-name 'bold) 8)
+  (error "bold face is not registered"))
+(describe-face)
+(set-buffer "*Face*")
+(define describe-face-report (buffer-substring 0 (buffer-size)))
+(unless (string-contains describe-face-report
+                        "Face: bold (sample) (customize this face)")
+  (error "describe-face title is not Emacs-shaped"))
+(unless (string-contains describe-face-report
+                        "Documentation:\nBasic bold face.")
+  (error "describe-face documentation is missing"))
+(unless (and (string-contains describe-face-report "Family: unspecified")
+             (string-contains describe-face-report "Weight: bold"))
+  (error "describe-face attributes are not Emacs-shaped"))
+(unless (= (get-text-property 12 'face) 8)
+  (error "describe-face sample did not carry the selected face"))
+(display "ok: describe-face report and sample properties\n")

@@ -1,0 +1,25 @@
+;; (define (regexp-fixture-function from-comment) f)
+;; (define-generated 'regexp-fixture-macro)
+;; π marks a multibyte prefix for source-position checks.
+"This string contains a fake declaration:
+(define (regexp-fixture-function from-string) f)
+(define-generated 'regexp-fixture-macro)
+"
+
+(define (regexp-fixture-function value)
+  value)
+
+(define (regexp-fixture+function value)
+  value)
+
+(define-generated
+  ; Whitespace scanners must step across source comments as Emacs does.
+  'regexp-fixture-macro)
+
+(defalias 'regexp-fixture-alias regexp-fixture-function)
+(define regexp-fixture-variable 42)
+
+(defface 'regexp-fixture-face nil
+  "A face used to exercise source-definition lookup.")
+
+(provide 'find-func-regexp)

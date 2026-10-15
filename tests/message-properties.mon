@@ -1,0 +1,6 @@
+(primitive-load "init.mon")
+(message-with-text-property "Use +" 'face 'help-key-binding)
+(set-buffer (get-buffer "*Messages*"))
+(unless (eq? (get-text-property 0 'face) 'help-key-binding)
+  (error "message text property was not retained in *Messages*"))
+(display "ok: message text properties\n")

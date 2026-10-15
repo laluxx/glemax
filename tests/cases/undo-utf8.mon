@@ -1,0 +1,17 @@
+
+(reset!)
+(set-buffer-undo-list! '())
+(insert "Aé🙂Z")
+(undo-boundary)
+(undo-only 1)
+(report-test "undo-utf8-insert" (esc (buffer-substring 0 (point-max))))
+
+(reset!)
+(insert "Aé🙂Z")
+(set-buffer-undo-list! '())
+(goto-ec 2)
+(delete-char 2)
+(undo-boundary)
+(undo-only 1)
+(report-test "undo-utf8-delete" (esc (buffer-substring 0 (point-max))))
+(report-test "undo-utf8-point" (ep))

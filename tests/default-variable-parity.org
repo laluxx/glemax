@@ -1,0 +1,46 @@
+#+TITLE: Image default and buffer-local variable parity
+
+Context: [[file:../docs/module-compatibility.md][Migrated module behavior audit]],
+[[file:../etc/TODO.org::#work-guile-embedding-restoration-research][restoration goal]].
+
+The live Monad image's global cell supplies the default value of an image
+variable. A host default recorded at startup is not a second authority after
+that cell is defined. This retains raw scalar storage and avoids creating an
+additional heap-backed default mirror during ordinary =setq=.
+
+Regression: =make test-monad-source= executes
+[[file:default-variable-parity.mon][the authored Monad fixture]]. It checks global
+=setq= visibility in two buffers, explicit local creation, an independent local
+override, global assignment in the other buffer, =set-default!= publication to
+the image cell, removal of the local override, boolean false, pointer-backed
+string defaults, and C/Scheme mode tab widths.
+These are buffer-local API/default checks; they do not certify every direct
+compiled reference to an automatically local variable.
+
+Proof (2026-10-03):
+- Before the =buffer.c= change, =sh tests/default-variable-parity.sh= failed
+  with =global setq and buffer defaults disagree with the image cell=.
+- After =make -j4 glemax=, =make test-monad-source= — PASS.
+- =sh tests/text-scale-scope.sh=, =sh tests/frame-config-hotpath.sh=,
+  =sh tests/modeline-hotpath.sh= and =sh tests/contracts.sh= — PASS.
+- =sh tests/all-lisp-modules-monad.sh= passes the C/Scheme mode-state checks,
+  then fails while visiting the C fixture with
+  =module-ref: wrong argument type: ()=. That independent file-mode dispatch
+  failure remains with the coordinator; this result is not a public gate pass.
+- =make -j4 asan ASAN_TARGET=/tmp/glemax-default-parity-asan.vi9WGO/glemax_asan=
+  built a standalone sanitizer binary. With =ASAN_OPTIONS=detect_leaks=0:halt_on_error=1=
+  and =GLEMAX_BIN= selecting that binary, the focused command FAILED during
+  preload, before the fixture: heap-use-after-free in =env.c:150= via
+  =repl_version_definition_symbols=; =LLVMSetValueName= at =repl.c:1503= freed
+  the name read by =env_lookup= at =repl.c:1511=. Full allocation/free stacks
+  are retained in =/tmp/glemax-default-parity-asan.vi9WGO/default-variable-parity.log=.
+  The coordinator owns the compiler fix and integrated rerun. Leak detection
+  was disabled, so this command supplies no leak-coverage claim.
+
+Coordinator ownership follow-up: after resolving the borrowed LLVM name before
+renaming, the same sanitizer fixture reached a second UAF in =buffer_create=.
+=lisp_c_define= consumes its reference; =dd_val= was reused by =buffer_set=
+after the image update released it. Buffer creation now transfers a separate
+retained reference, then drops its local symbol/value references after local
+publication. The fixture explicitly checks directory values in two new
+buffers. The integrated rerun remains the proof, not source inspection alone.

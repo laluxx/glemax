@@ -1,0 +1,9 @@
+(define (rep n thunk)
+  (letrec ([loop (lambda (i)
+    (if (< i n)
+        (begin
+          (catch True thunk (lambda a False))
+          (loop (+ i 1)))))]) (loop 0)))
+(define (work n)
+  (rep n (lambda ()
+    (keymap-global-set (format False "C-c C-~a" (remainder (random 90) 26)) 'insert))))

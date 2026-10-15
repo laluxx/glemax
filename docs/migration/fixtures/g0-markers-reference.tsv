@@ -1,0 +1,4 @@
+marker-initial => 3
+marker-stays-before-insert => 3
+marker-advances-after-insert => 4
+marker-collapses-to-deletion-start => 2

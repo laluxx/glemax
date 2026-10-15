@@ -1,4 +1,4 @@
-;;; Index base.  Mirrors cases/indexing.scm.  Expected to FAIL: glemax
+;;; Index base.  Mirrors cases/indexing.mon.  Expected to FAIL: glemax
 ;;; positions are 0-based, Emacs positions are 1-based.
 
 (reset!)

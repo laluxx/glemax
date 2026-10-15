@@ -1,0 +1,11 @@
+(define (rep n thunk)
+  (letrec ([loop (lambda (i)
+    (if (< i n)
+        (begin
+          (catch True thunk (lambda a False))
+          (loop (+ i 1)))))]) (loop 0)))
+(define (work n)
+  (rep n (lambda ()
+    (set-face-foreground 'default "red")
+    (set-face-background 'default "blue")
+    (set-face-attribute 'mode-line :weight "bold"))))

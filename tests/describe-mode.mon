@@ -1,0 +1,93 @@
+(primitive-load "init.mon")
+
+(define help-fns-fixture-mode-map (make-sparse-keymap))
+(define-derived-mode help-fns-fixture-mode
+  fundamental-mode
+  "Help Fixture"
+  "Fixture major mode documentation.")
+
+(define help-fns-fixture-minor-mode-map (make-sparse-keymap))
+(define help-fns-fixture-minor-mode
+  (lambda (arg)
+    "Fixture minor mode documentation."
+    (if (> arg 0)
+        (enable-minor-mode 'help-fns-fixture-minor-mode (current-buffer))
+        (disable-minor-mode 'help-fns-fixture-minor-mode (current-buffer)))))
+(set-procedure-property! help-fns-fixture-minor-mode
+                         'documentation
+                         "Fixture minor mode documentation.")
+(set-procedure-property! help-fns-fixture-minor-mode 'interactive-spec "p")
+(register-minor-mode (string->symbol "help-fns-fixture-minor-mode")
+                     (make-minor-mode-info ""
+                                            help-fns-fixture-minor-mode-map
+                                            f f f))
+
+(define help-fns-target (get-buffer-create "*describe-mode-target*"))
+(set-buffer help-fns-target)
+(help-fns-fixture-mode)
+(enable-minor-mode 'help-fns-fixture-minor-mode help-fns-target)
+(unless (eq? (buffer-local-value 'major-mode (get-buffer "*scratch*"))
+             'scratch-mode)
+  (error "setting a major mode in another buffer changed *scratch*"))
+(set-buffer (get-buffer "*scratch*"))
+(describe-mode help-fns-target)
+(set-buffer "*Help*")
+(define help-fns-mode-report
+  (buffer-substring 0 (buffer-size)))
+
+(for-each
+ (lambda (text)
+   (unless (string-contains help-fns-mode-report text)
+     (error (string-append "describe-mode omitted: " text))))
+ (list "help-fns-fixture-mode (help-fns-fixture-mode)"
+       "Fixture major mode documentation."
+       "help-fns-fixture-minor-mode"
+       "Fixture minor mode documentation."))
+(unless (string-contains help-fns-mode-report
+                         (string-append (make-string 1 (Char 12))
+                                        "\nLocal minor mode:"))
+  (error "describe-mode did not put minor mode details on a separate page"))
+(define help-fns-mode-button-position -1)
+(define help-fns-mode-button-scan 0)
+(while (and (< help-fns-mode-button-position 0)
+            (< help-fns-mode-button-scan (buffer-size)))
+  (if (eq? (get-text-property help-fns-mode-button-scan
+                              'help-fns-mode-symbol)
+           'help-fns-fixture-mode)
+      (set! help-fns-mode-button-position help-fns-mode-button-scan)
+      (set! help-fns-mode-button-scan (+ help-fns-mode-button-scan 1))))
+(when (< help-fns-mode-button-position 0)
+  (error "describe-mode did not make the major mode name actionable"))
+(goto-char help-fns-mode-button-position)
+(unless (keychord-process-key "RET")
+  (error "RET did not follow the major mode button"))
+(set-buffer "*Help*")
+(unless (string-contains (buffer-substring 0 (buffer-size))
+                         "help-fns-fixture-mode is an interactive function")
+  (error "major mode button did not open its function documentation"))
+(unless (commandp (keychord-binding-command "C-h m"))
+  (error "C-h m is not bound to describe-mode"))
+(set-buffer help-fns-target)
+(unless (keychord-process-key "C-h m")
+  (error "C-h m did not invoke describe-mode"))
+(set-buffer "*Help*")
+(unless (string-contains (buffer-substring 0 (buffer-size))
+                         "Fixture major mode documentation.")
+  (error "C-h m did not describe the selected buffer"))
+(unless (not (get-buffer "*Backtrace*"))
+  (error "C-h m invoked describe-mode with the wrong arity"))
+
+(set-buffer "*scratch*")
+(define help-fns-source-buffer (current-buffer))
+(describe-mode help-fns-source-buffer)
+(unless (eq? (current-buffer) help-fns-source-buffer)
+  (error "describe-mode did not preserve the calling buffer"))
+(set-buffer "*Help*")
+(define help-fns-scratch-report
+  (buffer-substring 0 (buffer-size)))
+(unless (string-contains
+         help-fns-scratch-report
+         "Major mode for the interactive Scheme scratch buffer.")
+  (error "describe-mode did not retrieve documentation from another module"))
+
+(display "ok: describe-mode displays buffer-specific major/minor docs\n")

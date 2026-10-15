@@ -1,0 +1,10 @@
+(primitive-load "init.mon")
+
+(unless (keychord-process-key "C-a")
+  (error "C-a did not dispatch its Monad command"))
+(unless (keychord-process-key "a")
+  (error "self-insert-command did not handle a physical key"))
+(unless (= (point) 1)
+  (error "Monad self-insert did not advance the point"))
+
+(display "ok: Obsidian dispatched Monad commands and self-insert\n")

@@ -1,0 +1,2 @@
+(primitive-load "tests/fixtures/find-feature-child.mon")
+(provide 'glemax-find-feature-parent)

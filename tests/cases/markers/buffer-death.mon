@@ -1,0 +1,13 @@
+:TEST-ID glemax.compat.markers.buffer-death
+:TEST-CONTEXT emacs.test.src.marker-tests
+:TEST-PURPOSE Exercise marker detachment when its owning buffer is killed.
+:TEST-ATOM Killing the marker's buffer makes the buffer non-live and detaches the marker.
+:TEST-EXPECT identical normalized reports
+:TEST-TIER regression
+
+(define dead-buffer (get-buffer-create " *marker-dead*"))
+(define dead-marker (make-marker))
+(set-marker dead-marker 0 dead-buffer)
+(kill-buffer dead-buffer)
+(report-test "buffer-handle-not-live" (buffer-live-p dead-buffer))
+(report-test "marker-detaches-with-buffer" (marker-position dead-marker))

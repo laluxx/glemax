@@ -1,0 +1,18 @@
+:TEST-ID glemax.compat.markers.goto-char-copy
+:TEST-CONTEXT emacs.test.src.marker-tests.marker-goto-char-from-other-buffer
+:TEST-PURPOSE Port the ERT marker-copy/goto-char contract into a standalone differential test.
+:TEST-ATOM set-marker copies the position and buffer from a marker argument.
+:TEST-EXPECT identical normalized reports
+:TEST-TIER regression
+
+(define help-buffer (get-buffer-create " *marker-help*"))
+(set-buffer help-buffer)
+(insert "abc")
+(define marker-1 (make-marker))
+(define marker-2 (make-marker))
+(set-marker marker-1 (point-max))
+(set-marker marker-2 marker-1)
+(goto-char marker-2)
+(report-test "goto-char-copied-marker-position" (+ (point) ebias))
+(report-test "goto-char-copied-marker-buffer"
+             (eq? (marker-buffer marker-2) (current-buffer)))

@@ -1,0 +1,313 @@
+
+(define isearch-string         ""   "The current incremental search string.")
+(define isearch-forward?       t    "Non-nil means searching forward.")
+(define isearch-origin         0    "Buffer position where the search started.")
+(define isearch-current-match  f  "Start position of current match, or nil.")
+(define isearch-success?       t    "Non-nil means the last search succeeded.")
+(define isearch-wrapped?       f  "Non-nil means the search has wrapped around.")
+(define isearch-wrap-count     0    "Number of times search has wrapped.")
+(define isearch-overlay-start  f  "Start of current match highlight.")
+(define isearch-overlay-end    f  "End of current match highlight.")
+(define isearch-match-length   0    "Length of the last successful match prefix.")
+
+(define isearch-lazy-highlight-overlays '()
+ "List of (start . end) ranges highlighted with lazy-highlight.")
+
+(define isearch-wrap-pause t
+  "If non-nil, pause at buffer boundary with Failing before wrapping.")
+
+(define isearch-wrap-stop f
+  "If non-nil, stop completely on pause once already overwrapped.")
+
+(define isearch-mode
+  (lambda (. args)
+    "Minor mode for incremental search."
+    (minor-mode-toggle (minor-mode-symbol "isearch-mode")
+                       (if (nil? args) 'toggle (car args))
+                       f)))
+
+
+(define (isearch-prompt-string )
+  "Return echo-area prompt reflecting current search state."
+  (cond
+   [(and (not isearch-success?) isearch-wrapped?)
+    (if isearch-forward? "Failing overwrapped I-search: " "Failing overwrapped I-search backward: ")]
+   [(not isearch-success?)
+    (if isearch-forward? "Failing I-search: " "Failing I-search backward: ")]
+   [isearch-wrapped?
+    (if isearch-forward? "Overwrapped I-search: " "Overwrapped I-search backward: ")]
+   [else
+    (if isearch-forward? "I-search: " "I-search backward: ")]))
+
+(define (isearch-update-message)
+  "Display the isearch prompt with faces in the echo area."
+  (let* ([prompt   (isearch-prompt-string)]
+         [plen     (string-length prompt)]
+         [slen     (string-length isearch-string)]
+         [good-end isearch-match-length]
+         [cur      (current-buffer)]
+         [mb       (window-buffer (minibuffer-window))])
+    (message (string-append prompt isearch-string))
+    (set-buffer mb)
+    (put-text-property 0 plen 'face 'minibuffer-prompt)
+    (when (< good-end slen)
+      (put-text-property (+ plen good-end) (+ plen slen) 'face 'isearch-fail))
+    (set-buffer cur)))
+
+
+(define (isearch-get-text )
+  "Return the entire buffer contents as a string."
+  (buffer-substring 0 (buffer-size-current)))
+
+(define (isearch-find-forward str from-pos)
+  "Search forward for STR starting at FROM-POS. Returns match start or nil."
+  (if (string=? str "")
+      from-pos
+      (let* ([text (isearch-get-text)]
+             [tlen (string-length text)]
+             [slen (string-length str)])
+        (letrec ([loop (lambda (pos)
+          (cond
+           [(> (+ pos slen) tlen) f]
+           [(string=? (substring text pos (+ pos slen)) str) pos]
+           [else (loop (+ pos 1))]))]) (loop from-pos)))))
+
+(define (isearch-find-backward str from-pos)
+  "Search backward for STR starting at FROM-POS. Returns match start or nil."
+  (if (string=? str "")
+      from-pos
+      (let* ([text (isearch-get-text)]
+             [tlen (string-length text)]
+             [slen (string-length str)]
+             [limit (- tlen slen)]
+             [start (if (< from-pos limit) from-pos limit)])
+        (letrec ([loop (lambda (pos)
+          (cond
+           [(< pos 0) f]
+           [(string=? (substring text pos (+ pos slen)) str) pos]
+           [else (loop (- pos 1))]))]) (loop start)))))
+
+(define (isearch-longest-match-prefix str)
+  "Return the length of the longest prefix of STR that exists anywhere in the buffer."
+  (letrec ([loop (lambda (len)
+    (cond
+     [(= len 0) 0]
+     [(let ([sub (substring str 0 len)])
+        (or (isearch-find-forward sub 0)
+            (isearch-find-backward sub (buffer-size-current))))
+      len]
+     [else (loop (- len 1))]))]) (loop (string-length str))))
+
+(define (isearch-clear-highlight)
+  "Remove current match highlight and all lazy-highlight overlays."
+  (for-each (lambda (range)
+              (remove-text-properties (car range) (cdr range) '()))
+            isearch-lazy-highlight-overlays)
+  (setq isearch-lazy-highlight-overlays '())
+  (when (and isearch-overlay-start isearch-overlay-end)
+    (remove-text-properties isearch-overlay-start isearch-overlay-end '())
+    (setq isearch-overlay-start f)
+    (setq isearch-overlay-end   f)))
+
+(define (isearch-highlight start end)
+  "Highlight current match with isearch face and all others with lazy-highlight."
+  (isearch-clear-highlight)
+  (when (< start end)
+    (put-text-property start end 'face 'isearch)
+    (setq isearch-overlay-start start)
+    (setq isearch-overlay-end   end)))
+
+(define (isearch-apply-match match-pos)
+  "Move point to match and highlight it."
+  (let ([end-pos (+ match-pos (string-length isearch-string))])
+    (setq isearch-current-match match-pos)
+    (goto-char (if isearch-forward? end-pos match-pos))
+    (isearch-highlight match-pos end-pos)))
+
+(define (isearch-try-wrap )
+  "Wrap search once; on second wrap signal failing-overwrapped."
+  (let* ([wrap-from (if isearch-forward? 0 (- (buffer-size-current) 1))]
+         [match     (if isearch-forward?
+                        (isearch-find-forward  isearch-string wrap-from)
+                        (isearch-find-backward isearch-string wrap-from))])
+    (if match
+        (begin
+          (setq isearch-wrap-count (+ isearch-wrap-count 1))
+          (setq isearch-success?  t)
+          (setq isearch-wrapped?  t)
+          (isearch-apply-match match)
+          t)
+        (begin
+          (setq isearch-success? f)
+          (setq isearch-current-match f)
+          f))))
+
+(define (isearch-update )
+  "Re-run search from origin; update point, highlight, and echo area."
+  (isearch-clear-highlight)
+  (if (string=? isearch-string "")
+      (begin
+        (setq isearch-current-match f)
+        (setq isearch-success?      t)
+        (setq isearch-wrapped?      f)
+        (setq isearch-wrap-count    0)
+        (setq isearch-match-length  0)
+        (goto-char isearch-origin))
+      (let ([match (if isearch-forward?
+                       (isearch-find-forward  isearch-string isearch-origin)
+                       (isearch-find-backward isearch-string isearch-origin))])
+        (if match
+            (begin
+              (setq isearch-success?     t)
+              (setq isearch-wrapped?     f)
+              (setq isearch-wrap-count   0)
+              (setq isearch-match-length (string-length isearch-string))
+              (isearch-apply-match match))
+            (begin
+              (setq isearch-success?     f)
+              (setq isearch-match-length (isearch-longest-match-prefix isearch-string))
+              (isearch-try-wrap)))))
+  (isearch-update-message))
+
+(define (isearch-repeat forward?)
+  "Advance to the next/previous occurrence."
+  (when (not (string=? isearch-string ""))
+    (let* ([cur          isearch-current-match]
+           [slen         (string-length isearch-string)]
+           [advance-from (if forward?
+                             (if cur (+ cur 1) isearch-origin)
+                             (if cur (- cur 1) isearch-origin))]
+           [match        (if forward?
+                             (isearch-find-forward  isearch-string advance-from)
+                             (isearch-find-backward isearch-string advance-from))])
+      (cond
+        [match
+         (setq isearch-success?     t)
+         (setq isearch-match-length slen)
+         (isearch-apply-match match)]
+        [(and isearch-wrap-pause isearch-success?)
+         (setq isearch-success?     f)
+         (setq isearch-match-length 0)]
+        [(and isearch-wrap-stop isearch-wrapped? (not isearch-success?))
+         (setq isearch-success?     f)
+         (setq isearch-match-length 0)]
+        [else
+         (let* ([wrap-from (if forward? 0 (- (buffer-size-current) 1))]
+                [wmatch    (if forward?
+                               (isearch-find-forward  isearch-string wrap-from)
+                               (isearch-find-backward isearch-string wrap-from))])
+           (if wmatch
+               (begin
+                 (setq isearch-success?     t)
+                 (setq isearch-wrapped?     t)
+                 (setq isearch-match-length slen)
+                 (isearch-apply-match wmatch))
+               (begin
+                 (setq isearch-success?     f)
+                 (setq isearch-match-length 0))))]))
+    (isearch-update-message)))
+(define (isearch-start forward?)
+  "Initialise state and activate isearch-mode."
+  (setq isearch-string        "")
+  (setq isearch-forward?      forward?)
+  (setq isearch-origin        (point))
+  (setq isearch-current-match f)
+  (setq isearch-success?      t)
+  (setq isearch-wrapped?      f)
+  (setq isearch-wrap-count    0)
+  (setq isearch-match-length  0)
+  (isearch-mode 1)
+  (isearch-update-message))
+
+(define (isearch-exit )
+  "Exit isearch, leaving point at the current match."
+  (isearch-clear-highlight)
+  (message "")
+  (isearch-mode -1))
+
+(define (isearch-abort )
+  "Abort isearch and restore point to origin."
+  (isearch-clear-highlight)
+  (goto-char isearch-origin)
+  (message "Quit")
+  (isearch-mode -1))
+
+
+(define (isearch-printing-char)
+  "Append this-command-event to the search string."
+  (let* ([event this-command-event]
+         [char  (cond
+                 [(Char? event)    event]
+                 [(Int? event) (Char event)]
+                 [else f])])
+    (when char
+      (setq isearch-string (string-append isearch-string (String char)))
+      (setq isearch-wrapped?  f)
+      (setq isearch-wrap-count 0)
+      (isearch-update))))
+
+(define (isearch-delete-char )
+  "Remove the last character from the search string."
+  (when (> (string-length isearch-string) 0)
+    (setq isearch-string
+          (substring isearch-string 0 (- (string-length isearch-string) 1)))
+    (setq isearch-wrapped?   f)
+    (setq isearch-wrap-count 0)
+    (isearch-update)))
+
+(define (isearch-repeat-forward)
+  "Repeat search forward, or if going backward flip to forward from current pos."
+  (if isearch-forward?
+      (isearch-repeat t)
+      (begin
+        (setq isearch-forward?   t)
+        (setq isearch-wrapped?   f)
+        (setq isearch-wrap-count 0)
+        (setq isearch-origin
+              (if isearch-current-match
+                  isearch-current-match
+                  (point)))
+        (isearch-update))))
+
+(define (isearch-repeat-backward)
+  "Repeat search backward, or if going forward flip to backward from current pos."
+  (if (not isearch-forward?)
+      (isearch-repeat f)
+      (begin
+        (setq isearch-forward?   f)
+        (setq isearch-wrapped?   f)
+        (setq isearch-wrap-count 0)
+        (setq isearch-origin
+              (if isearch-current-match
+                  isearch-current-match
+                  (point)))
+        (isearch-update))))
+
+
+(define isearch-mode-map (make-sparse-keymap))
+
+(register-minor-mode (minor-mode-symbol "isearch-mode")
+                     (make-minor-mode-info " Isearch" isearch-mode-map
+                                            f f f))
+
+(define-character-range isearch-mode-map 32 126 isearch-printing-char)
+
+(define-key isearch-mode-map "C-s"         isearch-repeat-forward)
+(define-key isearch-mode-map "C-r"         isearch-repeat-backward)
+(define-key isearch-mode-map "RET"         isearch-exit)
+(define-key isearch-mode-map "C-g"         isearch-abort)
+(define-key isearch-mode-map "DEL"         isearch-delete-char)
+(define-key isearch-mode-map "BS"          isearch-delete-char)
+(define-key isearch-mode-map "<backspace>" isearch-delete-char)
+
+
+(define (isearch-forward )
+  "Start incremental search forward."
+  (isearch-start t))
+
+(define (isearch-backward )
+  "Start incremental search backward."
+  (isearch-start f))
+
+(define-key (current-global-map) "C-s" isearch-forward)
+(define-key (current-global-map) "C-r" isearch-backward)

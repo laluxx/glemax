@@ -1,0 +1,8 @@
+(primitive-load "init.mon")
+(describe-key-briefly (list "C-h c") False)
+(set-buffer "*Messages*")
+(define describe-key-report (buffer-substring 0 (buffer-size)))
+(unless (string-contains describe-key-report
+                        "C-h c runs the command describe-key-briefly")
+  (error "describe-key-briefly did not produce the expected report"))
+(display "ok: describe-key-briefly message report\n")

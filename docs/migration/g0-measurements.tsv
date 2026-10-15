@@ -1,0 +1,28 @@
+# date_utc	2026-10-09
+# binary_sha256	a79e56d28cdc3e12124c7acd9f52b65346c191aac99978b24e6f374dd90ef684
+# core	G0 runtime bundle core, SHA-verified
+# cache	fresh temporary MONAD_CORE_CACHE per fixture run
+# filesystem_cache	unspecified; samples run serially
+# words repetition 3 was collected as a separate retry after repetition 2 failed; see g0-measurement-failures.tsv
+# measured	wall time, user/system CPU, and Linux peak RSS from wait4
+fixture	repetition	wall_s	user_s	system_s	peak_rss_kib	exit
+point	1	13.512	10.997	2.417	2580112	0
+undo-properties	1	13.534	10.824	2.590	2579724	0
+markers	1	13.310	10.688	2.523	2580128	0
+api-arity	1	13.672	10.846	2.695	2583156	0
+keychord	1	15.535	12.310	3.092	3083904	0
+words	1	13.695	10.929	2.627	2580196	0
+point	2	13.569	10.862	2.579	2579812	0
+undo-properties	2	13.486	10.743	2.640	2580392	0
+markers	2	14.358	11.352	2.845	2580792	0
+api-arity	2	13.836	11.208	2.501	2583164	0
+keychord	2	15.532	12.385	2.997	3085972	0
+words	3	13.745	11.075	2.578	2580028	0
+# Additional scroll/startup samples; same archived binary SHA-256.
+# date_utc	2026-10-11T04:02:34Z
+# cache	fresh temporary MONAD_CORE_CACHE per fixture run
+# filesystem_cache	unspecified; samples run serially
+scroll	1	26.733	20.407	6.039	6328196	0
+startup	1	23.284	17.647	5.469	5816792	0
+scroll	2	26.354	20.224	5.889	6327368	0
+startup	2	23.268	17.543	5.459	5817672	0

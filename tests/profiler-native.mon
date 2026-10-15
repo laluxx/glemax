@@ -1,0 +1,44 @@
+(primitive-load "init.mon")
+
+(define (profiler-native-test-work)
+  (let ([i 0])
+    (while (< i 50000000)
+      (set! i (+ i 1)))))
+
+(define (profiler-native-test-allocate)
+  (list 1 2 3 4 5 6 7 8 9 10))
+
+(define (profiler-native-test-stack-has-name? stack name)
+  (if (nil? stack)
+      f
+    (or (string=? (car stack) name)
+        (profiler-native-test-stack-has-name? (cdr stack) name))))
+
+(define (profiler-native-test-log-has-name? records name)
+  (if (nil? records)
+      f
+    (let ([record (car records)])
+      (if (profiler-native-test-stack-has-name? (car record) name)
+          t
+        (profiler-native-test-log-has-name? (cdr records) name)))))
+
+(profiler-native-cpu-start 1000000)
+(profiler-native-test-work)
+(profiler-native-cpu-stop)
+(unless (not (profiler-native-cpu-running-p))
+  (error "CPU profiler did not stop"))
+(unless (profiler-native-test-log-has-name?
+         (profiler-native-cpu-log) "profiler-native-test-work")
+  (error "CPU profiler did not capture a direct Monad call frame"))
+
+(profiler-native-reset)
+(profiler-native-memory-start)
+(profiler-native-test-allocate)
+(profiler-native-memory-stop)
+(unless (not (profiler-native-memory-running-p))
+  (error "memory profiler did not stop"))
+(unless (profiler-native-test-log-has-name?
+         (profiler-native-memory-log) "profiler-native-test-allocate")
+  (error "memory profiler did not attribute arena bytes to the allocating function"))
+
+(display "ok: native profiler captures CPU stacks and arena allocation weights\n")

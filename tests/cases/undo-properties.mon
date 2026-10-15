@@ -1,0 +1,40 @@
+
+:TEST-ID glemax.compat.undo-properties
+:TEST-CONTEXT emacs.test.src.undo-tests
+:TEST-PURPOSE Compare undo restoration of text and property spans with GNU Emacs.
+:TEST-ATOM Undo restores exact deleted text properties, including property-free gaps.
+:TEST-EXPECT identical normalized reports
+:TEST-TIER regression
+
+(reset!)
+(insert "abcdef")
+(put-text-property 1 2 'cycle3-prop 'left)
+(put-text-property 2 4 'cycle3-prop 'inside)
+(set-buffer-undo-list! '())
+(delete-region 1 4)
+(undo-boundary)
+(undo-only 1)
+(report-test "undo-props-text" (esc (buffer-substring 0 (point-max))))
+(report-test "undo-props-left" (get-text-property 1 'cycle3-prop))
+(report-test "undo-props-inside-a" (get-text-property 2 'cycle3-prop))
+(report-test "undo-props-inside-b" (get-text-property 3 'cycle3-prop))
+(report-test "undo-props-after" (get-text-property 4 'cycle3-prop))
+
+(reset!)
+(insert "abcd")
+(put-text-property 0 1 'cycle3-prop 'edge)
+(set-buffer-undo-list! '())
+(delete-region 1 3)
+(undo-boundary)
+(undo-only 1)
+(report-test "undo-props-gap-a" (get-text-property 1 'cycle3-prop))
+(report-test "undo-props-gap-b" (get-text-property 2 'cycle3-prop))
+
+(reset!)
+(insert "one two")
+(set-buffer-undo-list! '())
+(goto-char 0)
+(upcase-word 2)
+(undo-boundary)
+(undo-only 1)
+(report-test "undo-multiword-command-unit" (esc (buffer-substring 0 (point-max))))

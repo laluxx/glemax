@@ -1,0 +1,20 @@
+(for-each
+ (lambda (key)
+   (unless (commandp (keymap-binding-command dired-mode-map key))
+     (error "Dired binding missing after .scm migration: %s" key)))
+ '("j" "k" "l" "h" "n" "p" "<down>" "<up>" "^" "RET" "f"
+   "o" "m" "u" "U" "t" "d" "DEL" "D" "C" "R" "M" "Z"
+   "!" "+" "g" "s" "(" "?" "q"))
+(unless (commandp (keychord-binding-command "C-x C-j"))
+  (error "C-x C-j Dired jump binding was lost during migration"))
+(for-each
+ (lambda (key)
+   (unless (commandp (keymap-binding-command
+                      (variable-ref 'text-mode-map) key))
+     (error "Text mode binding missing after .scm migration: %s key" key)))
+ '("C-c 1" "C-c 2"))
+(unless (keychord-process-key "C-x C-j")
+  (error "C-x C-j did not dispatch Dired jump"))
+(unless (eq? (buffer-local-value 'major-mode (current-buffer)) 'dired-mode)
+  (error "C-x C-j did not switch to Dired mode"))
+(display "ok: migrated Dired and text keymaps preserve Scheme bindings\n")

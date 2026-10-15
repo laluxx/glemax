@@ -1,0 +1,5 @@
+(deftheme 'glemax-test-user-path
+  "Fixture theme found through the configured user theme path.")
+
+(custom-theme-set-faces 'glemax-test-user-path
+  '((default ((t (:foreground "#123456" :background "#654321"))))))

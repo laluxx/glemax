@@ -1,0 +1,108 @@
+(define vertico-indexed-mode--enabled f
+  "Non-nil prefixes candidates with their grid indices.")
+(define vertico-indexed-start 0
+  "Index of the first displayed candidate.")
+(define vertico-indexed--min 0)
+(define vertico-indexed--max 0)
+(define vertico-indexed-minibuffer-mode f)
+(make-variable-buffer-local 'vertico-indexed-minibuffer-mode)
+(make-variable-buffer-local 'vertico-indexed--min)
+(make-variable-buffer-local 'vertico-indexed--max)
+(define vertico-indexed-mode-map (make-sparse-keymap))
+(register-minor-mode
+ (minor-mode-symbol "vertico-indexed-minibuffer-mode")
+ (make-minor-mode-info "" vertico-indexed-mode-map f f f))
+
+(defface 'vertico-indexed
+  '((t (:inherit font-lock-comment-face)))
+  "Face used for the index prefix.")
+
+(define (vertico-indexed--option name fallback)
+  (let ([variable (module-variable (current-module) name)])
+    (if variable (variable-ref variable) fallback)))
+
+(define (vertico-indexed--render state)
+  "Render indexed candidate STATE."
+  (let* ([candidates (cadr state)]
+         [selected (caddr state)]
+         [total (cadddr state)]
+         [count (vertico-indexed--option 'vertico-count 10)]
+         [margin (vertico-indexed--option 'vertico-scroll-margin 2)]
+         [count (if (> count 0) count 10)]
+         [margin (if (> margin 0) (min-int margin (quotient count 2)) 0)]
+         [maximum-first (if (> total count) (- total count) 0)]
+         [first (if (>= selected (- count margin))
+                    (min-int maximum-first
+                             (- (+ selected margin 1) count))
+                    0)]
+         [last (min-int total (+ first count))]
+         [index first]
+         [insert-candidate
+          (module-ref (current-module) 'vertico--insert-candidate)])
+    (setq vertico-indexed--min first)
+    (setq vertico-indexed--max (if (> last first) (- last 1) first))
+    (while (< index last)
+      (when (> index first) (insert "\n"))
+      (let* ([label (number-to-string (+ index vertico-indexed-start))]
+             [label-start (point-max)])
+        (insert (string-append label " "))
+        (put-text-property label-start (point-max) 'face
+                           (face-id-from-name "vertico-indexed")))
+      (insert-candidate (list-ref candidates index) index selected nil)
+      (set! index (+ index 1)))
+    f))
+
+(define (vertico-indexed--select-prefix)
+  "Select the indexed candidate before an acceptance command."
+  (let ([prefix prefix-arg]
+        [command this-command]
+        [insert-command (vertico-indexed--option 'vertico-insert f)]
+        [exit-command (vertico-indexed--option 'vertico-exit f)])
+    (when (and (Number? prefix)
+               (> prefix 0)
+               (memq command (list insert-command exit-command)))
+      (let ([target (+ vertico-indexed--min
+                      (- prefix vertico-indexed-start))])
+        (if (and (>= target vertico-indexed--min)
+                 (<= target vertico-indexed--max))
+            (let ([cycle (vertico-indexed--option 'vertico-cycle f)])
+              (setq-impl 'vertico-cycle f)
+              (minibuffer-previous-completion 1000000)
+              (minibuffer-next-completion target)
+              (setq-impl 'vertico-cycle cycle)
+              (setq prefix-arg f))
+            (message "Out of range"))))))
+
+(define (vertico-indexed--setup)
+  (when vertico-indexed-mode--enabled
+    (make-local-variable 'vertico-indexed-minibuffer-mode)
+    (setq vertico-indexed-minibuffer-mode t)
+    (enable-minor-mode 'vertico-indexed-minibuffer-mode (current-buffer))))
+
+(define (vertico-indexed--teardown)
+  (when (buffer-local-value 'vertico-indexed-minibuffer-mode
+                            (current-buffer))
+    (setq vertico-indexed-minibuffer-mode f)
+    (disable-minor-mode 'vertico-indexed-minibuffer-mode (current-buffer))))
+
+(define (vertico-indexed-mode . arguments)
+  "Toggle candidate indices and numeric-prefix selection."
+  (let* ([arg (if (nil? arguments) 'toggle (car arguments))]
+         [enabled
+          (cond
+           [(eq? arg 'toggle) (not vertico-indexed-mode--enabled)]
+           [(Number? arg) (> arg 0)]
+           [else (not (nil? arg))])])
+    (setq vertico-indexed-mode--enabled enabled)
+    (minibuffer-set-completion-render-function
+     (if enabled
+         vertico-indexed--render
+         (module-ref (current-module) 'vertico--render)))
+    enabled))
+
+(set-procedure-property! vertico-indexed-mode 'interactive-spec "")
+(add-hook 'minibuffer-setup-hook vertico-indexed--setup)
+(add-hook 'minibuffer-exit-hook vertico-indexed--teardown)
+(add-hook 'pre-command-hook vertico-indexed--select-prefix)
+
+(provide 'vertico-indexed)

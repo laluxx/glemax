@@ -1,0 +1,16 @@
+(primitive-load "init.mon")
+(define describe-variable-test "one two")
+(set-object-property! 'describe-variable-test 'documentation
+                      "A variable used to verify describe-variable output.")
+(describe-variable)
+(set-buffer "*Help*")
+(define describe-variable-report (buffer-substring 0 (buffer-size)))
+(unless (string-contains describe-variable-report
+                        "describe-variable-test is a variable")
+  (error "describe-variable did not identify the variable"))
+(unless (string-contains describe-variable-report "Value\n\n\"one two\"")
+  (error "describe-variable did not print the value"))
+(unless (string-contains describe-variable-report
+                        "A variable used to verify describe-variable output.")
+  (error "describe-variable documentation is missing"))
+(display "ok: describe-variable reports Monad value and documentation\n")

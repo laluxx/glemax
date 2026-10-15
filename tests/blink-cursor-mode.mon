@@ -1,0 +1,22 @@
+(primitive-load "init.mon")
+
+(unless (commandp blink-cursor-mode)
+  (error "blink-cursor-mode is not an interactive command"))
+(unless blink-cursor-mode--enabled
+  (error "Blink Cursor mode should start enabled"))
+
+(blink-cursor-mode 0)
+(when blink-cursor-mode--enabled
+  (error "numeric zero did not disable Blink Cursor mode"))
+(blink-cursor-mode 1)
+(unless blink-cursor-mode--enabled
+  (error "positive numeric argument did not enable Blink Cursor mode"))
+
+(call-interactively blink-cursor-mode)
+(when blink-cursor-mode--enabled
+  (error "interactive invocation did not toggle Blink Cursor mode off"))
+(call-interactively blink-cursor-mode)
+(unless blink-cursor-mode--enabled
+  (error "interactive invocation did not toggle Blink Cursor mode on"))
+
+(display "ok: blink-cursor-mode global toggle and renderer state\n")

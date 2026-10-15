@@ -1,0 +1,12 @@
+(primitive-load "init.mon")
+
+(when (memq 'show-paren-native-function post-command-hook)
+  (error "raw Show Paren bridge callback must not be installed as a hook"))
+(unless (memq 'show-paren--invalidate post-command-hook)
+  (error "Show Paren invalidation hook is missing"))
+
+(dired "/tmp")
+(run-hooks 'post-command-hook)
+(unless (buffer-local-value 'dired-directory (current-buffer))
+  (error "Dired buffer state was lost while running post-command hooks"))
+(display "ok: Show Paren hook dispatch avoids recursive host bridge entry\n")

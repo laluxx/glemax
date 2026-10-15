@@ -1,0 +1,14 @@
+
+(report-test "frame-list-length" (length (frame-list)))
+(report-test "framep-selected" (framep (selected-frame)))
+(report-test "framep-fixnum" (framep 42))
+(report-test "framep-string" (framep "x"))
+(report-test "frame-live-p-selected" (frame-live-p (selected-frame)))
+(report-test "window-frame-eq-selected" (eq? (window-frame (selected-window)) (selected-frame)))
+(report-test "frame-visible-p-selected" (frame-visible-p (selected-frame)))
+(report-test "frame-selected-window-eq" (eq? (frame-selected-window (selected-frame)) (selected-window)))
+
+(report-test "frame-parameters-width" (frame-parameter (selected-frame) 'width))
+(report-test "frame-parameters-height" (frame-parameter (selected-frame) 'height))
+(report-test "frame-parameter-width" (frame-parameter (selected-frame) 'width))
+(report-test "frame-root-window-frame" (eq? (window-frame (frame-root-window (selected-frame))) (selected-frame)))

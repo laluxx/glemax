@@ -1,0 +1,35 @@
+(define (syntax-append [left] [right] -> Syntax)
+  (if (= (syntax-list-length left) 0)
+      right
+      (syntax-list-cons
+       (syntax-list-ref left 0)
+       (syntax-append (syntax-list-tail left) right))))
+
+(define (quote-syntax [value] -> Syntax)
+  (syntax-list (syntax-symbol "quote") value))
+
+(define (dm [mode] [parent] [name] [docstring] . [body] -> Syntax)
+  (syntax-list
+   (syntax-symbol "begin")
+   (syntax-list
+    (syntax-symbol "define")
+    mode
+    (syntax-list
+     (syntax-symbol "lambda")
+     (syntax-list)
+     (syntax-list
+      (syntax-symbol "begin")
+      (syntax-list (syntax-symbol "kill-all-local-variables"))
+      (syntax-list (syntax-symbol "when") parent
+                   (syntax-list parent))
+      (syntax-list (syntax-symbol "set!")
+                   (syntax-symbol "major-mode")
+                   (quote-syntax mode))
+      (syntax-list (syntax-symbol "set!")
+                   (syntax-symbol "mode-name") name)
+      body))))))
+
+(define (empty-parent-mode) True)
+(dm probe-mode empty-parent-mode "Probe" "probe" (set! probe-value 42))
+(define probe-value 0)
+(probe-mode)

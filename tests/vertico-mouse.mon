@@ -1,0 +1,25 @@
+:TEST-ID glemax.vertico.mouse
+:TEST-CONTEXT vertico.mouse candidates
+:TEST-PURPOSE Attach stable candidate indices for mouse selection.
+:TEST-ATOM Candidate text carries the index used by the mouse dispatcher.
+:TEST-EXPECT Click hit-testing can recover each candidate's selection index.
+:TEST-TIER editor
+
+(primitive-load "init.mon")
+(primitive-load "lisp/vertico-mouse.mon")
+
+(unless (and (vertico-mouse-mode 1)
+             (not (vertico-mouse-mode 'toggle))
+             (vertico-mouse-mode 'toggle))
+  (error "Vertico mouse mode did not enable and toggle"))
+
+(let ([buffer (get-buffer-create "*Vertico Mouse Test*")])
+  (set-buffer buffer)
+  (vertico--insert-candidate "alpha" 0 1 'none)
+  (insert "\n")
+  (vertico--insert-candidate "beta" 1 1 'none)
+  (unless (and (= (get-text-property 0 'vertico-index) 0)
+               (= (get-text-property 6 'vertico-index) 1))
+    (error "candidate mouse hit-test indices are missing")))
+
+(display "ok: Vertico candidate rows expose stable mouse hit-test indices\n")

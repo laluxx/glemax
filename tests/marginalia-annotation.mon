@@ -1,0 +1,106 @@
+(primitive-load "init.mon")
+
+(let ([annotation (minibuffer-completion-annotation "files" 'library)]
+      [success-face (face-id-from-name "success")]
+      [documentation-face (face-id-from-name "marginalia-documentation")]
+      [file-name-face (face-id-from-name "marginalia-file-name")])
+  (unless (and (string-contains (car annotation) "Loaded")
+               (string-contains (car annotation) "File visiting")
+               (string-contains (car annotation) "lisp/files.mon")
+               (= (list-ref annotation 1) success-face)
+               (= (list-ref annotation 3) documentation-face)
+               (= (list-ref annotation 9) file-name-face)
+               (= (list-ref annotation 4) 6)
+               (> (list-ref annotation 5) 0)
+               (= (list-ref annotation 6) 50)
+               (> (list-ref annotation 7) 0)
+               (= (list-ref annotation 8) 10))
+    (error "library annotation lost its loaded state, description, aligned path, or spans")))
+
+(let ([buffer (get-buffer-create "*Library Annotation Render Test*")]
+      [success-face (face-id-from-name "success")]
+      [documentation-face (face-id-from-name "marginalia-documentation")]
+      [file-name-face (face-id-from-name "marginalia-file-name")])
+  (set-buffer buffer)
+  (vertico--insert-candidate "files" 0 0 'library)
+  (unless (and (= (get-text-property 40 'face) success-face)
+               (= (get-text-property 50 'face) documentation-face)
+               (= (get-text-property 90 'face) file-name-face))
+    (error "Vertico did not apply library annotation faces at their spans")))
+
+(setq find-library-source-path (list "tests/fixtures"))
+(let ([annotation
+       (minibuffer-completion-annotation "find-feature-child" 'library)]
+      [shadow-face (face-id-from-name "shadow")]
+      [documentation-face (face-id-from-name "marginalia-documentation")]
+      [file-name-face (face-id-from-name "marginalia-file-name")])
+  (unless (and (not (string-contains (car annotation) "Loaded"))
+               (string-contains (car annotation)
+                                "tests/fixtures/find-feature-child.mon")
+               (string-contains (car annotation) "Fixture café 世界")
+               (= (list-ref annotation 1) shadow-face)
+               (= (list-ref annotation 3) documentation-face)
+               (= (list-ref annotation 9) file-name-face)
+               (= (list-ref annotation 4) 0)
+               (= (list-ref annotation 5) 38)
+               (= (list-ref annotation 6) 50)
+               (= (list-ref annotation 8) 10)
+               (> (list-ref annotation 7) 0))
+    (error "unloaded library annotation lost its source summary, path, or spans")))
+(let ([buffer (get-buffer-create "*Library Summary Render Test*")]
+      [shadow-face (face-id-from-name "shadow")]
+      [documentation-face (face-id-from-name "marginalia-documentation")]
+      [file-name-face (face-id-from-name "marginalia-file-name")])
+  (set-buffer buffer)
+  (vertico--insert-candidate "find-feature-child" 0 0 'library)
+  (unless (and (= (get-text-property 40 'face) shadow-face)
+               (= (get-text-property 50 'face) documentation-face)
+               (= (get-text-property 90 'face) file-name-face))
+    (error "Vertico did not apply library summary and path faces")))
+(setq find-library-source-path nil)
+
+(unless (load-theme 'kaolin-galaxy)
+  (error "could not enable theme annotation fixture"))
+
+(let ([annotation (minibuffer-completion-annotation "kaolin-galaxy" 'theme)]
+      [success-face (face-id-from-name "success")]
+      [documentation-face (face-id-from-name "marginalia-documentation")]
+      [file-name-face (face-id-from-name "marginalia-file-name")])
+  (unless (and (string-contains (car annotation) "Loaded")
+               (string-contains (car annotation)
+                                "A dark violet theme for Glemax.")
+               (string-contains (car annotation)
+                                "etc/themes/kaolin-galaxy.mon")
+               (= (list-ref annotation 1) success-face)
+               (= (list-ref annotation 2) documentation-face)
+               (= (list-ref annotation 9) file-name-face)
+               (= (list-ref annotation 4) 6)
+               (> (list-ref annotation 5) 0)
+               (= (list-ref annotation 6) 50)
+               (> (list-ref annotation 7) 0)
+               (= (list-ref annotation 8) 10))
+    (error "theme annotation lost its enabled state, description, path, or spans")))
+
+(let ([buffer (get-buffer-create "*Theme Annotation Render Test*")]
+      [success-face (face-id-from-name "success")]
+      [documentation-face (face-id-from-name "marginalia-documentation")]
+      [file-name-face (face-id-from-name "marginalia-file-name")])
+  (set-buffer buffer)
+  (vertico--insert-candidate "kaolin-galaxy" 0 0 'theme)
+  (unless (and (= (get-text-property 40 'face) success-face)
+               (= (get-text-property 50 'face) documentation-face)
+               (= (get-text-property 90 'face) file-name-face))
+    (error "Vertico did not apply theme annotation faces")))
+
+(let ([original vertico-count])
+  (setq vertico-count 13)
+  (let ([annotation
+         (minibuffer-completion-annotation "vertico-count" 'variable)]
+        [number-face (face-id-from-name "marginalia-number")])
+    (unless (and (string-contains (car annotation) "        13")
+                 (= (list-ref annotation 2) number-face)
+                 (= (list-ref annotation 5) 2))
+      (error "variable annotation did not read the live image binding value")))
+  (setq vertico-count original))
+
+(display "ok: library and theme Marginalia annotations preserve loaded state and faces\n")

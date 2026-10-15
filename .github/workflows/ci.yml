@@ -23,7 +23,7 @@ jobs:
             libvulkan-dev glslang-tools xxd \
             libglfw3-dev libx11-dev \
             libfontconfig-dev libfreetype-dev \
-            libguile-3.0-dev libtree-sitter-dev \
+            libtree-sitter-dev \
             libcglm-dev libmeshoptimizer-dev \
             llvm-dev libclang-dev libgmp-dev \
             emacs-nox

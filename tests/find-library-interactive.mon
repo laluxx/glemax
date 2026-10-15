@@ -1,0 +1,5 @@
+(primitive-load "init.mon")
+(call-interactively find-library)
+(unless (string-contains (buffer-file-name) "lisp/files.mon")
+  (error "interactive find-library did not visit the selected library"))
+(display "ok: interactive find-library completion\n")

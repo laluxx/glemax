@@ -2,7 +2,7 @@
 # Quiet glemax: run a Scheme expression in batch mode, print only the result.
 #
 #   tests/gx '(display (+ 1 2))'      # expression
-#   tests/gx tests/cases/point.scm    # a test case (sentinels stripped)
+#   tests/gx tests/cases/point.mon    # a test case (sentinels stripped)
 #
 # The renderer writes its startup chatter to stdout, so results are read
 # out from between explicit markers rather than by trimming noise.
@@ -20,5 +20,5 @@ else
   filter='sed -n "/^<<<RESULT>>>/,\$p" | tail -n +2'
 fi
 
-"$root/glemax" --batch --eval "(load \"$root/tests/prelude.scm\")" \
+"$root/glemax" --batch --eval "(load \"$root/tests/prelude.mon\")" \
   --eval "$body" 2>/dev/null | eval "$filter"

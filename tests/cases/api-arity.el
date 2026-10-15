@@ -1,4 +1,4 @@
-;;; Builtin arities.  Mirrors cases/api-arity.scm.
+;;; Builtin arities.  Mirrors cases/api-arity.mon.
 
 ;; goto-char is deliberately absent: with no argument it falls through to
 ;; read-from-minibuffer, which blocks under --batch.

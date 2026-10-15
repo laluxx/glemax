@@ -1,0 +1,506 @@
+(define diredfl-compressed-extensions
+  '(".tar" ".taz" ".tgz" ".arj" ".lzh" ".lzma" ".xz" ".zip" ".z" ".Z" ".gz" ".bz2")
+  "Compressed filename suffixes highlighted by Diredfl.")
+
+(define diredfl-ignore-compressed-flag t
+  "Whether compressed filenames use the ignored-file face.")
+
+(define diredfl--enabled f)
+(define diredfl-global-mode--enabled f)
+(make-variable-buffer-local 'diredfl--enabled)
+
+(define diredfl--faces
+  '(diredfl-autofile-name diredfl-compressed-file-name
+    diredfl-compressed-file-suffix diredfl-date-time diredfl-deletion
+    diredfl-deletion-file-name diredfl-dir-heading diredfl-dir-name
+    diredfl-dir-priv diredfl-exec-priv diredfl-executable-tag
+    diredfl-file-name diredfl-file-suffix diredfl-flag-mark
+    diredfl-flag-mark-line diredfl-ignored-file-name diredfl-link-priv
+    diredfl-no-priv diredfl-number diredfl-other-priv diredfl-rare-priv
+    diredfl-read-priv diredfl-symlink diredfl-tagged-autofile-name
+    diredfl-write-priv))
+
+(%defface 'diredfl-autofile-name
+  '((((background dark)) (:background "#111313F03181"))
+    (t (:background "#EEECEC0FCE7E")))
+  "Face used for names of autofile bookmarks in Dired.")
+(define diredfl-autofile-name 'diredfl-autofile-name)
+
+(%defface 'diredfl-compressed-file-name
+  '((((background dark)) (:foreground "Blue")) (t (:foreground "Brown")))
+  "Face used for compressed file names.")
+(define diredfl-compressed-file-name 'diredfl-compressed-file-name)
+
+(%defface 'diredfl-compressed-file-suffix
+  '((((background dark)) (:foreground "Blue")) (t (:foreground "Yellow")))
+  "Face used for compressed file suffixes.")
+(define diredfl-compressed-file-suffix 'diredfl-compressed-file-suffix)
+
+(%defface 'diredfl-date-time
+  '((((background dark)) (:foreground "#74749A9AF7F7"))
+    (t (:foreground "DarkGoldenrod4")))
+  "Face used for date and time fields.")
+(define diredfl-date-time 'diredfl-date-time)
+
+(%defface 'diredfl-deletion
+  '((t (:foreground "Yellow" :background "Red")))
+  "Face used for deletion flags.")
+(define diredfl-deletion 'diredfl-deletion)
+
+(%defface 'diredfl-deletion-file-name
+  '((t (:foreground "Red")))
+  "Face used for names of deletion-flagged files.")
+(define diredfl-deletion-file-name 'diredfl-deletion-file-name)
+
+(%defface 'diredfl-dir-heading
+  '((((background dark)) (:foreground "Yellow" :background "#00003F3F3434"))
+    (t (:foreground "Blue" :background "Pink")))
+  "Face used for directory headings.")
+(define diredfl-dir-heading 'diredfl-dir-heading)
+
+(%defface 'diredfl-dir-name
+  '((((background dark)) (:foreground "#7474FFFFFFFF" :background "#2C2C2C2C2C2C"))
+    (t (:foreground "DarkRed" :background "LightGray")))
+  "Face used for directory names.")
+(define diredfl-dir-name 'diredfl-dir-name)
+
+(%defface 'diredfl-dir-priv
+  '((((background dark)) (:foreground "#7474FFFFFFFF" :background "#2C2C2C2C2C2C"))
+    (t (:foreground "DarkRed" :background "LightGray")))
+  "Face used for the directory permission indicator.")
+(define diredfl-dir-priv 'diredfl-dir-priv)
+
+(%defface 'diredfl-exec-priv
+  '((((background dark)) (:background "#4F4F3B3B2121"))
+    (t (:background "LightSteelBlue")))
+  "Face used for execute permission indicators.")
+(define diredfl-exec-priv 'diredfl-exec-priv)
+
+(%defface 'diredfl-executable-tag
+  '((t (:foreground "Red")))
+  "Face used for executable tags.")
+(define diredfl-executable-tag 'diredfl-executable-tag)
+
+(%defface 'diredfl-file-name
+  '((((background dark)) (:foreground "Yellow")) (t (:foreground "Blue")))
+  "Face used for the base portion of file names.")
+(define diredfl-file-name 'diredfl-file-name)
+
+(%defface 'diredfl-file-suffix
+  '((((background dark)) (:foreground "#7474FFFF7474"))
+    (t (:foreground "DarkMagenta")))
+  "Face used for file suffixes.")
+(define diredfl-file-suffix 'diredfl-file-suffix)
+
+(%defface 'diredfl-flag-mark
+  '((((background dark)) (:foreground "Blue" :background "#7575D4D41D1D"))
+    (t (:foreground "Yellow" :background "Blueviolet")))
+  "Face used for Dired marks and non-deletion flags.")
+(define diredfl-flag-mark 'diredfl-flag-mark)
+
+(%defface 'diredfl-flag-mark-line
+  '((((background dark)) (:background "#787831311414"))
+    (t (:background "Skyblue")))
+  "Face used for marked and flagged Dired lines.")
+(define diredfl-flag-mark-line 'diredfl-flag-mark-line)
+
+(%defface 'diredfl-ignored-file-name
+  '((((background dark)) (:foreground "#C29D6F156F15"))
+    (t (:foreground "#00006DE06DE0")))
+  "Face used for ignored file names.")
+(define diredfl-ignored-file-name 'diredfl-ignored-file-name)
+
+(%defface 'diredfl-link-priv
+  '((((background dark)) (:foreground "#00007373FFFF"))
+    (t (:foreground "DarkOrange")))
+  "Face used for the symbolic-link permission indicator.")
+(define diredfl-link-priv 'diredfl-link-priv)
+
+(%defface 'diredfl-no-priv
+  '((((background dark)) (:background "#2C2C2C2C2C2C"))
+    (t (:background "LightGray")))
+  "Face used for absent permissions.")
+(define diredfl-no-priv 'diredfl-no-priv)
+
+(%defface 'diredfl-number
+  '((((background dark)) (:foreground "#FFFFFFFF7474"))
+    (t (:foreground "DarkBlue")))
+  "Face used for inode, link-count, and size numbers.")
+(define diredfl-number 'diredfl-number)
+
+(%defface 'diredfl-other-priv
+  '((((background dark)) (:background "#111117175555"))
+    (t (:background "PaleGoldenrod")))
+  "Face used for special permission indicators.")
+(define diredfl-other-priv 'diredfl-other-priv)
+
+(%defface 'diredfl-rare-priv
+  '((((background dark)) (:foreground "Green" :background "#FFFF00008080"))
+    (t (:foreground "Magenta" :background "SpringGreen")))
+  "Face used for rare file-type indicators.")
+(define diredfl-rare-priv 'diredfl-rare-priv)
+
+(%defface 'diredfl-read-priv
+  '((((background dark)) (:background "#999932325555"))
+    (t (:background "MediumAquamarine")))
+  "Face used for read permission indicators.")
+(define diredfl-read-priv 'diredfl-read-priv)
+
+(%defface 'diredfl-symlink
+  '((((background dark)) (:foreground "#00007373FFFF"))
+    (t (:foreground "DarkOrange")))
+  "Face used for symbolic link names.")
+(define diredfl-symlink 'diredfl-symlink)
+
+(%defface 'diredfl-tagged-autofile-name
+  '((((background dark)) (:background "#328C0411328C"))
+    (t (:background "#CD73FBEECD73")))
+  "Face used for tagged autofile bookmarks.")
+(define diredfl-tagged-autofile-name 'diredfl-tagged-autofile-name)
+
+(%defface 'diredfl-write-priv
+  '((((background dark)) (:background "#25258F8F2929"))
+    (t (:background "Orchid")))
+  "Face used for write permission indicators.")
+(define diredfl-write-priv 'diredfl-write-priv)
+
+(define (diredfl--face-member? face)
+  (if (memq face diredfl--faces) t f))
+
+(define (diredfl--remove-faces value)
+  "Remove Diredfl faces from VALUE while preserving every other face."
+  (cond
+   [(diredfl--face-member? value) f]
+   [(pair? value)
+    (let* ([left (diredfl--remove-faces (car value))]
+           [right (diredfl--remove-faces (cdr value))])
+      (cond [(not left) right]
+            [(not right) left]
+            [else (cons left right)]))]
+   [else value]))
+
+(define (diredfl--has-face? value face)
+  (or (eq? value face)
+      (and (pair? value)
+           (or (diredfl--has-face? (car value) face)
+               (diredfl--has-face? (cdr value) face)))))
+
+(define (diredfl--add-face start end face)
+  "Add FACE to [START, END), preserving other text-property faces."
+  (let ([pos start])
+    (while (< pos end)
+      (let ([old (get-text-property pos 'face)])
+        (unless (diredfl--has-face? old face)
+          (put-text-property pos (+ pos 1) 'face
+                             (if old (cons face old) face))))
+      (set! pos (+ pos 1)))))
+
+(define (diredfl--clear-range start end)
+  (let ([pos start])
+    (while (< pos end)
+      (let* ([old (get-text-property pos 'face)]
+             [new (diredfl--remove-faces old)])
+        (unless (equal? old new)
+          (put-text-property pos (+ pos 1) 'face new)))
+      (set! pos (+ pos 1)))))
+
+(define (diredfl--clear)
+  "Remove only Diredfl-owned faces from the current buffer."
+  (let ([pos 0] [limit (buffer-size-current)])
+    (while (< pos limit)
+      (let* ([old (get-text-property pos 'face)]
+             [new (diredfl--remove-faces old)])
+        (unless (equal? old new)
+          (put-text-property pos (+ pos 1) 'face new)))
+      (set! pos (+ pos 1)))))
+
+(define (diredfl--enabled-p)
+  (eq? (buffer-local-value 'diredfl--enabled (current-buffer)) t))
+
+(define (diredfl--field-start line field)
+  "Return the beginning of FIELD in LINE, or nil."
+  (dired--skip-fields line field))
+
+(define (diredfl--field-end line start)
+  (let ([at start] [length (string-length line)])
+    (while (and (< at length)
+                (not (char=? (string-ref line at) (Char 32)))
+                (not (char=? (string-ref line at) (Char 9))))
+      (set! at (+ at 1)))
+    at))
+
+(define (diredfl--contains-switch? switches char)
+  (string-contains? switches (String char)))
+
+(define (diredfl--matching-suffix name extensions)
+  (letrec ([find (lambda (items)
+    (if (nil? items)
+        f
+        (if (and (String? (car items))
+                 (> (string-length (car items)) 0)
+                 (string-suffix? (car items) name))
+            (car items)
+            (find (cdr items)))))])
+    (find extensions)))
+
+(define (diredfl--ignored-suffix name)
+  (let* ([omit-symbol
+          (if (variable-bound? 'dired-omit-extensions)
+              'dired-omit-extensions
+              (if (variable-bound? 'completion-ignored-extensions)
+                  'completion-ignored-extensions
+                  f))]
+         [configured (if omit-symbol (variable-ref omit-symbol) '())])
+    (or (diredfl--matching-suffix name configured)
+        (if diredfl-ignore-compressed-flag
+            (diredfl--matching-suffix name diredfl-compressed-extensions)
+            f))))
+
+(define (diredfl--style-permissions line line-start)
+  (let* ([switches (buffer-local-value 'dired-actual-switches (current-buffer))]
+         [extras (+ (if (diredfl--contains-switch? switches (Char 105)) 1 0)
+                    (if (diredfl--contains-switch? switches (Char 115)) 1 0))]
+         [mode-field (+ extras (dired--entry-mark-field-count line))]
+         [mode-start (diredfl--field-start line mode-field)])
+    (when mode-start
+      (let ([mode-end (diredfl--field-end line mode-start)])
+        (when (>= (- mode-end mode-start) 10)
+          (let ([kind (string-ref line mode-start)])
+            (cond
+             [(char=? kind (Char 100))
+              (diredfl--add-face (+ line-start mode-start)
+                                 (+ line-start mode-start 1)
+                                 'diredfl-dir-priv)]
+             [(char=? kind (Char 108))
+              (diredfl--add-face (+ line-start mode-start)
+                                 (+ line-start mode-start 1)
+                                 'diredfl-link-priv)]
+             [(string-contains? "bcsp" (String kind))
+              (diredfl--add-face (+ line-start mode-start)
+                                 (+ line-start mode-start 1)
+                                 'diredfl-rare-priv)])
+            (let ([index 0])
+              (while (< index 9)
+                (let* ([at (+ mode-start index 1)]
+                       [ch (string-ref line at)]
+                       [face
+                        (cond
+                         [(char=? ch (Char 114)) 'diredfl-read-priv]
+                         [(char=? ch (Char 119)) 'diredfl-write-priv]
+                         [(char=? ch (Char 120)) 'diredfl-exec-priv]
+                         [(or (char=? ch (Char 108))
+                              (char=? ch (Char 115))
+                              (char=? ch (Char 83))
+                              (char=? ch (Char 116))
+                              (char=? ch (Char 84))) 'diredfl-other-priv]
+                         [(char=? ch (Char 45)) 'diredfl-no-priv]
+                         [else f])])
+                  (when face
+                    (diredfl--add-face (+ line-start at)
+                                       (+ line-start at 1) face))
+                  (set! index (+ index 1)))))))))))
+
+(define (diredfl--style-row line-start line)
+  "Apply the Diredfl rules to one rendered listing row."
+  (let* ([length (string-length line)]
+         [switches (buffer-local-value 'dired-actual-switches (current-buffer))]
+         [extras (+ (if (diredfl--contains-switch? switches (Char 105)) 1 0)
+                    (if (diredfl--contains-switch? switches (Char 115)) 1 0))]
+         [mark-fields (dired--entry-mark-field-count line)]
+         [name-start (dired--skip-fields line (+ 8 extras mark-fields))])
+    (when (and (> length 1) name-start (< name-start length))
+      (let* ([name-with-tag (substring line name-start)]
+             [arrow (dired--symlink-arrow-position name-with-tag)]
+             [source-end (if arrow arrow (string-length name-with-tag))]
+             [tagged (and (> source-end 0)
+                          (char=? (string-ref name-with-tag (- source-end 1))
+                                  (Char 42)))]
+             [bare-end (if tagged (- source-end 1) source-end)]
+             [basename (substring name-with-tag 0 bare-end)]
+             [full-name-end (+ name-start source-end)]
+             [ignored (diredfl--ignored-suffix basename)]
+             [compressed (diredfl--matching-suffix
+                          basename diredfl-compressed-extensions)]
+             [mode-start (diredfl--field-start line (+ extras mark-fields))]
+             [directory (and mode-start
+                             (char=? (string-ref line mode-start)
+                                     (Char 100)))]
+             [flag (string-ref line 0)])
+        ;; Base filename styling; specific suffixes and type faces overlay it.
+        (diredfl--add-face (+ line-start name-start)
+                           (+ line-start (+ name-start bare-end))
+                           (if (and compressed
+                                    (not diredfl-ignore-compressed-flag))
+                               'diredfl-compressed-file-name
+                               'diredfl-file-name))
+        (when (and ignored (not directory))
+          (diredfl--add-face (+ line-start name-start)
+                             (+ line-start (+ name-start bare-end))
+                             'diredfl-ignored-file-name))
+        (when directory
+          (diredfl--add-face (+ line-start name-start)
+                             (+ line-start (+ name-start bare-end))
+                             'diredfl-dir-name))
+        (when arrow
+          (diredfl--add-face (+ line-start name-start)
+                             (+ line-start (+ name-start arrow))
+                             'diredfl-symlink))
+        (when (and (> bare-end 0) compressed)
+          (diredfl--add-face
+           (+ line-start name-start (- bare-end (string-length compressed)))
+           (+ line-start name-start bare-end)
+           'diredfl-compressed-file-suffix))
+        (when (and (> bare-end 0) (not compressed))
+          (let ([dot (string-rindex basename (Char 46))])
+            (when (and (>= dot 0) (> dot 0)
+                       (not (string-contains? (substring basename dot) "/")))
+              (diredfl--add-face (+ line-start name-start dot)
+                                 (+ line-start name-start bare-end)
+                                 'diredfl-file-suffix))))
+        (when tagged
+          (diredfl--add-face (+ line-start name-start bare-end)
+                             (+ line-start full-name-end)
+                             'diredfl-executable-tag))
+        ;; Numeric and date fields are relative to the optional marker column.
+        (let ([field mark-fields])
+          (while (< field (+ mark-fields extras))
+            (let ([start (diredfl--field-start line field)])
+              (when start
+                (diredfl--add-face (+ line-start start)
+                                   (+ line-start
+                                      (diredfl--field-end line start))
+                                   'diredfl-number)))
+            (set! field (+ field 1))))
+        (let ([field (+ mark-fields extras 1)])
+          (while (<= field (+ mark-fields extras 7))
+            (let ([start (diredfl--field-start line field)])
+              (when start
+                (let ([end (diredfl--field-end line start)])
+                  (cond
+                   [(or (= field (+ mark-fields extras 1))
+                        (= field (+ mark-fields extras 4)))
+                    (diredfl--add-face (+ line-start start)
+                                       (+ line-start end)
+                                       'diredfl-number)]
+                   [(and (>= field (+ mark-fields extras 5))
+                         (<= field (+ mark-fields extras 7)))
+                    (diredfl--add-face (+ line-start start)
+                                       (+ line-start end)
+                                       'diredfl-date-time)]))))
+            (set! field (+ field 1))))
+        (diredfl--style-permissions line line-start)
+        ;; Marks affect the entire row, while D uses separate filename/flag faces.
+        (cond
+         [(char=? flag (Char 68))
+          (diredfl--add-face line-start (+ line-start 1) 'diredfl-deletion)
+          (diredfl--add-face (+ line-start name-start)
+                             (+ line-start length)
+                             'diredfl-deletion-file-name)]
+         [(not (char=? flag (Char 32)))
+          (diredfl--add-face line-start (+ line-start length)
+                             'diredfl-flag-mark-line)
+          (diredfl--add-face line-start (+ line-start 1)
+                             'diredfl-flag-mark)])))))
+
+(define (diredfl-refresh)
+  "Refresh Diredfl's fontification in the current Dired buffer."
+  (when (diredfl--enabled-p)
+    (diredfl--clear)
+    (let ([saved-point (point)])
+      (goto-char 0)
+      (while (< (point) (point-max))
+        (let* ([start (line-beginning-position)]
+               [end (line-end-position)]
+               [line (buffer-substring start end)])
+          (cond
+           [(and (string-prefix? "  " line)
+                 (> (string-length line) 2)
+                 (string-suffix? ":" line))
+            (diredfl--add-face start end 'diredfl-dir-heading)]
+           [(or (string-prefix? "  wildcard" line)
+                (string-prefix? "  (No match)" line))
+            (put-text-property start end 'face 'default)]
+           [(dired--listing-line-p line)
+            (diredfl--style-row start line)])
+          (goto-char (if (< end (point-max)) (+ end 1) end))))
+      (goto-char saved-point))))
+
+(define (diredfl--mark-changed)
+  "Refresh Diredfl's mark styling for the current entry."
+  (when (diredfl--enabled-p)
+    (let* ([start (line-beginning-position)]
+           [end (line-end-position)]
+           [line (buffer-substring start end)])
+      (diredfl--clear-range start end)
+      (diredfl--style-row start line))))
+
+(define (diredfl--after-readin)
+  (diredfl-refresh))
+
+(define diredfl-mode
+  (lambda (. args)
+    "Enable additional Dired fontification in the current buffer.
+With no argument, toggle the mode.  A positive numeric argument enables it;
+zero or a negative argument disables it."
+    (make-local-variable 'diredfl--enabled)
+    (setq diredfl--enabled
+          (if (or (nil? args) (nil? (car args)))
+              (not (diredfl--enabled-p))
+              (and (Number? (car args)) (> (car args) 0))))
+    (if (diredfl--enabled-p)
+        (begin
+          (enable-minor-mode 'diredfl-mode (current-buffer))
+          (diredfl-refresh))
+        (begin
+          (disable-minor-mode 'diredfl-mode (current-buffer))
+          (diredfl--clear)))
+    (diredfl--enabled-p)))
+
+(define (diredfl--dired-mode-hook)
+  (when diredfl-global-mode--enabled
+    (diredfl-mode 1)))
+
+(define (diredfl--visit-buffers enable)
+  (let ([original (current-buffer)])
+    (for-each
+     (lambda (buffer)
+       (when (buffer-live-p buffer)
+         (set-buffer buffer)
+         (when (eq? (buffer-local-value 'major-mode buffer) 'dired-mode)
+           (if enable
+               (diredfl-mode 1)
+               (when (diredfl--enabled-p) (diredfl-mode 0))))))
+     (buffer-list))
+    (set-buffer original)))
+
+(define diredfl-global-mode
+  (lambda (. args)
+    "Enable Diredfl in all current and future Dired buffers.
+With no argument, toggle the mode; a positive argument enables it and zero
+or a negative argument disables it."
+    (setq diredfl-global-mode--enabled
+          (if (or (nil? args) (nil? (car args)))
+              (not diredfl-global-mode--enabled)
+              (and (Number? (car args)) (> (car args) 0))))
+    (if diredfl-global-mode--enabled
+        (begin
+          (add-hook 'dired-mode-hook diredfl--dired-mode-hook)
+          (diredfl--visit-buffers t))
+        (begin
+          (remove-hook 'dired-mode-hook diredfl--dired-mode-hook)
+          (diredfl--visit-buffers f)))
+    diredfl-global-mode--enabled))
+
+(set-procedure-property! diredfl-mode 'interactive-spec "")
+(set-procedure-property! diredfl-global-mode 'interactive-spec "")
+(set-procedure-property! diredfl-mode 'interactive-arguments-as-list t)
+(set-procedure-property! diredfl-global-mode 'interactive-arguments-as-list t)
+(set-procedure-property! diredfl-mode 'documentation
+                         "Toggle additional Dired listing fontification.")
+(register-minor-mode (minor-mode-symbol "diredfl-mode")
+                     (make-minor-mode-info "" f f f f))
+
+(add-hook 'dired-after-readin-hook diredfl--after-readin)
+(add-hook 'dired-after-mark-hook diredfl--mark-changed)
+
+(provide 'diredfl)

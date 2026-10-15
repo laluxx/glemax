@@ -1,5 +1,5 @@
 ;;; Test prelude for the GNU Emacs side of the differential tests.
-;;; Mirrors tests/prelude.scm exactly, in Elisp.
+;;; Mirrors tests/prelude.mon exactly, in Elisp.
 
 (defun norm (v)
   (cond ((eq v t) "true")
@@ -66,7 +66,7 @@
 
 ;; ------------------------------------------------------------------
 ;; Coordinate adapter.  Emacs positions are already 1-based, so on this
-;; side every helper is the identity.  See tests/prelude.scm.
+;; side every helper is the identity.  See tests/prelude.mon.
 ;; ------------------------------------------------------------------
 
 (defvar ebias 0)
@@ -83,6 +83,6 @@
 (defun goto-ec (n) (goto-char n))
 (defun set-mark-ec (n) (set-mark n))
 
-;; Is NAME bound as a function?  Mirrored by presentp in prelude.scm.
+;; Is NAME bound as a function?  Mirrored by presentp in prelude.mon.
 (defun presentp (name)
   (if (fboundp (intern name)) "yes" "no"))

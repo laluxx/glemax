@@ -1,0 +1,87 @@
+
+(define rainbow-delimiters-max-face-count 9
+  "Number of delimiter depth faces before cycling.")
+
+(defface 'rainbow-delimiters-base-face
+  '((t (:inherit default)))
+  "Face inherited by all rainbow delimiter faces.")
+
+(defface 'rainbow-delimiters-base-error-face
+  '((t (:inherit rainbow-delimiters-base-face :foreground "#88090B")))
+  "Face inherited by unmatched delimiter faces.")
+
+(defface 'rainbow-delimiters-unmatched-face
+  '((t (:inherit rainbow-delimiters-base-error-face
+         :foreground "#e84c58" :background "#832729")))
+  "Face used for an unmatched closing delimiter.")
+
+(defface 'rainbow-delimiters-mismatched-face
+  '((t (:inherit rainbow-delimiters-unmatched-face)))
+  "Face used for a closing delimiter of the wrong kind.")
+
+(defface 'rainbow-delimiters-depth-1-face
+  '((t (:inherit rainbow-delimiters-base-face :foreground "#9d81ba")))
+  "Face used for nested delimiter depth 1.")
+
+(defface 'rainbow-delimiters-depth-2-face
+  '((t (:inherit rainbow-delimiters-base-face :foreground "#80bcb6")))
+  "Face used for nested delimiter depth 2.")
+
+(defface 'rainbow-delimiters-depth-3-face
+  '((t (:inherit rainbow-delimiters-base-face :foreground "#c79af4")))
+  "Face used for nested delimiter depth 3.")
+
+(defface 'rainbow-delimiters-depth-4-face
+  '((t (:inherit rainbow-delimiters-base-face :foreground "#807f96")))
+  "Face used for nested delimiter depth 4.")
+
+(defface 'rainbow-delimiters-depth-5-face
+  '((t (:inherit rainbow-delimiters-base-face :foreground "#91b9c7")))
+  "Face used for nested delimiter depth 5.")
+
+(defface 'rainbow-delimiters-depth-6-face
+  '((t (:inherit rainbow-delimiters-base-face :foreground "#687184")))
+  "Face used for nested delimiter depth 6.")
+
+(defface 'rainbow-delimiters-depth-7-face
+  '((t (:inherit rainbow-delimiters-base-face :foreground "#c2b4a1")))
+  "Face used for nested delimiter depth 7.")
+
+(defface 'rainbow-delimiters-depth-8-face
+  '((t (:inherit rainbow-delimiters-base-face :foreground "#845A84")))
+  "Face used for nested delimiter depth 8.")
+
+(defface 'rainbow-delimiters-depth-9-face
+  '((t (:inherit rainbow-delimiters-base-face :foreground "#ef6787")))
+  "Face used for nested delimiter depth 9.")
+
+(define rainbow-delimiters--enabled f)
+(make-variable-buffer-local 'rainbow-delimiters--enabled)
+
+(define (rainbow-delimiters--enabled-flag)
+  "Return whether rainbow highlighting is enabled in the current buffer."
+  (eq? (buffer-local-value 'rainbow-delimiters--enabled (current-buffer)) t))
+
+(define rainbow-delimiters--enabled-p
+  rainbow-delimiters--enabled-flag)
+
+(define rainbow-delimiters-mode
+  (lambda (. args)
+    "Toggle depth-based delimiter highlighting in the current buffer."
+    (make-local-variable 'rainbow-delimiters--enabled)
+    (setq rainbow-delimiters--enabled
+         (if (or (nil? args) (nil? (car args)))
+             (not (rainbow-delimiters--enabled-flag))
+             (> (car args) 0)))
+    (treesit-set-rainbow-delimiters!
+     (rainbow-delimiters--enabled-flag))
+    (when (called-interactively-p)
+      (message "Rainbow-Delimiters mode ~a in current buffer"
+               (if (rainbow-delimiters--enabled-flag) "enabled" "disabled")))
+    t))
+
+(set-procedure-property! rainbow-delimiters-mode
+                         'interactive-arguments-as-list t)
+(set-procedure-property! rainbow-delimiters-mode 'interactive-spec "")
+
+(provide 'rainbow-delimiters)

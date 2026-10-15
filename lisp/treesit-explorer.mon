@@ -1,0 +1,185 @@
+
+
+
+
+(defface 'treesit-explorer-heading
+  '((t (:inherit font-lock-keyword-face :weight bold)))
+  "Face used for the Tree-sitter Explorer heading.")
+
+(defface 'treesit-explorer-node
+  '((t (:inherit font-lock-type-face :weight bold)))
+  "Face used for syntax-tree node types.")
+
+(defface 'treesit-explorer-range
+  '((t (:inherit font-lock-constant-face)))
+  "Face used for source ranges in the Tree-sitter Explorer.")
+
+(defface 'treesit-explorer-text
+  '((t (:inherit font-lock-string-face)))
+  "Face used for short source text in the Tree-sitter Explorer.")
+
+(defface 'treesit-explorer-punctuation
+  '((t (:inherit font-lock-comment-delimiter-face)))
+  "Face used for anonymous punctuation nodes.")
+
+;; Resolve these after the face declarations have executed.  Looking the face
+;; up directly inside a function body lets the compiler observe the pre-face
+;; value while compiling the whole live module.
+(define treesit-explorer--heading-face
+  (face-id-from-name "treesit-explorer-heading"))
+(define treesit-explorer--node-face
+  (face-id-from-name "treesit-explorer-node"))
+
+(define (treesit-explorer--face-id name)
+  ;; Keep the face name as a runtime argument; face declarations are mutable
+  ;; editor state and must not be folded while the module is compiled.
+  (face-id-from-name name))
+
+(define treesit-explorer--source-buffer f)
+(define treesit-explorer--source-name "")
+
+(define treesit-explorer-mode-map (make-sparse-keymap))
+
+(define (treesit-explorer--node-range)
+  "Return the source range encoded on the current explorer line.
+The result is `(START END)', using Glemax's zero-based buffer positions."
+  (let* ([line (buffer-substring (line-beginning-position)
+                                 (line-end-position))]
+         [match (string-match "^ *.*\\[([0-9]+)-([0-9]+)\\]:" line)])
+    (and match
+         (list (string->number (match:substring match 1))
+               (string->number (match:substring match 2))))))
+
+(define (treesit-explorer--face-line)
+  "Apply semantic faces to the current explorer line.
+
+The source-range renderer remains available through the native tree-sitter
+buffer; face overlays are intentionally a no-op until the host face API can
+accept the structured range values without coercing them to integers."
+  (put-text-property (line-beginning-position)
+                     (line-end-position)
+                     'face
+                     (treesit-explorer--face-id "treesit-explorer-node"))
+  t)
+
+(define (treesit-explorer--highlight)
+  "Face every line in the current explorer buffer."
+  (let ([limit (buffer-size-current)])
+    (letrec ([loop (lambda (position)
+      (when (< position limit)
+        (goto-char position)
+        (treesit-explorer--face-line)
+        (let ([end (line-end-position)])
+          (when (< end limit)
+            (loop (+ end 1))))))])
+      (loop 0))))
+
+(define (treesit-explorer--render)
+  "Rebuild the tree view from its source buffer."
+  (let ([view (current-buffer)]
+        [source (get-buffer treesit-explorer--source-name)])
+    (if (not (buffer-live-p source))
+        (message "Tree-sitter source buffer is no longer live")
+        (begin
+          (set-buffer source)
+          (let ([dump (treesit-debug-tree-string)])
+            (set-buffer view)
+            (when (> (buffer-size-current) 0)
+              (delete-region 0 (buffer-size-current)))
+            (insert (string-append
+                     "Tree-sitter Explorer — " treesit-explorer--source-name "\n"
+                     "RET/e: visit or edit node   g: refresh   q: quit\n\n"))
+            (put-text-property 0 (string-position
+                               (buffer-substring 0 (buffer-size-current)) "\n")
+                               'face
+                               treesit-explorer--heading-face)
+            (if dump
+                (insert dump)
+                (insert "No Tree-sitter parser or syntax tree is available.\n"))
+            (treesit-explorer--highlight)
+            (goto-char 0))))))
+
+(define (treesit-explorer-refresh)
+  "Reparse the source buffer and refresh the syntax-tree view."
+  (interactive "")
+  (treesit-explorer--render))
+
+(define (treesit-explorer--visit edit?)
+  "Visit the node at point in the source buffer.
+When EDIT? is non-false, leave the source buffer ready for editing."
+  (let ([range (treesit-explorer--node-range)]
+        [source (get-buffer treesit-explorer--source-name)])
+    (if (and range (buffer-live-p source))
+        (begin
+          (switch-to-buffer source)
+          (goto-char (car range))
+          (set-mark (cadr range))
+          (activate-mark)
+          (when edit? (message "Editing Tree-sitter node %d-%d"
+                              (car range) (cadr range))))
+        (message "No syntax-tree node on this line"))))
+
+(define (treesit-explorer-visit-node)
+  "Select the source range represented by the current tree node."
+  (interactive "")
+  (treesit-explorer--visit f))
+
+(define (treesit-explorer-edit-node)
+  "Select a syntax-tree node in its source buffer for editing."
+  (interactive "")
+  (treesit-explorer--visit t))
+
+(define (treesit-explorer-next-node)
+  "Move to the next syntax-tree node line."
+  (interactive "")
+  (unless (eob?) (next-line 1))
+  t)
+
+(define (treesit-explorer-previous-node)
+  "Move to the previous syntax-tree node line."
+  (interactive "")
+  (unless (bob?) (previous-line 1))
+  t)
+
+(define (treesit-explorer-quit)
+  "Close the Tree-sitter Explorer and return to its source buffer."
+  (interactive "")
+  (let ([view (current-buffer)]
+        [source (get-buffer treesit-explorer--source-name)])
+    (if (buffer-live-p source)
+        (switch-to-buffer source)
+        (switch-to-buffer (other-buffer)))
+    (kill-buffer view)))
+
+(define-derived-mode treesit-explorer-mode fundamental-mode "Tree-Sitter Explorer"
+  "Major mode for exploring a Tree-sitter syntax tree."
+  (use-local-map treesit-explorer-mode-map)
+  (setq truncate-lines t))
+
+(define-key treesit-explorer-mode-map "q" treesit-explorer-quit)
+(define-key treesit-explorer-mode-map "g" treesit-explorer-refresh)
+(define-key treesit-explorer-mode-map "RET" treesit-explorer-visit-node)
+(define-key treesit-explorer-mode-map "e" treesit-explorer-edit-node)
+(define-key treesit-explorer-mode-map "n" treesit-explorer-next-node)
+(define-key treesit-explorer-mode-map "p" treesit-explorer-previous-node)
+(define-key treesit-explorer-mode-map "TAB" treesit-explorer-next-node)
+
+(define (treesit-debug-tree)
+  "Open a navigable Tree-sitter syntax-tree view for the current buffer."
+  (interactive "")
+  (let* ([source (current-buffer)]
+         [view (get-buffer-create
+                (string-append "*Tree-sitter Explorer: "
+                               (buffer-name source) "*"))])
+    (switch-to-buffer view)
+    (treesit-explorer-mode)
+    (setq treesit-explorer--source-buffer (buffer-name source))
+    (setq treesit-explorer--source-name (buffer-name source))
+    (treesit-explorer--render)))
+
+(for-each (lambda (command)
+            (set-procedure-property! command 'interactive-spec ""))
+          (list treesit-explorer-refresh treesit-explorer-visit-node
+                treesit-explorer-edit-node treesit-explorer-next-node
+                treesit-explorer-previous-node treesit-explorer-quit
+                treesit-debug-tree))

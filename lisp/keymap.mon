@@ -1,0 +1,39 @@
+(define (key-strip-modifiers k)
+  (let ([m (string-match "^(A-)?(C-)?(H-)?(M-)?(S-)?(s-)?(.*)$" k)])
+    (if m
+        (match:substring m 7)
+        k)))
+
+(define (key-valid-single? k)
+  (or
+   (and (= (string-length k) 1)
+        (let ([c (string-ref k 0)])
+          (and (>= c (Char 32))
+               (not (and (<= 127 c) (<= c 255))))))
+   (and (string-prefix? "<" k)
+        (string-suffix? ">" k)
+        (let ([inner (substring k 1 (- (string-length k) 1))])
+          (and (> (string-length inner) 0)
+               (not (nil? (string-match "^[-_A-Za-z0-9]+$" inner))))))
+   (not (nil? (member k '("NUL" "RET" "TAB" "LFD" "ESC" "SPC" "DEL"))))))
+
+(define (key-valid? keys)
+  (letrec ([all-valid? (lambda (parts)
+             (if (nil? parts)
+                 t
+                 (let* ([key (car parts)]
+                        [stripped (key-strip-modifiers key)])
+                   (and (> (string-length key) 0)
+                        (> (string-length stripped) 0)
+                        (nil? (string-match "^[ACHMSs]-" stripped))
+                        (key-valid-single? stripped)
+                        (all-valid? (cdr parts))))))])
+    (and (String? keys)
+         (> (string-length keys) 0)
+         (not (string-prefix? " " keys))
+         (not (string-suffix? " " keys))
+         (all-valid? (string-split keys (Char 32))))))
+
+(define (keymap-bindings map)
+  "Return MAP's bindings as (KEY COMMAND DESCRIPTION) records."
+  (%keymap-bindings map))

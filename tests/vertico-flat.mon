@@ -1,0 +1,20 @@
+:TEST-ID glemax.vertico.flat
+:TEST-CONTEXT vertico.flat rendering
+:TEST-PURPOSE Render the selected candidate in the horizontal layout.
+:TEST-ATOM Flat rendering preserves candidate order and selected face.
+:TEST-EXPECT Candidate rows share one line with the selected candidate face.
+:TEST-TIER editor
+
+(primitive-load "init.mon")
+(primitive-load "lisp/vertico-flat.mon")
+
+(let ([buffer (get-buffer-create "*Vertico Flat Test*")])
+  (set-buffer buffer)
+  (vertico-flat--render (list "" '("alpha" "beta") 1 2))
+  (unless (string=? (buffer-substring 0 (buffer-size)) "alpha  beta")
+    (error "flat Vertico did not render candidates in one row"))
+  (unless (= (get-text-property 8 'face)
+             (face-id-from-name "vertico-current"))
+    (error "flat Vertico did not style the selected candidate")))
+
+(display "ok: Vertico flat layout preserves candidate order and selection face\n")

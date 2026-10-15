@@ -1,0 +1,45 @@
+:TEST-ID tests.lisp-macro-compat
+:TEST-CONTEXT monad.context.elisp.macros
+:TEST-PURPOSE Check Elisp spelling macros lower to Monad semantics.
+:TEST-ATOM elisp-equality-aliases
+:TEST-EXPECT all macro assertions pass
+:TEST-TIER regression
+
+(defvar lisp-macro-compat-value (+ 20 22)
+  "Value used to test Emacs Lisp variable definitions.")
+
+(unless (= lisp-macro-compat-value 42)
+  (error "defvar did not define its variable"))
+(unless (and (String? (variable-documentation 'lisp-macro-compat-value))
+             (string=? (variable-documentation 'lisp-macro-compat-value)
+                       "Value used to test Emacs Lisp variable definitions."))
+  (error "defvar did not install variable documentation"))
+(defvar lisp-macro-compat-no-doc 5)
+(unless (= lisp-macro-compat-no-doc 5)
+  (error "defvar without a docstring did not define its variable"))
+(unless (and (eq 'lisp-macro-compat-symbol 'lisp-macro-compat-symbol)
+             (equal (list 1 2 3) (list 1 2 3)))
+  (error "eq/equal did not lower to Monad's native predicates"))
+
+(define lisp-macro-compat-side-effect 0)
+(defun lisp-macro-compat-add (left right)
+  "Add LEFT and RIGHT after recording a body side effect."
+  (set! lisp-macro-compat-side-effect 1)
+  (+ left right))
+(unless (and (= (lisp-macro-compat-add 20 22) 42)
+             (= lisp-macro-compat-side-effect 1))
+  (error "defun did not preserve argument or body semantics"))
+
+(define lisp-macro-compat-progn-state 0)
+(define lisp-macro-compat-progn-result
+  (progn
+    (set! lisp-macro-compat-progn-state
+          (+ lisp-macro-compat-progn-state 1))
+    (set! lisp-macro-compat-progn-state
+          (+ lisp-macro-compat-progn-state 1))
+    lisp-macro-compat-progn-state))
+(unless (and (= lisp-macro-compat-progn-state 2)
+             (= lisp-macro-compat-progn-result 2))
+  (error "progn did not sequence forms and return the final value"))
+
+(display "ok: Emacs Lisp defun, defvar, and progn macros\n")

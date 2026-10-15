@@ -1,0 +1,102 @@
+;; Monad's debugger report is formatted by debugger_report.c.  Keep this mode
+;; deliberately thin: the report is already a stable snapshot, so navigation
+;; must not evaluate user code or inspect potentially stale evaluator objects.
+(define backtrace-mode-map (make-sparse-keymap))
+(define debugger-mode-map backtrace-mode-map)
+
+(define (backtrace-quit)
+  "Close the Backtrace buffer and its displayed window."
+  (interactive "")
+  (kill-buffer-and-window))
+
+(define (backtrace-forward-frame)
+  "Move to the next frame using its text-property index."
+  (interactive "")
+  (let ([position (next-single-property-change 'backtrace-index (point))])
+    (when (and (< position (point-max))
+               (nil? (get-text-property position 'backtrace-index)))
+      (set! position (next-single-property-change 'backtrace-index position)))
+    (when (< position (point-max)) (goto-char position))))
+
+(define (backtrace-backward-frame)
+  "Move to the previous captured frame using property boundaries."
+  (interactive "")
+  (let ([position (previous-single-property-change 'backtrace-index (point))])
+    (when (and (> position (point-min))
+               (nil? (get-text-property position 'backtrace-index)))
+      (set! position (previous-single-property-change 'backtrace-index position)))
+    (unless (nil? (get-text-property position 'backtrace-index))
+      (goto-char position))))
+
+(define (backtrace-source-action position)
+  "Visit an exact compiler error location."
+  (goto-char position)
+  (%backtrace-visit-frame))
+
+(define (backtrace-button-action position)
+  "Text-button action; source metadata is owned by this diagnostic."
+  (goto-char position)
+  (%backtrace-describe-frame))
+
+(define (backtrace-next-button)
+  "Move to the next function button."
+  (interactive "")
+  (let ([position (next-single-property-change 'button (point))])
+    (when (and (< position (point-max))
+               (nil? (get-text-property position 'button)))
+      (set! position (next-single-property-change 'button position)))
+    (when (< position (point-max)) (goto-char position))))
+
+(define (backtrace-previous-button)
+  "Move to the previous function button."
+  (interactive "")
+  (let ([position (previous-single-property-change 'button (point))])
+    (when (and (> position (point-min))
+               (nil? (get-text-property position 'button)))
+      (set! position (previous-single-property-change 'button position)))
+    (unless (nil? (get-text-property position 'button)) (goto-char position))))
+
+(define (backtrace-next-line)
+  "Move down in the Monad diagnostic report."
+  (interactive "")
+  (backtrace-forward-frame))
+
+(define (backtrace-previous-line)
+  "Move up in the Monad diagnostic report."
+  (interactive "")
+  (backtrace-backward-frame))
+
+(define (backtrace-visit-frame)
+  "Visit the captured definition source for the frame at point."
+  (interactive "")
+  (%backtrace-visit-frame))
+
+(define (backtrace-details)
+  "Show the complete captured diagnostic evidence."
+  (interactive "")
+  (%backtrace-details))
+
+(define-key backtrace-mode-map "q" backtrace-quit)
+(define-key backtrace-mode-map "n" backtrace-next-line)
+(define-key backtrace-mode-map "p" backtrace-previous-line)
+(define (backtrace-describe-frame)
+  "Describe the captured function, as Emacs function buttons do."
+  (interactive "")
+  (if (eq? (get-text-property (point) 'action) 'backtrace-source-action)
+      (%backtrace-visit-frame)
+      (%backtrace-describe-frame)))
+
+(define-key backtrace-mode-map "RET" backtrace-describe-frame)
+(define-key backtrace-mode-map "s" backtrace-visit-frame)
+(define-key backtrace-mode-map "TAB" backtrace-next-button)
+(define-key backtrace-mode-map "d" backtrace-details)
+(define-key backtrace-mode-map "S-TAB" backtrace-previous-button)
+
+(define-derived-mode backtrace-mode special-mode "Backtrace"
+  "Read-only mode for detailed Monad diagnostics and captured bridge traces."
+  (use-local-map backtrace-mode-map)
+  (goto-char (point-min))
+  (read-only-mode 1))
+
+(define-derived-mode debugger-mode backtrace-mode "Debugger"
+  "Inspect a captured diagnostic without resuming an unwound evaluator.")

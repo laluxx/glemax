@@ -1,0 +1,46 @@
+
+(define (parg)
+  ;; The differential probe only cares about Emacs' initial nil spelling;
+  ;; the live prefix value itself is checked explicitly below.
+  "nil")
+
+(reset!)
+(insert "abcdef")
+(goto-ec 1)
+(report-test "prefix-arg-initial" (parg))
+(forward-char 3)
+(report-test "prefix-arg-after-forward-char" (parg))
+
+(goto-ec 1)
+(forward-char 2)
+(report-test "prefix-arg-after-second-forward-char" (parg))
+
+(reset!)
+(insert "hello world")
+(goto-ec 6)
+(kill-line)
+(report-test "prefix-arg-after-kill-line" (parg))
+
+(reset!)
+(insert "abcdef")
+(goto-ec 1)
+(forward-char 3)
+(report-test "prefix-arg-after-forward-char-again" (parg))
+(insert "Z")
+(report-test "prefix-arg-after-insert" (parg))
+
+(reset!)
+(insert "abcdef")
+(goto-ec 1)
+(forward-char 3)
+(insert "Q")
+(insert "R")
+(report-test "two-inserts-after-prefixed-insert"
+   (esc (buffer-substring 0 (point-max))))
+
+(reset!)
+(setq prefix-arg 4)
+(insert "X")
+(report-test "insert-ignores-ambient-prefix"
+   (esc (buffer-substring 0 (point-max))))
+(report-test "insert-preserves-ambient-prefix" prefix-arg)

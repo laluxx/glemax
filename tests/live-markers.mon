@@ -1,0 +1,36 @@
+:TEST-ID glemax.editor.live-markers
+:TEST-CONTEXT emacs.test.src.marker-tests
+:TEST-PURPOSE Exercise named live markers through edits, jumps, deletion, and buffer switching.
+:TEST-ATOM Live-marker state follows edits and is isolated to its owning buffer.
+:TEST-EXPECT batch assertions pass
+:TEST-TIER regression
+
+(primitive-load "init.mon")
+(set-buffer (get-buffer-create "*live-marker-test*"))
+(insert "alpha\nbeta\ngamma")
+(goto-char 6)
+(live-marker--set "anchor")
+(define anchor-marker
+  (assq-ref (buffer-local-value 'live-marker--entries (current-buffer))
+            'anchor))
+(set-marker-insertion-type anchor-marker True)
+(define original-position (marker-position anchor-marker))
+(goto-char original-position)
+(insert "prefix")
+(unless (= (marker-position anchor-marker) (+ original-position 6))
+  (error "live marker did not follow insertion at its position"))
+(delete-region original-position (+ original-position 6))
+(unless (= (marker-position anchor-marker) original-position)
+  (error "live marker did not follow deletion"))
+(live-marker--jump "anchor")
+(unless (string=? (buffer-substring (point) (+ (point) 4)) "beta")
+  (error "jump did not move point to the live marker"))
+(define other-buffer (get-buffer-create "*live-marker-other*"))
+(set-buffer other-buffer)
+(unless (nil? (live-marker-list))
+  (error "live markers leaked into another buffer"))
+(set-buffer (get-buffer "*live-marker-test*"))
+(live-marker--delete "anchor")
+(unless (nil? (live-marker-list))
+  (error "deleting a live marker left it in the buffer registry"))
+(display "ok: named live markers follow edits and remain buffer-local\n")

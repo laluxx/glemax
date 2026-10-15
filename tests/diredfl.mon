@@ -1,0 +1,224 @@
+(define (diredfl-test-face-member target-face value)
+  (cond
+   [(eq? target-face value) t]
+   [(pair? value)
+    (or (diredfl-test-face-member target-face (car value))
+        (diredfl-test-face-member target-face (cdr value)))]
+   [else f]))
+
+(define (diredfl-test-has-face? position target-face)
+  (diredfl-test-face-member target-face
+                            (get-text-property position 'face)))
+
+(define (diredfl-test-require condition description)
+  (unless condition
+    (begin (display description) (error "Diredfl assertion failed"))))
+
+(define (diredfl-test-name-position)
+  (let* ([line-start (line-beginning-position)]
+         [line (buffer-substring line-start (line-end-position))])
+    (+ line-start
+       (dired--skip-fields
+        line (+ 8 (dired--entry-mark-field-count line)
+                (dired--listing-extra-field-count))))))
+
+(define (diredfl-test-file-face path face offset)
+  (diredfl-test-require (dired-goto-file path)
+                        "Dired could not locate a fixture file")
+  (diredfl-test-require
+   (diredfl-test-has-face? (+ (diredfl-test-name-position) offset) face)
+   "Diredfl did not apply the expected filename face"))
+
+(define dired-omit-extensions '())
+
+(for-each
+ (lambda (face)
+   (diredfl-test-require
+    (> (face-id-from-name (symbol->string face)) 0)
+    "A Diredfl face was not registered"))
+ diredfl--faces)
+(diredfl-test-require
+ (equal? (face-attribute 'diredfl-file-name :foreground) "#ffff00")
+ "Diredfl face declarations did not install their foreground attributes")
+
+(let* ([directory diredfl-test-directory]
+       [root (dired directory)]
+       [dir (buffer-local-value 'dired-directory root)]
+       [ordinary (string-append dir "readable.el")]
+       [archive (string-append dir "archive.zip")]
+       [executable (string-append dir "run")]
+       [link (string-append dir "linked")]
+       [jump-buffer f]
+       [archive-base-face
+        (begin
+          (dired-goto-file archive)
+          (let ([start (diredfl-test-name-position)])
+            (put-text-property start (+ start (string-length "archive.zip"))
+                               'face 'dired-file-name)
+            (get-text-property start 'face)))])
+  (find-file ordinary)
+  (dired-jump)
+  (setq jump-buffer (current-buffer))
+  (diredfl-test-require
+   (and (eq? (buffer-local-value 'major-mode jump-buffer) 'dired-mode)
+        (equal? (buffer-local-value 'dired-directory
+                                    jump-buffer)
+                dir))
+   "Dired jump did not select the visited file's directory listing")
+  (call-interactively diredfl-mode)
+  (diredfl-test-file-face ordinary 'diredfl-file-name 0)
+  (diredfl-test-require
+   (= (face-id-at-position (diredfl-test-name-position))
+      (face-id-from-name 'diredfl-file-name))
+   "Diredfl did not style the Dired-jump listing")
+  (call-interactively diredfl-mode)
+  (set-buffer root)
+  (call-interactively diredfl-mode)
+  (diredfl-test-require
+   (buffer-local-value 'diredfl--enabled root)
+   "Interactive Diredfl command did not enable the mode")
+  (diredfl-test-file-face ordinary 'diredfl-file-name 0)
+  (diredfl-test-require
+   (= (face-id-at-position (diredfl-test-name-position))
+      (face-id-from-name 'diredfl-file-name))
+   "Interactive Diredfl enable did not render the effective filename face")
+  (call-interactively diredfl-mode)
+  (diredfl-test-require
+   (not (buffer-local-value 'diredfl--enabled root))
+   "Interactive Diredfl command did not toggle the mode off")
+
+  (diredfl-mode 1)
+  (diredfl-test-require
+   (memq 'diredfl-mode (active-minor-modes-list root))
+   "Diredfl mode is missing from the active minor-mode list")
+
+  (diredfl-test-file-face ordinary 'diredfl-file-name 0)
+  (diredfl-test-require
+   (= (face-id-at-position (diredfl-test-name-position))
+      (face-id-from-name 'diredfl-file-name))
+   "Diredfl filename face is not the effective rendered face")
+  (diredfl-test-file-face ordinary 'diredfl-file-suffix 8)
+  (dired-goto-file ordinary)
+  (let* ([line-start (line-beginning-position)]
+         [line (buffer-substring line-start (line-end-position))]
+         [mode (dired--skip-fields line 0)]
+         [links (dired--skip-fields line 1)]
+         [size (dired--skip-fields line 4)]
+         [date (dired--skip-fields line 5)])
+    (diredfl-test-require (= (char-after line-start) (Char 32))
+                          "Dired mark column is missing")
+    (diredfl-test-require
+     (diredfl-test-has-face? (+ line-start mode 1) 'diredfl-read-priv)
+     "Diredfl read permission face is missing")
+    (diredfl-test-require
+     (diredfl-test-has-face? (+ line-start links) 'diredfl-number)
+     "Diredfl link-count number face is missing")
+    (diredfl-test-require
+     (diredfl-test-has-face? (+ line-start size) 'diredfl-number)
+     "Diredfl file-size number face is missing")
+    (diredfl-test-require
+     (diredfl-test-has-face? (+ line-start date) 'diredfl-date-time)
+     "Diredfl date/time face is missing"))
+
+  (diredfl-test-file-face archive 'diredfl-ignored-file-name 0)
+  (diredfl-test-file-face archive 'diredfl-compressed-file-suffix 7)
+  (setq diredfl-ignore-compressed-flag f)
+  (diredfl-refresh)
+  (diredfl-test-file-face archive 'diredfl-compressed-file-name 0)
+  (diredfl-test-require
+   (not (diredfl-test-has-face? (diredfl-test-name-position)
+                                'diredfl-ignored-file-name))
+   "Compressed ignore option did not switch to the compressed-name face")
+  (setq diredfl-ignore-compressed-flag t)
+  (setq dired-omit-extensions '(".el"))
+  (diredfl-refresh)
+  (diredfl-test-file-face ordinary 'diredfl-ignored-file-name 0)
+  (setq dired-omit-extensions '())
+  (diredfl-refresh)
+  (diredfl-test-file-face executable 'diredfl-executable-tag 3)
+  (diredfl-test-file-face link 'diredfl-symlink 0)
+
+  (dired-goto-file ordinary)
+  (dired-mark)
+  (dired-goto-file ordinary)
+  (diredfl-test-require
+   (diredfl-test-has-face? (line-beginning-position) 'diredfl-flag-mark)
+   "Diredfl mark-character face is missing")
+  (diredfl-test-require
+   (diredfl-test-has-face? (+ (line-beginning-position) 2)
+                           'diredfl-flag-mark-line)
+   "Diredfl marked-line face is missing")
+  (diredfl-test-require
+   (diredfl-test-has-face? (diredfl-test-name-position) 'diredfl-file-name)
+   "Diredfl mark styling erased the filename face")
+
+  (dired-goto-file archive)
+  (dired-flag-file-deletion)
+  (dired-goto-file archive)
+  (diredfl-test-require
+   (diredfl-test-has-face? (line-beginning-position) 'diredfl-deletion)
+   "Diredfl deletion-flag face is missing")
+  (diredfl-test-require
+   (diredfl-test-has-face? (diredfl-test-name-position)
+                           'diredfl-deletion-file-name)
+   "Diredfl deletion-filename face is missing")
+
+  (diredfl-mode 0)
+  (diredfl-test-require
+   (not (memq 'diredfl-mode (active-minor-modes-list root)))
+   "Disabling Diredfl left its minor-mode state enabled")
+  (dired-goto-file archive)
+  (diredfl-test-require
+   (not (diredfl-test-has-face? (diredfl-test-name-position)
+                                'diredfl-file-name))
+   "Disabling Diredfl left its filename faces behind")
+  (diredfl-test-require
+   (equal? (get-text-property (diredfl-test-name-position) 'face)
+           archive-base-face)
+   "Disabling Diredfl changed the pre-existing Dired face property")
+
+  (setq dired-listing-switches "-aliF")
+  (let ([inode-file (string-append dir "subdir/nested.txt")])
+    (dired (string-append dir "subdir"))
+    (diredfl-mode 1)
+    (diredfl-test-require (dired-goto-file inode-file)
+                          "Dired could not locate a file with an inode column")
+    (let* ([line-start (line-beginning-position)]
+           [line (buffer-substring line-start (line-end-position))])
+      (diredfl-test-require
+       (diredfl-test-has-face? (+ line-start (dired--skip-fields line 0))
+                               'diredfl-number)
+       "Diredfl inode number face is missing"))
+    (diredfl-test-require
+     (diredfl-test-has-face? (diredfl-test-name-position)
+                             'diredfl-file-name)
+     "Diredfl failed to find filename after inode metadata")
+    (diredfl-mode 0))
+  (setq dired-listing-switches "-alF")
+
+  (diredfl-global-mode 1)
+  (let* ([first (current-buffer)]
+         [second (dired (string-append dir "future"))])
+    (diredfl-test-require
+     (buffer-local-value 'diredfl--enabled first)
+     "Diredfl global mode missed an existing Dired buffer")
+    (diredfl-test-require
+     (buffer-local-value 'diredfl--enabled second)
+     "Diredfl global mode missed a newly opened Dired buffer")
+    (diredfl-global-mode 0)
+    (diredfl-test-require
+     (not (buffer-local-value 'diredfl--enabled first))
+     "Diredfl global mode did not disable an existing Dired buffer")
+    (diredfl-test-require
+     (not (buffer-local-value 'diredfl--enabled second))
+     "Diredfl global mode did not disable the latest Dired buffer")))
+
+(call-interactively diredfl-global-mode)
+(diredfl-test-require diredfl-global-mode--enabled
+                      "Interactive Diredfl global mode did not enable")
+(call-interactively diredfl-global-mode)
+(diredfl-test-require
+ (not diredfl-global-mode--enabled)
+ "Interactive Diredfl global mode did not disable")
+
+(display "ok: Diredfl faces, suffix rules, permissions, flags, and global mode\n")

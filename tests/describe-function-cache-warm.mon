@@ -1,0 +1,4 @@
+(describe-function)
+(describe-function)
+(unless (= (function-completion-cache-builds) 1)
+  (error "repeated C-h f should reuse its function candidate cache"))

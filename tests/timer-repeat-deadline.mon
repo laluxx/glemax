@@ -1,0 +1,29 @@
+(primitive-load "init.mon")
+(setq timer-list '())
+(define timer-repeat-fired 0)
+(run-at-time 0 t
+  (lambda () (setq timer-repeat-fired (+ timer-repeat-fired 1))))
+(define timer-repeat-before (timer-next-run (car (list-timers))))
+(timer-event-handler)
+(unless (and (= timer-repeat-fired 1)
+             (not (= (timer-next-run (car (list-timers)))
+                     timer-repeat-before)))
+  (error "repeating timer did not advance its deadline after firing"))
+
+(setq timer-list '())
+(setq timer-repeat-fired 0)
+(run-at-time 1 t
+  (lambda () (setq timer-repeat-fired (+ timer-repeat-fired 1))))
+(run-at-time 1 t
+  (lambda () (setq timer-repeat-fired (+ timer-repeat-fired 1))))
+(define timer-repeat-before-list (list-timers))
+(define timer-repeat-first-id (timer-id (car timer-repeat-before-list)))
+(define timer-repeat-second-id (timer-id (car (cdr timer-repeat-before-list))))
+(timer-event-handler)
+(define timer-repeat-after-list (list-timers))
+(unless (and (= timer-repeat-fired 0)
+             (= timer-repeat-first-id (timer-id (car timer-repeat-after-list)))
+             (= timer-repeat-second-id
+                (timer-id (car (cdr timer-repeat-after-list)))))
+  (error "future repeating timers changed order or fired early"))
+(display "ok: repeating timer advances deadlines without rewriting idle state\n")

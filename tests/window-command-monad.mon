@@ -1,0 +1,11 @@
+(define dispatched
+  (catch True
+    (lambda ()
+      (keychord-process-key "C-x 2")
+      True)
+    (lambda (key arguments) False)))
+
+(unless dispatched
+  (error "C-x 2 dispatch failed through the native Monad command ABI"))
+
+(display "ok: C-x 2 dispatches through the native Monad command ABI\n")

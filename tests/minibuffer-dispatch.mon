@@ -1,0 +1,13 @@
+;; Optional-argument C commands must retain their zero-argument interactive
+;; entry through Monad publication.
+(unless (and (commandp minibuffer-next-completion)
+             (commandp minibuffer-previous-completion)
+             (commandp previous-history-element)
+             (commandp next-history-element))
+  (error "minibuffer navigation primitives are not canonical commands"))
+(use-local-map minibuffer-mode-map)
+(keychord-process-key "C-n")
+(keychord-process-key "C-p")
+(keychord-process-key "M-p")
+(keychord-process-key "M-n")
+(display "ok: optional minibuffer commands dispatch with zero arguments\n")

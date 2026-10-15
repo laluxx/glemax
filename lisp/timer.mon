@@ -1,0 +1,184 @@
+
+
+
+
+
+(define timer-list '() "List of all active timers.")
+
+;; Monad cons cells are persistent values, so a timer's deadline cannot be
+;; updated by mutating its list record.  Keep the public timer object stable
+;; (cancel-timer receives this exact object) and put only the mutable
+;; scheduling field in the host-backed identity table.
+(define timer-deadlines (make-hash-table))
+(define timer-next-id 0)
+
+(define (timer-current-time)
+  "Return the current time in fractional seconds.
+
+`current-time' has one-second resolution in the host runtime, which is too coarse for
+Emacs-compatible idle timers such as `show-paren-delay'."
+  (monotonic-time))
+
+(define timer-last-activity (timer-current-time))
+
+(define (timer-note-activity)
+  "Record user activity for idle timers."
+  (timer-note-activity-native)
+  (setq timer-last-activity (timer-current-time)))
+
+(define (make-timer function interval repeat? idle?)
+  "Create a new timer object.
+FUNCTION is the procedure to call.
+INTERVAL is the time in seconds.
+REPEAT? determines if the timer should repeat."
+  (set! timer-next-id (+ timer-next-id 1))
+  (let ([timer (list function
+                     interval
+                     (+ (timer-current-time) (+ 0.0 interval))
+                     repeat?
+                     idle?
+                     timer-next-id)])
+    (hash-set! timer-deadlines timer-next-id (caddr timer))
+    timer))
+
+(define (timer-id timer)
+  (car (cdr (cdr (cdr (cdr (cdr timer)))))))
+
+(define (timer-function timer)
+  "Get the function from a timer."
+  (car timer))
+
+(define (timer-interval timer)
+  "Get the interval from a timer."
+  (cadr timer))
+
+(define (timer-next-run timer)
+  "Get the next run time from a timer."
+  (hash-ref timer-deadlines (timer-id timer) (caddr timer)))
+
+(define (timer-repeat? timer)
+  "Check if timer should repeat."
+  (cadddr timer))
+
+(define (timer-set-next-run! timer time)
+  "Set the next run time for a timer."
+  ;; Timer records are immutable Lisp lists in the live image.  The event
+  ;; loop keeps their identity stable and updates the host-backed deadline.
+  (hash-set! timer-deadlines (timer-id timer) time)
+  time)
+
+(define (run-at-time secs repeat function)
+  "Run FUNCTION after SECS seconds.
+If REPEAT is a number, repeat the timer every REPEAT seconds.
+If REPEAT is f, run only once.
+Returns the timer object."
+  (let* ([interval (if (Number? repeat) repeat secs)]
+         [repeat? (and repeat t)]
+         [timer (make-timer function interval repeat? f)])
+    (setq timer-list (cons timer timer-list))
+    timer))
+
+(define (run-with-timer secs repeat function)
+  "Run FUNCTION after SECS seconds, repeating every REPEAT seconds if non-nil.
+This is an alias for `run-at-time'."
+  (run-at-time secs repeat function))
+
+(define (run-with-idle-timer secs repeat function)
+  "Run FUNCTION after SECS seconds of idle time.
+If REPEAT is non-nil, repeat each time Glemax is idle for SECS seconds."
+  ;; Keep fractional delays as Float values even when the call-site source
+  ;; arrives through an untyped live-image cell.
+  (let ([timer (make-timer function secs (and repeat t) t)])
+    (setq timer-list (cons timer timer-list))
+    timer))
+
+(define (timer-idle? timer)
+  "Return non-nil if TIMER waits for user inactivity."
+  (car (cdr (cdr (cdr (cdr timer))))))
+
+(define (timer-remove timer)
+  "Remove TIMER from `timer-list' by its stable identity."
+  (let ([id (timer-id timer)])
+    (letrec ([remove (lambda (timers)
+      (if (nil? timers)
+          '()
+          (if (= (timer-id (car timers)) id)
+              (remove (cdr timers))
+              (cons (car timers) (remove (cdr timers))))))])
+      (setq timer-list (remove timer-list)))))
+
+(define (cancel-timer timer)
+  "Cancel TIMER, preventing it from running."
+  ;; Crossing a host value cell preserves the record's stable ID but may
+  ;; snapshot its persistent list.  Cancellation follows timer identity,
+  ;; independent of a particular list allocation or identical contents.
+  (timer-remove timer)
+  t)
+
+(define (cancel-function-timers function)
+  "Cancel all timers that would run FUNCTION."
+  (setq timer-list
+        (filter (lambda (timer)
+                  (not (eq? (timer-function timer) function)))
+                timer-list)))
+
+(define (timer-active? timer)
+  "Return t if TIMER is active (scheduled to run)."
+  (let ([id (timer-id timer)])
+    (letrec ([find (lambda (timers)
+      (if (nil? timers)
+          f
+          (if (= (timer-id (car timers)) id)
+              t
+              (find (cdr timers)))))])
+      (find timer-list))))
+
+(define (timer-event-handler)
+  "Process pending timers. Called periodically by the C event loop.
+Timers use fractional seconds, so callers should invoke this once per editor
+tick when subsecond timers are needed."
+  (let ([now (timer-current-time)]
+        [pending timer-list])
+    (letrec ([loop (lambda (timers)
+      (if (nil? timers)
+          timer-list
+          (let ([timer (car timers)])
+            (if (and (timer-active? timer)
+                     (>= now (timer-next-run timer))
+                     (or (not (timer-idle? timer))
+                         (>= now (+ (timer-last-activity-time)
+                                    (timer-interval timer)))))
+                (begin
+                  ;; Change scheduling state before invoking user code.  A
+                  ;; callback may enter the event loop again; it must not see
+                  ;; this repeating timer as due, and one-shot timers must
+                  ;; already be absent from the live list.
+                  (if (timer-repeat? timer)
+                      (timer-set-next-run! timer
+                                           (+ now (timer-interval timer)))
+                      (timer-remove timer))
+                  (let ([callback (timer-function timer)])
+                    (callback))
+                  (loop (cdr timers)))
+                (loop (cdr timers))))))])
+      (loop pending))))
+
+(define (list-timers)
+  "Return a list of all active timers."
+  timer-list)
+
+(define (run-with-timer-check interval function)
+  "Run FUNCTION every INTERVAL seconds, but only if it returns t.
+Stops the timer if FUNCTION returns f."
+  (let ([timer f])
+    (setq timer
+          (run-at-time interval interval
+                       (lambda ()
+                         (unless (let ([callback (timer-function timer)])
+                                   (callback))
+                           (cancel-timer timer)))))))
+
+(define (run-at-time-with-delay secs delay repeat function)
+  "Run FUNCTION after SECS+DELAY seconds, then repeat every REPEAT seconds.
+Useful for scheduling a timer that starts later."
+  (run-at-time (+ secs delay) repeat function))

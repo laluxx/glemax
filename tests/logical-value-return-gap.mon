@@ -1,0 +1,8 @@
+;; Expected Scheme-shaped contract; deliberately remains a failing gap until
+;; return-type inference supports the selected operand rather than Bool only.
+(display "or:")
+(write (or f 42))
+(display "\n")
+(display "and:")
+(write (and t 42))
+(display "\n")

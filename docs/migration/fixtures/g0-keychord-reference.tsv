@@ -1,0 +1,4 @@
+keychord-C-a-handled => true
+keychord-a-handled => true
+keychord-point-after-insert => 1
+keychord-buffer-content => "a"

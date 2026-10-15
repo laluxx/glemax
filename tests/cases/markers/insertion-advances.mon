@@ -1,0 +1,15 @@
+:TEST-ID glemax.compat.markers.insertion-advances
+:TEST-CONTEXT emacs.test.src.marker-tests
+:TEST-PURPOSE Exercise a marker with true insertion type when text is inserted at its position.
+:TEST-ATOM A marker with true insertion type advances after inserted text at the same position.
+:TEST-EXPECT identical normalized reports
+:TEST-TIER regression
+
+(reset!)
+(insert "abcd")
+(define m (make-marker))
+(set-marker m 2)
+(set-marker-insertion-type m True)
+(goto-char 2)
+(insert "X")
+(report-test "marker-advances-after-insert" (+ (marker-position m) ebias))

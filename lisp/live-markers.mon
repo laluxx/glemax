@@ -1,0 +1,72 @@
+;;; live-markers.mon --- Named in-memory markers -*- mode: monad -*-
+
+(define live-marker--entries nil
+  "Buffer-local association list of names and native markers.")
+
+(define (live-marker--without name entries)
+  (cond
+   [(nil? entries) nil]
+   [(eq? (car (car entries)) name)
+    (live-marker--without name (cdr entries))]
+   [else
+    (cons (car entries) (live-marker--without name (cdr entries)))]))
+
+(define (live-marker--names)
+  (map (lambda (entry) (symbol->string (car entry)))
+       (buffer-local-value 'live-marker--entries (current-buffer))))
+
+(define (live-marker--set name)
+  (make-local-variable 'live-marker--entries)
+  (let* ([symbol (string->symbol name)]
+         [entries (buffer-local-value 'live-marker--entries (current-buffer))]
+         [existing (assq-ref entries symbol)]
+         [marker (if existing existing (make-marker))])
+    (set-marker marker (point))
+    (setq live-marker--entries
+          (cons (cons symbol marker)
+                (live-marker--without symbol entries)))
+    (message (string-append "Set live marker " name))))
+
+(define (live-marker-set)
+  "Set a named live marker at point in the current buffer."
+  (interactive "")
+  (live-marker--set (read-from-minibuffer "Set live marker: ")))
+
+(define (live-marker--jump name)
+  (let* ([symbol (string->symbol name)]
+         [entries (buffer-local-value 'live-marker--entries (current-buffer))]
+         [marker (assq-ref entries symbol)]
+         [position (if marker (marker-position marker) nil)])
+    (if position
+        (goto-char position)
+        (message (string-append "No live marker named " name
+                                " in this buffer")))))
+
+(define (live-marker-jump)
+  "Jump to a named live marker in the current buffer."
+  (interactive "")
+  (live-marker--jump
+   (read-from-minibuffer-with-completion
+    "Jump to live marker: " "" (live-marker--names) f)))
+
+(define (live-marker--delete name)
+  (let* ([symbol (string->symbol name)]
+         [entries (buffer-local-value 'live-marker--entries (current-buffer))])
+    (if (assq-ref entries symbol)
+        (begin
+          (setq live-marker--entries
+                (live-marker--without symbol entries))
+          (message (string-append "Deleted live marker " name)))
+        (message (string-append "No live marker named " name
+                                " in this buffer")))))
+
+(define (live-marker-delete)
+  "Delete a named live marker from the current buffer."
+  (interactive "")
+  (live-marker--delete
+   (read-from-minibuffer-with-completion
+    "Delete live marker: " "" (live-marker--names) f)))
+
+(define (live-marker-list)
+  "Return the names of live markers in the current buffer."
+  (live-marker--names))

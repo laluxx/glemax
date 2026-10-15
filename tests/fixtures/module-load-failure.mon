@@ -1,0 +1,2 @@
+(define (module-load-failure-fixture)
+  missing-module-load-binding)

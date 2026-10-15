@@ -1,0 +1,7 @@
+;; Definition source is deliberately below a Unicode comment.
+;; λ Ω →
+
+(define (backtrace-source-command [required : Int] -> Int)
+  required)
+(set-procedure-property! backtrace-source-command 'interactive-spec "")
+(keymap-global-set "C-c S" backtrace-source-command)

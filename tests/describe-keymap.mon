@@ -1,0 +1,28 @@
+(primitive-load "init.mon")
+
+(define help-keymap-fixture-command
+  (lambda () "fixture"))
+(set-procedure-property! help-keymap-fixture-command
+                         'documentation
+                         "Describe a keymap fixture command.")
+(set-procedure-property! help-keymap-fixture-command 'interactive-spec "")
+
+(define help-keymap-fixture (make-sparse-keymap))
+(define-key help-keymap-fixture "C-c z" help-keymap-fixture-command)
+(describe-keymap help-keymap-fixture)
+(set-buffer "*Help*")
+(define help-keymap-report (buffer-substring 0 (buffer-size)))
+(unless (and (string-contains help-keymap-report "C-c z")
+             (string-contains help-keymap-report
+                              "help-keymap-fixture-command")
+             (string-contains help-keymap-report
+                              "Describe a keymap fixture command."))
+  (error "describe-keymap omitted the key, command, or command documentation"))
+(set-buffer "*scratch*")
+(unless (keychord-process-key "C-h K")
+  (error "C-h K did not invoke describe-keymap"))
+(set-buffer "*Help*")
+(unless (string-contains (buffer-substring 0 (buffer-size)) "C-j")
+  (error "C-h K did not describe the current buffer keymap"))
+
+(display "ok: describe-keymap reports map bindings and documentation\n")

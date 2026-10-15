@@ -1,0 +1,7 @@
+(unless (load-theme 'kaolin-galaxy)
+  (error "Monad theme loader rejected kaolin-galaxy"))
+(unless (and (string=? (face-foreground 'default) "#e6e6e8")
+             (string=? (face-background 'default) "#212026"))
+  (error "kaolin-galaxy did not apply its default face colors"))
+
+(display "ok: Monad theme loaded and applied\n")

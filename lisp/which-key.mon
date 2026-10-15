@@ -1,0 +1,146 @@
+;; which-key is a thin image-owned mode.  The host keymap already exposes
+;; live bindings; this surface keeps the mode and popup command available
+;; without a second evaluator or mutable alist implementation.
+(define which-key-idle-delay 1.0)
+(define which-key-buffer-name " *which-key*")
+(define which-key-separator " : ")
+(define which-key--enabled f)
+(define which-key--timer f)
+(define which-key--timer-handle f)
+(define which-key--buffer f)
+(define which-key--window f)
+(define which-key--source-buffer f)
+(define which-key-show-doc f
+  "When non-nil, display the invoked command's documentation in the echo area.")
+(define which-key-show-doc-key f
+  "When non-nil, include the invoking key before echo-area documentation.")
+
+(defface 'which-key-key-face
+  '((t (:foreground "#f5c791" :weight bold)))
+  "Face used for keys in the which-key popup.")
+
+(defface 'which-key-command-description-face
+  '((t (:foreground "#cea1ca")))
+  "Face used for command descriptions in the which-key popup.")
+
+(define (which-key--restore-source-windows windows)
+  (unless (nil? windows)
+    (let ([window (car windows)])
+      (when (and which-key--source-buffer
+                 (window-live-p window)
+                 (eq? (window-buffer window) which-key--buffer))
+        (set-window-buffer window which-key--source-buffer))
+      (which-key--restore-source-windows (cdr windows)))))
+
+(define (which-key--display-below-selected buffer)
+  "Display BUFFER in a window below the selected source window."
+  (let ([existing (get-buffer-window buffer)])
+    (if existing
+        existing
+        (let* ([source (selected-window)]
+               [old-count (length (window-list))])
+          (split-window-below)
+          (if (> (length (window-list)) old-count)
+              (let ([target (next-window source)])
+                (set-window-buffer target buffer)
+                target)
+              (display-buffer buffer))))))
+
+(define (which-key--show-command-documentation documentation)
+  "Show only the current command's documentation when the option is enabled."
+  (when which-key-show-doc
+    (when (and (String? documentation)
+               (not (string=? documentation "")))
+      (if which-key-show-doc-key
+          (let* ([key (current-command-key)]
+                 [text (string-append
+                        (string-append key "  ")
+                        documentation)])
+            (message-with-text-property text
+                                        'face 'font-lock-doc-face)
+            (message-apply-text-property-range
+             0 (string-length key) 'face 'which-key-key-face))
+        (message-with-text-property documentation
+                                    'face 'font-lock-doc-face))))
+  f)
+
+(define (which-key--hide-popup)
+  (let ([windows (window-list)])
+    (when (and which-key--window
+               (window-live-p which-key--window))
+      (when (> (length windows) 1)
+        (let ([selected (selected-window)])
+          (select-window which-key--window)
+          (delete-window)
+          (when (window-live-p selected)
+            (select-window selected)))))
+    (which-key--restore-source-windows (window-list)))
+  (setq which-key--window f)
+  (setq which-key--source-buffer f)
+  f)
+
+(define which-key-show-prefix
+  (lambda (prefix)
+    "Display the current key prefix in the popup buffer."
+    (interactive "sPrefix: ")
+    (let ([old-buffer (current-buffer)])
+      (unless which-key--window
+        (setq which-key--source-buffer
+              (window-buffer (selected-window))))
+      (setq which-key--buffer
+            (which-key-render-prefix prefix which-key-separator))
+      ;; The native renderer owns popup text and binding metadata.  Keep the
+      ;; editor's selected buffer stable while annotating the ephemeral view.
+      (set-buffer which-key--buffer)
+      (setq truncate-lines t)
+      (setq which-key--window
+            (which-key--display-below-selected which-key--buffer))
+      (when which-key--window
+        (fit-window-to-buffer which-key--window))
+      (set-buffer old-buffer)
+      which-key--buffer)))
+
+(define (which-key--update)
+  "Refresh the popup for the prefix currently held by the key dispatcher."
+  (when which-key--enabled
+    (let ([prefix-state (keychord-current-prefix-bindings)])
+      (if (nil? prefix-state)
+          (which-key--hide-popup)
+          (which-key-show-prefix (car prefix-state)))))
+  f)
+
+(define (which-key-mode . mode-argument)
+  "Toggle the which-key keybinding helper.
+With MODE-ARG, enable for a positive value and disable otherwise."
+  (let* ([arg (if (or (nil? mode-argument)
+                      (nil? (car mode-argument)))
+                  'toggle
+                  (car mode-argument))]
+         [enabled (if (eq? arg 'toggle)
+                      (not which-key--enabled)
+                      (if (Number? arg) (> arg 0) arg))])
+    (setq which-key--enabled enabled)
+    (if (not which-key--enabled)
+        (begin
+          (when which-key--timer-handle
+            (cancel-timer which-key--timer-handle))
+          (setq which-key--timer-handle f)
+          (setq which-key--timer f)
+          (which-key--hide-popup))
+      (unless which-key--timer-handle
+        (setq which-key--timer-handle
+              (run-with-idle-timer which-key-idle-delay t
+                                   which-key--update))
+        (setq which-key--timer which-key--timer-handle)))
+    which-key--enabled))
+(set-procedure-property! which-key-mode 'interactive-spec "")
+(set-procedure-property! which-key-mode 'interactive-arguments-as-list t)
+
+(define (which-key-hide-popup )
+  "Hide the which-key popup immediately."
+  (interactive)
+  (which-key--hide-popup))
+
+(add-hook 'pre-command-hook which-key-hide-popup)
+(add-hook 'post-key-command-hook which-key--show-command-documentation)
+(provide 'which-key)

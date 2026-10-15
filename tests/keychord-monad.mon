@@ -1,0 +1,7 @@
+(define installed
+  (keymap-global-set "C-x" (lambda () 42)))
+
+(unless (= installed 1)
+  (error "keymap-global-set did not retain a live Monad closure"))
+
+(display "ok: Monad closure stored in Obsidian keymap\n")

@@ -1,0 +1,164 @@
+;; Buffer-mode help, kept separate from the frequently used callable/variable
+;; reports in help.mon.
+
+(define (help-fns--mode-documentation [mode : Symbol] -> String)
+  (let ([doc (%help-function-documentation mode)])
+    (if (and (String? doc) (not (string=? doc "")))
+        doc
+        "No documentation available.")))
+
+(define (help-fns--mode-names modes)
+  (if (nil? modes)
+      ""
+      (string-append
+       (symbol->string (car modes))
+       (if (nil? (cdr modes)) "" ", ")
+       (help-fns--mode-names (cdr modes)))))
+
+(define (help-fns--active-global-modes modes buffer)
+  (if (nil? modes)
+      '()
+      (let* ([mode (car modes)]
+             [info (get-minor-mode-info mode)]
+             [active (if (not info)
+                         f
+                         (if (not (minor-mode-info-global? info))
+                             f
+                             (buffer-local-value mode buffer)))])
+        (if (not active)
+            (help-fns--active-global-modes (cdr modes) buffer)
+            (cons mode (help-fns--active-global-modes (cdr modes) buffer))))))
+
+(define (help-fns--mode-sections modes kind)
+  (if (nil? modes)
+      ""
+      (let* ([mode (car modes)]
+             [name (symbol->string mode)])
+        (string-append
+         (make-string 1 (Char 12)) "\n"
+         kind " minor mode: " name "\n"
+         (make-string (+ (string-length kind) 14 (string-length name))
+                      (Char 61))
+         "\n"
+         (help-fns--mode-documentation mode)
+         "\n\n"
+         (help-fns--mode-sections (cdr modes) kind)))))
+
+(define (help-fns--visit-mode-button position)
+  "Describe the mode represented by the button at POSITION."
+  (%describe-function-by-name
+   (symbol->string
+    (get-text-property position 'help-fns-mode-symbol))))
+
+(define (help-fns--buttonize-mode-name name text)
+  (let* ([label (symbol->string name)]
+         [label-length (string-length label)]
+         [text-length (string-length text)]
+         [position 0])
+    (while (<= (+ position label-length) text-length)
+      (if (string=? (substring text position (+ position label-length))
+                    label)
+          (begin
+            (make-text-button
+             position (+ position label-length)
+             'face 'font-lock-function-name-face
+             'help-echo "RET: describe this mode"
+             'action help-fns--visit-mode-button
+             'help-fns-mode-symbol name)
+            (set! position (+ position label-length)))
+          (set! position (+ position 1))))))
+
+(define (help-fns--buttonize-mode-report modes)
+  (unless (nil? modes)
+    (let ([text (buffer-substring 0 (buffer-size))])
+      (help-fns--buttonize-mode-name (car modes) text))
+    (help-fns--buttonize-mode-report (cdr modes))))
+
+(define (help-fns--keymap-lines bindings)
+  (if (nil? bindings)
+      "No bindings are defined in this keymap.\n"
+      (let* ([binding (car bindings)]
+             [key (car binding)]
+             [command (cadr binding)]
+             [description (caddr binding)])
+        (string-append
+         key "  "
+         (if (Symbol? command) (symbol->string command) "(unnamed command)")
+         "  "
+         (if (String? description) description "")
+         "\n"
+         (help-fns--keymap-lines (cdr bindings))))))
+
+(define (describe-keymap . map-argument)
+  "Display the bindings in KEYMAP.
+With no KEYMAP argument, describe the current buffer's local keymap."
+  (interactive "")
+  (let* ([keymap (if (or (nil? map-argument) (nil? (car map-argument)))
+                     (current-local-map)
+                     (car map-argument))]
+         [report (string-append
+                  "Keymap Bindings\n"
+                  "================\n\n"
+                  (help-fns--keymap-lines (%keymap-bindings keymap)))])
+    (help-display-report report)
+    f))
+
+(define (describe-mode . buffer-argument)
+  "Display documentation for the major and active minor modes of BUFFER.
+With no BUFFER, describe the current buffer.  Active minor modes are
+summarized first; the major-mode description follows, then each local
+minor-mode description on a separate Help page."
+  (interactive "")
+  (let* ([buffer (if (nil? buffer-argument)
+                     (current-buffer)
+                     (if (nil? (car buffer-argument))
+                         (current-buffer)
+                         (car buffer-argument)))]
+         [major (buffer-local-value 'major-mode buffer)]
+         [mode-name (buffer-local-value 'mode-name buffer)]
+         [minors (active-minor-modes-list buffer)]
+         [global-minors (help-fns--active-global-modes
+                         (minor-mode-list) buffer)]
+         [summary (string-append
+                   (if (nil? minors)
+                       "No local minor modes are enabled.\n"
+                       (string-append "Local minor modes enabled:\n  "
+                                      (help-fns--mode-names minors) "\n"))
+                   (if (nil? global-minors)
+                       ""
+                       (string-append "Global minor modes enabled:\n  "
+                                      (help-fns--mode-names global-minors)
+                                      "\n"))
+                   "\n")]
+         [label (if (and (String? mode-name)
+                         (not (string=? mode-name "")))
+                    mode-name
+                    (symbol->string major))]
+         [report
+          (string-append
+           "Describe Mode\n=============\n\n"
+           summary
+           "The major mode is " label " (" (symbol->string major) "):\n\n"
+           (help-fns--mode-documentation major)
+           "\n\n"
+           (help-fns--mode-sections minors "Local")
+           (help-fns--mode-sections global-minors "Global"))])
+    (help-display-report report)
+    (let ([help-buffer (get-buffer "*Help*")])
+      (when help-buffer
+        (set-buffer help-buffer)
+        (put-text-property 0 13 'face
+                           (face-id-from-name "helpful-heading"))
+        (%buffer-set-read-only f)
+        (help-fns--buttonize-mode-report
+         (cons major (append minors global-minors)))
+        (%buffer-set-read-only t)
+        (set-buffer buffer)))
+    f))
+
+(set-procedure-property! describe-mode 'interactive-spec "")
+(set-procedure-property! describe-mode 'interactive-arguments-as-list t)
+(keymap-global-set "C-h m" describe-mode)
+(set-procedure-property! describe-keymap 'interactive-arguments-as-list t)
+(keymap-global-set "C-h K" describe-keymap)
+(provide 'help-fns)

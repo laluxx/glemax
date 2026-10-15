@@ -1,0 +1,20 @@
+;;; Startup state captured from the frozen C executable.
+;;; Expected values are frozen in docs/migration/fixtures/g0-startup-reference.tsv.
+
+(report-test "startup-buffer-name" (buffer-name))
+(unless (equal? (buffer-name) "*scratch*")
+  (error "G0 startup did not select the scratch buffer"))
+(report-test "startup-point" (point))
+(unless (= (point) 0)
+  (error "G0 startup point changed"))
+(report-test "startup-point-min" (point-min))
+(unless (= (point-min) 0)
+  (error "G0 startup point-min changed"))
+(report-test "startup-point-max" (point-max))
+(unless (= (point-max) 0)
+  (error "G0 startup point-max changed"))
+(report-test "startup-buffer-size" (buffer-size-current))
+(unless (= (buffer-size-current) 0)
+  (error "G0 startup scratch buffer is not empty"))
+
+(display "ok: G0 startup state matches captured C data\n")

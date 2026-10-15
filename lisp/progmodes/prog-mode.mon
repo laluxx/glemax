@@ -1,0 +1,29 @@
+
+
+
+
+
+(define-derived-mode fundamental-mode fundamental-mode--root "Fundamental"
+  "Major mode not specialized for anything in particular.
+Other major modes are defined by comparison with this one."
+  (kill-all-local-variables)
+  )
+
+(define prog-mode-map (make-sparse-keymap))
+(define prog-mode-hook '()
+  "Hook run when a programming major mode is initialized.")
+
+(define special-mode-map (make-sparse-keymap))
+(define-key special-mode-map "q" kill-buffer-and-window)
+
+(define-derived-mode special-mode fundamental-mode "Special"
+  "Major mode for buffers containing transient, non-editing information."
+  (use-local-map special-mode-map)
+  (read-only-mode 1))
+
+
+(define-derived-mode prog-mode fundamental-mode "Prog"
+  "Major mode for editing programming language source code."
+  (use-local-map prog-mode-map)
+  (run-hooks 'prog-mode-hook)
+  )

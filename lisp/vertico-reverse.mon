@@ -1,0 +1,92 @@
+(define vertico-reverse-mode--enabled f
+  "Non-nil reverses the order of Vertico candidates.")
+(define vertico-reverse-candidates t
+  "Non-nil renders candidate rows in reverse order.")
+
+(define vertico-reverse-minibuffer-mode f)
+(make-variable-buffer-local 'vertico-reverse-minibuffer-mode)
+(define vertico-reverse-mode-map (make-sparse-keymap))
+(register-minor-mode
+ (minor-mode-symbol "vertico-reverse-minibuffer-mode")
+ (make-minor-mode-info "" vertico-reverse-mode-map f f f))
+
+(define (vertico-reverse--option name fallback)
+  (let ([variable (module-variable (current-module) name)])
+    (if variable (variable-ref variable) fallback)))
+
+(define (vertico-reverse--render state)
+  "Render candidate STATE with the candidate order reversed."
+  (let* ([candidates (cadr state)]
+         [selected (caddr state)]
+         [total (cadddr state)]
+         [count (vertico-reverse--option 'vertico-count 10)]
+         [margin (vertico-reverse--option 'vertico-scroll-margin 2)]
+         [visible-count (if (> count 0) count 10)]
+         [margin (if (> margin 0) (min-int margin (quotient visible-count 2)) 0)]
+         [selected-display (if vertico-reverse-candidates
+                              (- total selected 1)
+                              selected)]
+         [maximum-first (if (> total visible-count)
+                            (- total visible-count)
+                            0)]
+         [first (if (>= selected-display (- visible-count margin))
+                    (min-int maximum-first
+                             (- (+ selected-display margin 1) visible-count))
+                    0)]
+         [last (min-int total (+ first visible-count))]
+         [items '()]
+         [index 0]
+         [insert-candidate
+          (module-ref (current-module) 'vertico--insert-candidate)])
+    (if vertico-reverse-candidates
+        (while (pair? candidates)
+          (set! items (cons (car candidates) items))
+          (set! candidates (cdr candidates)))
+      (set! items candidates))
+    (while (and (pair? items) (< index first))
+      (set! items (cdr items))
+      (set! index (+ index 1)))
+    (while (and (pair? items) (< index last))
+      (when (> index first)
+        (insert "\n"))
+      (insert-candidate (car items) index selected-display nil)
+      (set! items (cdr items))
+      (set! index (+ index 1)))
+    f))
+
+(define (vertico-reverse--setup)
+  (when vertico-reverse-mode--enabled
+    (make-local-variable 'vertico-reverse-minibuffer-mode)
+    (setq vertico-reverse-minibuffer-mode t)
+    (enable-minor-mode 'vertico-reverse-minibuffer-mode (current-buffer))))
+
+(define (vertico-reverse--teardown)
+  (when (buffer-local-value 'vertico-reverse-minibuffer-mode
+                            (current-buffer))
+    (setq vertico-reverse-minibuffer-mode f)
+    (disable-minor-mode 'vertico-reverse-minibuffer-mode (current-buffer))))
+
+(define (vertico-reverse-mode . arguments)
+  "Toggle reversed candidate ordering and minibuffer navigation."
+  (let* ([arg (if (nil? arguments) 'toggle (car arguments))]
+         [enabled
+          (cond
+           [(eq? arg 'toggle) (not vertico-reverse-mode--enabled)]
+           [(Number? arg) (> arg 0)]
+           [else (not (nil? arg))])])
+    (setq vertico-reverse-mode--enabled enabled)
+    (minibuffer-set-completion-render-function
+     (if enabled
+         vertico-reverse--render
+         (module-ref (current-module) 'vertico--render)))
+    enabled))
+
+(define-key vertico-reverse-mode-map "<up>" minibuffer-next-completion)
+(define-key vertico-reverse-mode-map "<down>" minibuffer-previous-completion)
+(define-key vertico-reverse-mode-map "C-p" minibuffer-next-completion)
+(define-key vertico-reverse-mode-map "C-n" minibuffer-previous-completion)
+(set-procedure-property! vertico-reverse-mode 'interactive-spec "")
+(add-hook 'minibuffer-setup-hook vertico-reverse--setup)
+(add-hook 'minibuffer-exit-hook vertico-reverse--teardown)
+
+(provide 'vertico-reverse)

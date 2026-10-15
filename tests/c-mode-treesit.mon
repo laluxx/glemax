@@ -1,0 +1,6 @@
+(primitive-load "init.mon")
+(unless (and (treesit-language-available? 'c)
+             (treesit-parser-create 'c)
+             (treesit-set-highlight-query! c-treesit-highlight-query))
+  (error "shipped multiline C highlight query did not compile"))
+(display "ok: shipped multiline C highlight query compiles\n")

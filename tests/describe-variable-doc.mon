@@ -1,0 +1,24 @@
+(primitive-load "init.mon")
+(describe-variable)
+(set-buffer "*Help*")
+(define describe-variable-doc-report (buffer-substring 0 (buffer-size)))
+(unless (string-contains describe-variable-doc-report
+                        "How many times to blink before using a solid cursor on NS, X, and MS-Windows.")
+  (error "describe-variable lost the variable documentation"))
+(when (string-contains describe-variable-doc-report
+                       "Not documented as a variable.")
+  (error "describe-variable used the missing-documentation fallback"))
+(for-each
+ (lambda (section)
+   (unless (string-contains describe-variable-doc-report section)
+     (error (string-append "describe-variable is missing Helpful section: " section))))
+ (list "is a customizable variable."
+       "Value\n\n10"
+       "Set Customize"
+       "Documentation"
+       "Customization metadata version: 24.4."
+       "Source Code"
+       "init.mon:"
+       "help-find-source"
+       "Symbol Properties"))
+(display "ok: describe-variable preserves customized documentation sections\n")

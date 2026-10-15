@@ -1,0 +1,15 @@
+(insert "abc")
+(put-text-property 0 3 'face 'error)
+(put-text-property 0 3 'test-property 'kept)
+(begin
+  (goto-char 0)
+  (set-mark 3)
+  (kill-region 0 3)
+  (yank 1))
+(unless (string-contains
+          (symbol->string (get-text-property 1 'face)) "error")
+  (error "yank lost the face property"))
+(unless (string-contains
+          (symbol->string (get-text-property 1 'test-property)) "kept")
+  (error "yank lost the custom property"))
+(display "ok: text properties survive kill/yank\n")

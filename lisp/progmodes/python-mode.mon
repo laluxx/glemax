@@ -1,0 +1,173 @@
+(define python-treesit-highlight-query
+  "
+
+(assignment
+  left: (identifier) @variable)
+
+(assignment
+  left: (pattern_list
+    (identifier) @variable))
+
+
+(augmented_assignment
+  left: (identifier) @variable)
+
+
+(named_expression
+  name: (identifier) @variable)
+
+
+(as_pattern
+  alias: (as_pattern_target) @variable)
+
+
+((identifier) @constructor
+ (#match? @constructor \"^[A-Z]\"))
+
+((identifier) @constant
+ (#match? @constant \"^[A-Z][A-Z_]*$\"))
+
+
+(decorator) @function
+
+(decorator
+  (identifier) @function)
+
+(call
+  function: (identifier) @function)
+
+
+((call
+  function: (identifier) @function.builtin)
+ (#match?
+   @function.builtin
+   \"^(abs|all|any|ascii|bin|bool|breakpoint|bytearray|bytes|callable|chr|classmethod|compile|complex|delattr|dict|dir|divmod|enumerate|eval|exec|filter|float|format|frozenset|getattr|globals|hasattr|hash|help|hex|id|input|int|isinstance|issubclass|iter|len|list|locals|map|max|memoryview|min|next|object|oct|open|ord|pow|print|property|range|repr|reversed|round|set|setattr|slice|sorted|staticmethod|str|sum|super|tuple|type|vars|zip|__import__)$\"))
+
+
+(function_definition
+  name: (identifier) @function)
+
+(type (identifier) @type)
+
+
+[
+  (none)
+  (true)
+  (false)
+] @constant.builtin
+
+[
+  (integer)
+  (float)
+] @number
+
+(comment) @comment
+(string) @string
+(escape_sequence) @string.escape
+
+(interpolation
+  \"{\" @punctuation.special
+  \"}\" @punctuation.special) @embedded
+
+[
+  \"-\"
+  \"-=\"
+  \"!=\"
+  \"*\"
+  \"**\"
+  \"**=\"
+  \"*=\"
+  \"/\"
+  \"//\"
+  \"//=\"
+  \"/=\"
+  \"&\"
+  \"&=\"
+  \"%\"
+  \"%=\"
+  \"^\"
+  \"^=\"
+  \"+\"
+  \"->\"
+  \"+=\"
+  \"<\"
+  \"<<\"
+  \"<<=\"
+  \"<=\"
+  \"<>\"
+  \"=\"
+  \":=\"
+  \"==\"
+  \">\"
+  \">=\"
+  \">>\"
+  \">>=\"
+  \"|\"
+  \"|=\"
+  \"~\"
+  \"@=\"
+  \"and\"
+  \"or\"
+  \"is not\"
+  \"not in\"
+] @operator
+
+[
+  \"as\"
+  \"assert\"
+  \"async\"
+  \"await\"
+  \"break\"
+  \"class\"
+  \"continue\"
+  \"def\"
+  \"del\"
+  \"elif\"
+  \"else\"
+  \"except\"
+  \"exec\"
+  \"finally\"
+  \"for\"
+  \"from\"
+  \"global\"
+  \"if\"
+  \"import\"
+  \"in\"
+  \"is\"
+  \"lambda\"
+  \"nonlocal\"
+  \"not\"
+  \"pass\"
+  \"print\"
+  \"raise\"
+  \"return\"
+  \"try\"
+  \"while\"
+  \"with\"
+  \"yield\"
+  \"match\"
+  \"case\"
+] @keyword
+")
+
+
+(define python-mode-map (make-sparse-keymap))
+
+(define (python-mode-setup-treesitter)
+  "Initialize tree-sitter for Python mode."
+  (when (treesit-language-available? 'python)
+    (if (treesit-parser-create 'python)
+        (begin
+          (if (treesit-set-highlight-query! python-treesit-highlight-query)
+              (begin
+                (treesit-apply-highlights)
+                )
+              ))
+        )))
+
+(define-derived-mode python-mode prog-mode "Python"
+  "Major mode for editing Python code."
+  (use-local-map python-mode-map)
+  (setq tab-width 2)
+  (python-mode-setup-treesitter)
+  (run-hooks 'prog-mode-hook))

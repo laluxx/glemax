@@ -1,0 +1,116 @@
+(primitive-load "init.mon")
+
+(define helpful-fixture
+  (lambda () "(not a form)"))
+(set-procedure-property! helpful-fixture 'documentation
+                         "A fixture for callable Help.")
+(set-procedure-property! helpful-fixture 'interactive-spec "")
+(define helpful-fixture-command helpful-fixture)
+
+(unless (commandp helpful-callable)
+  (error "helpful-callable is not interactive"))
+(unless (commandp helpful-variable)
+  (error "helpful-variable is not interactive"))
+(unless (commandp helpful-key)
+  (error "helpful-key is not interactive"))
+(unless (commandp helpful-command)
+  (error "helpful-command is not interactive"))
+(unless (commandp (keychord-binding-command "C-h f"))
+  (error "C-h f does not run an interactive help command"))
+(unless (commandp (keychord-binding-command "C-h v"))
+  (error "C-h v does not run an interactive help command"))
+(unless (commandp (keychord-binding-command "C-h k"))
+  (error "C-h k does not run an interactive help command"))
+(unless (commandp (keychord-binding-command "C-h x"))
+  (error "C-h x does not run an interactive help command"))
+
+(helpful-callable)
+(set-buffer "*Help*")
+(define helpful-report (buffer-substring 0 (buffer-size)))
+(unless (string-contains helpful-report "A fixture for callable Help.")
+  (error "helpful-callable did not show callable documentation"))
+(unless (string-contains helpful-report
+                         "(define helpful-fixture\n  (lambda () \"(not a form)\"))")
+  (error "Help source extraction mishandled nesting or parentheses in strings"))
+(unless (commandp (keymap-binding-command (current-local-map) "n"))
+  (error "Help mode n is not an interactive heading-navigation binding"))
+(unless (commandp (keymap-binding-command (current-local-map) "p"))
+  (error "Help mode p is not an interactive heading-navigation binding"))
+(unless (commandp (keymap-binding-command (current-local-map) "TAB"))
+  (error "Help mode TAB does not navigate source links"))
+(unless (eq? (buffer-local-value 'major-mode (current-buffer))
+             'helpful-mode)
+  (error "Callable Help did not initialize helpful-mode"))
+(unless (keychord-process-key "TAB")
+  (error "Help source-link navigation did not dispatch"))
+(unless (get-text-property (point) 'helpful-source-link)
+  (error "Source metadata location was not made navigable"))
+(goto-char (point-min))
+(unless (keychord-process-key "n")
+  (error "Help mode n did not dispatch"))
+(unless (equal? (get-text-property (point) 'face)
+                (face-id-from-name "helpful-heading"))
+  (error "Help mode n did not land on the next report heading"))
+(unless (keychord-process-key "n")
+  (error "Help mode n did not advance to a second report heading"))
+(unless (keychord-process-key "p")
+  (error "Help mode p did not dispatch"))
+(unless (string-contains
+         (buffer-substring (line-beginning-position) (line-end-position))
+         "Signature")
+  (error "Help mode p did not return to the previous report heading"))
+
+(helpful-command)
+(set-buffer "*Help*")
+(define helpful-command-report (buffer-substring 0 (buffer-size)))
+(unless (string-contains helpful-command-report
+                         "helpful-fixture-command is an interactive function")
+  (error "helpful-command did not restrict/describe interactive commands"))
+
+(helpful-callable)
+(set-buffer "*Help*")
+(define which-key-update-report (buffer-substring 0 (buffer-size)))
+(unless (string-contains which-key-update-report
+                         "(define (which-key--update)")
+  (error "callable Help did not include the current source form"))
+(unless (string-contains which-key-update-report
+                         "(which-key-show-prefix (car prefix-state))")
+  (error "callable Help omitted the function body from the source form"))
+(unless (string-contains which-key-update-report
+                         "edits since loading can make it differ")
+  (error "callable Help did not identify the source excerpt's freshness limit"))
+(unless (string-contains which-key-update-report "Inferred Type\n")
+  (error "callable Help omitted the inferred-type section"))
+
+(helpful-key "C-h f")
+(set-buffer "*Help*")
+(define helpful-key-report (buffer-substring 0 (buffer-size)))
+(unless (string-contains helpful-key-report
+                         "helpful-callable is an interactive function")
+  (error "helpful-key did not open the bound command's full report"))
+
+(unless (keychord-process-key "C-h f")
+  (error "default C-h f binding did not dispatch"))
+(set-buffer "*Help*")
+(define c-h-f-report (buffer-substring 0 (buffer-size)))
+(unless (string-contains c-h-f-report
+                         "(define (which-key--update)")
+  (error "default C-h f did not show the callable source form"))
+
+(unless (keychord-process-key "C-h x")
+  (error "default C-h x binding did not dispatch"))
+(set-buffer "*Help*")
+(define c-h-x-report (buffer-substring 0 (buffer-size)))
+(unless (string-contains c-h-x-report
+                         "helpful-fixture-command is an interactive function")
+  (error "default C-h x did not describe the selected command"))
+
+(unless (keychord-process-key "C-h v")
+  (error "default C-h v binding did not dispatch"))
+(set-buffer "*Help*")
+(define c-h-v-report (buffer-substring 0 (buffer-size)))
+(unless (string-contains c-h-v-report
+                         "blink-cursor-blinks is a customizable variable")
+  (error "default C-h v did not show the selected variable report"))
+
+(display "ok: Helpful commands, default bindings, and heading navigation\n")

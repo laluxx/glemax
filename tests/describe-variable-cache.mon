@@ -1,0 +1,11 @@
+(primitive-load "init.mon")
+(define describe-variable-cache-test "cached")
+(set-object-property! 'describe-variable-cache-test 'documentation
+                      "Cache regression.")
+(describe-variable)
+(describe-variable)
+(describe-variable)
+(unless (= (variable-completion-cache-builds) 1)
+  (error (string-append "variable completion cache build count was "
+                        (number->string (variable-completion-cache-builds)))))
+(display "ok: describe-variable cache stays warm across repeated reports\n")

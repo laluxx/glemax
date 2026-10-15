@@ -1,0 +1,26 @@
+(primitive-load "init.mon")
+
+(for-each
+ (lambda (key)
+   (unless (keychord-binding-command key)
+     (error (string-append "missing Monad frame binding: " key))))
+ '("C-x 5 2" "C-x 5 0" "C-x 5 1" "C-x 5 o"
+   "C-x 5 b" "C-x 5 f" "C-x 5 d" "C-x 5 r" "C-x 5 C-o"))
+
+(unless (keychord-process-key "C-x 5 2")
+  (error "C-x 5 2 did not create a frame"))
+(unless (keychord-process-key "C-x 5 o")
+  (error "C-x 5 o did not dispatch"))
+(unless (= (length (frame-list)) 2)
+  (error "C-x 5 2/o did not create and cycle two frames"))
+(unless (string-contains (module-ref (current-module) 'mode-line-format) "%F")
+  (error "modeline is missing the per-frame number field"))
+(unless (eq? (module-ref (current-module) 'mode-line-show-frame-number) t)
+  (error "frame indicator option should default to showing multiple frames"))
+
+(unless (keychord-process-key "C-x 5 0")
+  (error "C-x 5 0 did not dispatch through Monad"))
+(unless (= (length (frame-list)) 1)
+  (error "C-x 5 0 did not delete the selected frame by default"))
+
+(display "ok: C-x 5 frame bindings run through the native Monad keymap\n")

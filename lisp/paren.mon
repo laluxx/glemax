@@ -1,0 +1,235 @@
+(define show-paren-style 'parenthesis
+  "Style: 'parenthesis, 'expression, or 'mixed.")
+
+(define show-paren-delay 0.125
+  "Delay before showing a matching paren.")
+
+(define show-paren-priority 1000
+  "Priority of matching-paren highlighting.")
+
+(define show-paren-context-when-offscreen f
+  "Show context when the matching opener is offscreen.")
+
+(define show-paren-not-in-comments-or-strings f
+  "Whether to suppress matching-paren highlighting in comments or strings.")
+
+(define show-paren-highlight-openparen t
+  "Highlight the open paren at point too.")
+
+(define show-paren-ring-bell-on-mismatch f
+  "Beep if mismatched paren is detected.")
+
+(define show-paren-when-point-inside-paren f
+  "Show parens when point is just inside one.")
+
+(define show-paren-when-point-in-periphery f
+  "Show parens when point is at line periphery.")
+
+
+(defface 'show-paren-match
+  '((t (:inherit highlight :weight bold)))
+  "Face used for a matching paren.")
+
+(defface 'show-paren-match-expression
+  '((t (:inherit show-paren-match)))
+  "Face used for a matching paren when highlighting the whole expression.")
+
+(defface 'show-paren-mismatch
+  '((t (:inherit error :weight bold)))
+  "Face used for a mismatching paren.")
+
+;; Use the dedicated, stable host name. `show-paren-function' is defined by
+;; this module below and resolving the alias through that shared name can
+;; make it point back to this wrapper, recursively crossing Monad/C forever.
+(define show-paren--native-function show-paren-native-function)
+(define show-paren--enabled t)
+(define show-paren--idle-timer f)
+(define show-paren--dirty t)
+(define show-paren--last-buffer f)
+(define show-paren--last-point -1)
+
+
+(define show-paren--hl-start f)
+(define show-paren--hl-end f)
+(define show-paren--hl1-start f)
+(define show-paren--hl1-end f)
+
+
+(define (show-paren--open? ch)
+  (or (= ch (Char 40)) (= ch (Char 91)) (= ch (Char 123))))
+
+(define (show-paren--close? ch)
+  (or (= ch (Char 41)) (= ch (Char 93)) (= ch (Char 125))))
+
+(define (show-paren--match-open ch)
+  (cond [(= ch (Char 40)) (Char 41)]
+        [(= ch (Char 91)) (Char 93)]
+        [(= ch (Char 123)) (Char 125)]
+        [else (Char 0)]))
+
+(define (show-paren--match-close ch)
+  (cond [(= ch (Char 41)) (Char 40)]
+        [(= ch (Char 93)) (Char 91)]
+        [(= ch (Char 125)) (Char 123)]
+        [else (Char 0)]))
+
+
+(define (show-paren--char-at pos)
+  (if (and (>= pos 0) (< pos (buffer-size-current)))
+      (string-ref (buffer-substring pos (+ pos 1)) 0)
+      (Char 0)))
+
+
+(define (show-paren--scan-forward pos close-ch)
+  (let ([open-ch (show-paren--match-close close-ch)]
+        [size (buffer-size-current)])
+    (letrec ([loop (lambda (p depth)
+      (cond
+       [(>= p size) f]
+       [else
+        (let ([ch (show-paren--char-at p)])
+          (cond
+           [(= ch (Char 0)) f]
+           [(and (not (= open-ch (Char 0))) (char=? ch open-ch))
+            (loop (+ p 1) (+ depth 1))]
+           [(char=? ch close-ch)
+            (if (= depth 1) p (loop (+ p 1) (- depth 1)))]
+           [else (loop (+ p 1) depth)]))]))]) (loop pos 1))))
+
+(define (show-paren--scan-backward pos open-ch)
+  (let ([close-ch (show-paren--match-open open-ch)])
+    (letrec ([loop (lambda (p depth)
+      (cond
+       [(< p 0) f]
+       [else
+        (let ([ch (show-paren--char-at p)])
+          (cond
+           [(= ch (Char 0)) f]
+           [(and (not (= close-ch (Char 0))) (char=? ch close-ch))
+            (loop (- p 1) (+ depth 1))]
+           [(char=? ch open-ch)
+            (if (= depth 1) p (loop (- p 1) (- depth 1)))]
+           [else (loop (- p 1) depth)]))]))]) (loop (- pos 1) 1))))
+
+
+(define (show-paren--find )
+  "Return (here-beg here-end there-beg there-end mismatch) or f."
+  (let* ([pt (point)]
+         [ch-before (if (> pt 0) (show-paren--char-at (- pt 1)) (Char 0))]
+         [ch-after  (show-paren--char-at pt)]
+         [use-before (show-paren--close? ch-before)]
+         [use-after  (show-paren--open? ch-after)]
+         [use-before (or use-before
+                         (and show-paren-when-point-inside-paren
+                              (show-paren--open? ch-before)))]
+         [use-after  (or use-after
+                         (and show-paren-when-point-inside-paren
+                              (show-paren--close? ch-after)))])
+    (cond
+     [use-before
+      (let* ([here-beg (- pt 1)]
+             [here-end pt]
+             [ch       ch-before]
+             [match    (show-paren--scan-backward here-beg ch)])
+        (list here-beg here-end
+              match (if match (+ match 1) f)
+              (not match)))]
+     [use-after
+      (let* ([here-beg pt]
+             [here-end (+ pt 1)]
+             [ch       ch-after]
+             [close    (show-paren--match-open ch)]
+             [match    (show-paren--scan-forward here-end close)])
+        (list here-beg here-end
+              match (if match (+ match 1) f)
+              (not match)))]
+     [else f])))
+
+
+(define (show-paren--highlight beg end face)
+  (when (and beg end (< beg end))
+    (put-text-property beg end 'face face)))
+
+
+(define (show-paren-function )
+  (when (or show-paren--dirty
+            (not (eq? show-paren--last-buffer (current-buffer)))
+            (not (= show-paren--last-point (point))))
+    (setq show-paren--last-buffer (current-buffer))
+    (setq show-paren--last-point (point))
+    (setq show-paren--dirty f)
+    (if show-paren--enabled
+        (show-paren--native-function)
+          t)))
+
+(define (show-paren--invalidate )
+  "Mark the matching-paren display dirty after a command."
+  (setq show-paren--dirty t)
+  (when (<= show-paren-delay 0)
+    (show-paren-function)))
+
+(define (show-paren--stop-timer )
+  (when show-paren--idle-timer
+    (cancel-timer show-paren--idle-timer)
+    (setq show-paren--idle-timer f)))
+
+(define (show-paren--start-timer )
+  "Request delayed Show Paren work through the native editor tick."
+  (show-paren--stop-timer)
+  (setq show-paren--idle-timer f))
+
+
+(define show-paren-mode-map (make-sparse-keymap))
+
+(define show-paren-mode--lisp-impl
+  (lambda (arg)
+    "Toggle visualization of matching parens."
+    (if (eq? arg 'toggle)
+        (if (minor-mode-active? 'show-paren-mode (current-buffer))
+            (begin
+              (disable-minor-mode 'show-paren-mode (current-buffer))
+              f)
+            (begin
+              (enable-minor-mode 'show-paren-mode (current-buffer))
+              t))
+        (if (= arg -1)
+            (begin
+              (disable-minor-mode 'show-paren-mode (current-buffer))
+              f)
+            (begin
+              (enable-minor-mode 'show-paren-mode (current-buffer))
+              t)))))
+(register-minor-mode (minor-mode-symbol "show-paren-mode")
+                     (make-minor-mode-info "" show-paren-mode-map
+                                            f f f))
+
+(define show-paren-mode--lisp
+  (lambda (arg)
+    (let ([arg (if (nil? arg) 'toggle arg)])
+      (let ([enabled (if (eq? arg 'toggle)
+                         (not (minor-mode-active? 'show-paren-mode (current-buffer)))
+                         (not (= arg -1)))])
+        (if enabled
+            (enable-minor-mode 'show-paren-mode (current-buffer))
+            (disable-minor-mode 'show-paren-mode (current-buffer)))
+        (setq show-paren--enabled enabled)
+        (setq show-paren--dirty t)
+        (if show-paren--enabled
+            (show-paren--start-timer)
+            (begin
+              (show-paren--stop-timer)
+              (show-paren-clear)
+              (setq show-paren--hl-start f)
+              (setq show-paren--hl-end f)
+              (setq show-paren--hl1-start f)
+              (setq show-paren--hl1-end f)))))))
+(set-procedure-property! show-paren-mode 'documentation
+                         "Toggle Show Paren mode, which highlights matching delimiters.")
+(set-procedure-property! show-paren-mode 'interactive-spec "")
+
+(define show-paren-local-mode--lisp
+  (lambda (arg)
+    "Toggle Show Paren only in the current buffer."
+    (show-paren-mode arg)))
+
+(add-hook 'post-command-hook 'show-paren--invalidate)

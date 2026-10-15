@@ -1,4 +1,4 @@
-;;; API surface coverage.  Mirrors cases/api-present.scm.
+;;; API surface coverage.  Mirrors cases/api-present.mon.
 ;;;
 ;;; Expected to FAIL: this is a coverage report, not an assertion.
 

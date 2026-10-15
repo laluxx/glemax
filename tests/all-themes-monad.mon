@@ -1,0 +1,39 @@
+(define themes
+ '((city-lights "#a0b3c5" "#1d252c")
+   (dark+ "#d4d4d4" "#1e1e1e")
+   (dark-one "#bbc2cf" "#282c34")
+   (flatwhite "#605a52" "#f7f3ee")
+   (kaolin-bubblegum "#d4d4d6" "#14171e")
+   (kaolin-dark "#e4e4e8" "#18181b")
+   (kaolin-eclipse "#f0ebe7" "#2b1d2b")
+   (kaolin-galaxy "#e6e6e8" "#212026")
+   (kaolin-ocean "#e6e6e8" "#1a1a25")
+   (kaolin-temple "#eedcc1" "#2b2b2f")
+   (modus-operandi-deuteranopia "#000000" "#ffffff")
+   (modus-operandi "#000000" "#ffffff")
+   (modus-operandi-tinted "#000000" "#fbf7f0")
+   (modus-operandi-tritanopia "#000000" "#ffffff")
+   (modus-vivendi-deuteranopia "#ffffff" "#000000")
+   (modus-vivendi "#ffffff" "#000000")
+   (modus-vivendi-tinted "#ffffff" "#0d0e1c")
+   (modus-vivendi-tritanopia "#ffffff" "#000000")
+   (molokai "#d6d6d4" "#1c1e1f")
+   (monokai-ristretto "#fff1f3" "#2c2525")
+   (nord "#eceff4" "#2e3440")
+   (the-matrix "#00b25f" "#000000")
+   (tomorrow-night "#c5c8c6" "#1d1f21")))
+
+(for-each
+ (lambda (theme)
+   (let ([name (car theme)]
+         [foreground (cadr theme)]
+         [background (caddr theme)])
+     (unless (load-theme name)
+       (error (string-append "could not load Monad theme: " (symbol->string name))))
+     (unless (and (string=? (face-foreground 'default) foreground)
+                  (string=? (face-background 'default) background))
+       (error (string-append "wrong default face colors for Monad theme: "
+                             (symbol->string name))))))
+ themes)
+
+(display "ok: all 23 Monad themes loaded and applied\n")

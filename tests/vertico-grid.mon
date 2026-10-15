@@ -1,0 +1,24 @@
+:TEST-ID glemax.vertico.grid
+:TEST-CONTEXT vertico.grid rendering
+:TEST-PURPOSE Render candidates in column-major rows with selected styling.
+:TEST-ATOM Grid cells preserve candidate order and selected identity.
+:TEST-EXPECT Candidate display groups rows by column and marks the selection.
+:TEST-TIER editor
+
+(primitive-load "init.mon")
+(primitive-load "lisp/vertico-grid.mon")
+
+(setq vertico-count 2)
+(setq vertico-grid-columns 2)
+(setq vertico-grid-separator "    ")
+(let ([buffer (get-buffer-create "*Vertico Grid Test*")])
+  (set-buffer buffer)
+  (vertico-grid--render (list "" '("alpha" "beta" "gamma" "delta") 2 4))
+  (unless (string=? (buffer-substring 0 (buffer-size))
+                    "alpha    gamma\nbeta     delta")
+    (error "Vertico grid did not render column-major rows"))
+  (unless (= (get-text-property 9 'face)
+             (face-id-from-name "vertico-current"))
+    (error "Vertico grid did not style the selected candidate")))
+
+(display "ok: Vertico grid aligns column-major candidates and selection\n")

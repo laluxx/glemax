@@ -1,0 +1,11 @@
+(define describe-function-cache-later (lambda () 42))
+(set-procedure-property! describe-function-cache-later 'documentation
+                         "Cache invalidation regression.")
+(describe-function)
+(unless (= (function-completion-cache-builds) 2)
+  (error "C-h f cache should rebuild after a later image definition"))
+(set-buffer "*Help*")
+(unless (string-contains (buffer-substring 0 (buffer-size))
+                         "Cache invalidation regression.")
+  (error "C-h f could not describe the new image function"))
+(display "ok: describe-function cache hits and invalidation\n")

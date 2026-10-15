@@ -1,0 +1,445 @@
+;; Tree-sitter-backed TODO highlighting.  Unlike hl-todo.el's syntax-table
+;; scanner, this implementation only recognizes nodes the active grammar
+;; identifies as comments; strings and prose are intentionally excluded.
+(define hl-todo-keyword-faces
+  '(("HOLD" . "#d0bf8f") ("TODO" . "#cc9393") ("NEXT" . "#dca3a3")
+    ("THEM" . "#dc8cc3") ("PROG" . "#7cb8bb") ("OKAY" . "#7cb8bb")
+    ("DONT" . "#5f7f5f") ("FAIL" . "#8c5353") ("DONE" . "#afd8af")
+    ("NOTE" . "#d0bf8f") ("MAYBE" . "#d0bf8f") ("KLUDGE" . "#d0bf8f")
+    ("HACK" . "#d0bf8f") ("TEMP" . "#d0bf8f") ("WIP" . "#d0bf8f")
+    ("FIXME" . "#cc9393") ("DEBUG" . "#cc9393") ("XXXX*" . "#cc9393"))
+  "Keyword-to-color alist used by hl-todo.")
+(define hl-todo-color-background f
+  "Whether keyword colors are applied as backgrounds.")
+(define hl-todo-keyword-delimiters 'symbol
+  "Keyword delimiters: symbol, word, or nil.")
+(define hl-todo-highlight-punctuation ""
+  "Optional punctuation following a keyword.")
+(define hl-todo-require-punctuation f
+  "Whether punctuation is required after a keyword.")
+(define hl-todo-wrap-movement f
+  "Whether hl-todo movement wraps at buffer boundaries.")
+(define hl-todo-include-modes '(prog-mode text-mode conf-mode))
+(define hl-todo-exclude-modes '(org-mode))
+(define hl-todo-mode--enabled f)
+(define hl-todo--global-enabled f)
+(define hl-todo--global-active f)
+(define hl-todo-mode-map (make-sparse-keymap))
+(define hl-todo-occur-mode-map (make-sparse-keymap))
+(make-variable-buffer-local 'hl-todo-mode--enabled)
+(make-variable-buffer-local 'hl-todo--global-active)
+(register-minor-mode (minor-mode-symbol "hl-todo-mode")
+                     (make-minor-mode-info "" hl-todo-mode-map f f f))
+
+(define (hl-todo--entry keyword)
+  (letrec ([find (lambda (entries)
+    (if (nil? entries)
+        f
+        (if (string=? keyword (car (car entries)))
+            (car entries)
+            (find (cdr entries)))))])
+    (find hl-todo-keyword-faces)))
+
+(define (hl-todo--entry-color entry)
+  (let ([value (cdr entry)])
+    ;; The Monad reader represents dotted pairs as a two-cell tail whose
+    ;; first element is the literal dot symbol.
+    (if (pair? value) (cadr value) value)))
+
+(defface 'hl-todo
+  '((t (:weight bold :foreground "#cc9393")))
+  "Base face for TODO keywords.")
+
+(define (hl-todo--keyword-face keyword)
+  (let* ([entry (hl-todo--entry keyword)]
+         [face-name
+          (string->symbol
+           (string-append "hl-todo-face-"
+                          (string-downcase
+                           (if (string=? keyword "XXXX*") "xxxx" keyword))))]
+         [color (if entry (hl-todo--entry-color entry) "#cc9393")])
+    (if (not (String? color))
+        color
+        (begin
+          (make-face face-name)
+          (set-face-attribute face-name f
+                              :inherit 'hl-todo
+                              (if hl-todo-color-background
+                                  :background
+                                  :foreground)
+                              color)
+          face-name))))
+
+(define (hl-todo--remove-owned-face value owned-face)
+  (cond
+   [(eq? value owned-face) f]
+   [(pair? value)
+    (let* ([left (hl-todo--remove-owned-face (car value) owned-face)]
+           [right (hl-todo--remove-owned-face (cdr value) owned-face)])
+      (cond [(not left) right]
+            [(not right) left]
+            [else (cons left right)]))]
+   [else value]))
+
+(define (hl-todo--add-face-value face old)
+  (cond [(nil? old) face]
+        [(eq? face old) old]
+        [(pair? old) (if (memq face old) old (cons face old))]
+        [else (list face old)]))
+
+(define (hl-todo--contains-face? face value)
+  (or (eq? face value)
+      (and (pair? value)
+           (or (hl-todo--contains-face? face (car value))
+               (hl-todo--contains-face? face (cdr value))))))
+
+(define (hl-todo--clear)
+  "Remove hl-todo's face contribution, preserving unrelated faces."
+  (let ([pos 0] [limit (buffer-size-current)])
+    (while (< pos limit)
+      (let* ([owned (get-text-property pos 'hl-todo-owned-face)]
+             [face (get-text-property pos 'face)])
+        (when owned
+          (put-text-property pos (+ pos 1) 'face
+                             (hl-todo--remove-owned-face face owned))
+          (remove-text-properties pos (+ pos 1)
+                                  '(hl-todo-owned-face))))
+      (set! pos (+ pos 1)))))
+
+(define (hl-todo--regexp)
+  "Build a POSIX extended regexp for the keyword alternatives."
+  (let* ([keywords
+          (letrec ([collect (lambda (items)
+            (if (nil? items)
+                ""
+                (string-append
+                 (car (car items))
+                 (if (nil? (cdr items)) ""
+                     (string-append "|" (collect (cdr items)))))))])
+            (collect hl-todo-keyword-faces))]
+         [punctuation
+          (if (string=? hl-todo-highlight-punctuation "")
+              ""
+              (string-append
+               "[" hl-todo-highlight-punctuation "]"
+               (if hl-todo-require-punctuation "+" "*")))])
+    (string-append "(" keywords ")" punctuation)))
+
+(define (hl-todo--matching-keyword text)
+  (letrec ([find (lambda (items)
+    (if (nil? items)
+        "TODO"
+        (if (string-match (string-append "^" (car (car items)) "$") text)
+            (car (car items))
+            (find (cdr items)))))])
+    (find hl-todo-keyword-faces)))
+
+(define (hl-todo--add-face start end face)
+  (let ([pos start])
+    (while (< pos end)
+      (let* ([old (get-text-property pos 'face)]
+             [new (hl-todo--add-face-value face old)])
+        (unless (or (get-text-property pos 'hl-todo-owned-face)
+                    (hl-todo--contains-face? face old))
+          (put-text-property pos (+ pos 1) 'hl-todo-owned-face face))
+        (put-text-property pos (+ pos 1) 'face new))
+      (set! pos (+ pos 1)))))
+
+(define (hl-todo--word-character? character)
+  (and (not (nil? character))
+       (or (and (>= character 48) (<= character 57))
+           (and (>= character 65) (<= character 90))
+           (and (>= character 97) (<= character 122)))))
+
+(define (hl-todo--symbol-character? character)
+  (or (and (not (nil? character)) (= character 95))
+      (hl-todo--word-character? character)))
+
+(define (hl-todo--delimited? start end)
+  (let* ([original-point (point)]
+         [before (begin (goto-char start) (char-before))]
+         [after (begin (goto-char end) (char-after))]
+         [result
+          (cond [(eq? hl-todo-keyword-delimiters 'symbol)
+                 (and (not (hl-todo--symbol-character? before))
+                      (not (hl-todo--symbol-character? after)))]
+                [(eq? hl-todo-keyword-delimiters 'word)
+                 (and (not (hl-todo--word-character? before))
+                      (not (hl-todo--word-character? after)))]
+                [else t])])
+    (goto-char original-point)
+    result))
+
+(define (hl-todo-search-and-highlight)
+  "Highlight TODO keywords inside Tree-sitter comment nodes from point."
+  (for-each
+   (lambda (match)
+     (let ([start (car match)] [end (cadr match)] [keyword (caddr match)])
+       (when (hl-todo--delimited? start end)
+         (hl-todo--add-face
+          start end (hl-todo--keyword-face
+                     (hl-todo--matching-keyword keyword))))))
+   (treesit-comment-matches (hl-todo--regexp)))
+  f)
+
+(define (hl-todo--enabled-p)
+  (eq? (buffer-local-value 'hl-todo-mode--enabled (current-buffer)) t))
+
+(define (hl-todo--refresh)
+  (when (hl-todo--enabled-p)
+    (hl-todo--clear)
+    (hl-todo-search-and-highlight))
+  f)
+
+(define (hl-todo--after-change begin end old-length)
+  "Refresh keyword faces after a buffer text edit."
+  (hl-todo--refresh))
+
+(define hl-todo-mode
+  (lambda (. mode-argument)
+    "Toggle local Tree-sitter comment keyword highlighting."
+    (make-local-variable 'hl-todo-mode--enabled)
+    (setq hl-todo-mode--enabled
+          (if (or (nil? mode-argument) (nil? (car mode-argument)))
+              (not (hl-todo--enabled-p))
+              (and (Number? (car mode-argument))
+                   (> (car mode-argument) 0))))
+    (if (hl-todo--enabled-p)
+        (begin
+          (enable-minor-mode 'hl-todo-mode (current-buffer))
+          (add-hook 'after-change-functions hl-todo--after-change)
+          (hl-todo--refresh))
+        (begin
+          (disable-minor-mode 'hl-todo-mode (current-buffer))
+          (remove-hook 'after-change-functions hl-todo--after-change)
+          (setq hl-todo--global-active f)
+          (hl-todo--clear)))
+    (hl-todo--enabled-p)))
+(set-procedure-property! hl-todo-mode 'interactive-spec "")
+(set-procedure-property! hl-todo-mode 'interactive-arguments-as-list t)
+
+(define (hl-todo--search-from position backward)
+  (let ([matches (treesit-comment-matches (hl-todo--regexp))]
+        [found f])
+    (while (pair? matches)
+      (let* ([match (car matches)]
+             [start (car match)]
+             [end (cadr match)]
+             [direction-match
+              (or (and backward (< start position))
+                  (and (not backward) (> start position)))]
+             [order-match
+              (or (not found)
+                  (or (and backward (> start found))
+                      (and (not backward) (< start found))))])
+        (when (and (hl-todo--delimited? start end)
+                   direction-match
+                   order-match)
+          (set! found start)))
+      (set! matches (cdr matches)))
+    found))
+
+(define (hl-todo--move count backward)
+  (let ([remaining (if (< count 0) (- 0 count) count)]
+        [position (point)]
+        [destination f]
+        [wrapped f])
+    (while (> remaining 0)
+      (let ([match (hl-todo--search-from position backward)])
+        (if match
+            (begin
+              (set! destination match)
+              (set! position match)
+              (set! remaining (- remaining 1)))
+            (if (and hl-todo-wrap-movement (not wrapped))
+                (begin
+                  (set! wrapped t)
+                  (set! position
+                        (if backward
+                            (+ (buffer-size-current) 1)
+                            -1)))
+                (set! remaining 0)))))
+    (when destination (goto-char destination))
+    (when (and (> count 0) (not destination)
+               (not (and hl-todo-wrap-movement wrapped)))
+      (error "No more comment keywords"))
+    f))
+
+(define (hl-todo-next count)
+  "Move to the next comment keyword; a negative COUNT moves backward."
+  (interactive "p")
+  (hl-todo--move count (< count 0)))
+(set-procedure-property! hl-todo-next 'interactive-spec "p")
+
+(define (hl-todo-previous count)
+  "Move to the previous comment keyword; a negative COUNT moves forward."
+  (interactive "p")
+  (hl-todo--move count (>= count 0)))
+(set-procedure-property! hl-todo-previous 'interactive-spec "p")
+
+(define-key hl-todo-occur-mode-map "q" kill-buffer-and-window)
+
+(define-derived-mode hl-todo-occur-mode special-mode "Hl-Todo-Occur"
+  "Major mode for comment-keyword occurrence results."
+  (use-local-map hl-todo-occur-mode-map))
+
+(define (hl-todo--mode-matches mode candidates)
+  (or (letrec ([contains-name?
+                (lambda (items)
+                  (and (pair? items)
+                       (or (string=? (symbol->string mode)
+                                     (symbol->string (car items)))
+                           (contains-name? (cdr items)))))])
+        (contains-name? candidates))
+      (let ([parent (object-property mode 'derived-mode-parent)])
+        (and parent (hl-todo--mode-matches parent candidates)))))
+
+(define (hl-todo--comment-prefix mode)
+  (let ([prefix f])
+    (when (hl-todo--mode-matches mode
+                                 '(c-mode json-mode rust-mode zig-mode))
+      (set! prefix "// "))
+    (when (hl-todo--mode-matches mode '(python-mode))
+      (set! prefix "# "))
+    (when (hl-todo--mode-matches mode '(scheme-mode))
+      (set! prefix "; "))
+    (when (hl-todo--mode-matches mode '(monad-mode))
+      (set! prefix ";; "))
+    prefix))
+
+(define (hl-todo--horizontal-whitespace? character)
+  (or (nil? character) (= character 32) (= character 9)))
+
+(define (hl-todo-occur)
+  "List comment keywords in the current buffer in *Hl-Todo Occur*."
+  (interactive)
+  (let ([source (current-buffer)]
+        [matches (treesit-comment-matches (hl-todo--regexp))]
+        [result (get-buffer-create "*Hl-Todo Occur*")])
+    (set-buffer result)
+    (fundamental-mode)
+    (delete-region 0 (buffer-size-current))
+    (if (nil? matches)
+        (insert "No Tree-sitter comment ranges are available.\n")
+        (for-each
+         (lambda (match)
+           (set-buffer source)
+           (goto-char (car match))
+           (let ([text (buffer-substring (line-beginning-position)
+                                         (line-end-position))])
+             (set-buffer result)
+             (insert (string-append text "\n"))
+             (set-buffer source)))
+         matches))
+    (set-buffer result)
+    (hl-todo-occur-mode)
+    (goto-char (point-min))
+    (display-buffer result)
+    result))
+(set-procedure-property! hl-todo-occur 'interactive-spec "")
+
+(define (hl-todo-insert keyword)
+  "Insert KEYWORD in a Tree-sitter comment, or add a comment line.
+For supported programming modes, a new comment is placed at the end of
+a nonblank line when point is at end-of-line, and otherwise before the
+current line.  This command intentionally refuses to guess a comment
+syntax for modes without a known Tree-sitter-compatible prefix."
+  (interactive "sInsert keyword: ")
+  (let ([ranges (treesit-comment-ranges)]
+        [inserted (if (and hl-todo-require-punctuation
+                           (= (string-length hl-todo-highlight-punctuation) 1))
+                      (string-append keyword hl-todo-highlight-punctuation)
+                      keyword)]
+        [inside f])
+    (unless (nil? ranges)
+      (for-each (lambda (range)
+                  (when (and (>= (point) (car range))
+                             (<= (point) (cadr range)))
+                    (set! inside t)))
+                ranges))
+    (if inside
+        (insert (string-append
+                 (if (hl-todo--horizontal-whitespace? (char-before))
+                     ""
+                     " ")
+                 inserted
+                 (if (hl-todo--horizontal-whitespace? (char-after))
+                     ""
+                     " ")))
+        (let* ([mode (buffer-local-value 'major-mode (current-buffer))]
+               [prefix (hl-todo--comment-prefix mode)])
+          (unless prefix
+            (error "No comment prefix is known for this major mode"))
+          (if (and (eol?) (> (point) (line-beginning-position)))
+              (insert (string-append
+                       (if (hl-todo--horizontal-whitespace? (char-before))
+                           ""
+                           " ")
+                       prefix
+                       inserted))
+              (let* ([start (line-beginning-position)]
+                     [cursor start])
+                (while (and (< cursor (line-end-position))
+                            (or (= (char-after cursor) 32)
+                                (= (char-after cursor) 9)))
+                  (set! cursor (+ cursor 1)))
+                (let ([indent (buffer-substring start cursor)])
+                  (goto-char start)
+                  (insert (string-append indent prefix inserted "\n")))))))
+  f))
+(set-procedure-property! hl-todo-insert 'interactive-spec "sInsert keyword: ")
+
+(define (hl-todo--refresh-buffer buffer origin)
+  (when (buffer-live-p buffer)
+    (set-buffer buffer)
+    (hl-todo--refresh)
+    (when (buffer-live-p origin)
+      (set-buffer origin)))
+  f)
+
+(define (hl-todo--schedule-refresh)
+  (let ([buffer (current-buffer)]
+        [origin (current-buffer)])
+    (run-with-timer 0 f
+                    (lambda ()
+                      (hl-todo--refresh-buffer buffer origin))))
+  f)
+
+(define (hl-todo--turn-on-if-desired)
+  (let ([mode (buffer-local-value 'major-mode (current-buffer))])
+    (when (and hl-todo--global-enabled
+               (hl-todo--mode-matches mode hl-todo-include-modes)
+               (not (hl-todo--mode-matches mode hl-todo-exclude-modes))
+               (not (string-prefix? " *temp*" (buffer-name (current-buffer))))
+               (not (hl-todo--enabled-p)))
+      (hl-todo-mode 1)
+      (setq hl-todo--global-active t)
+      (hl-todo--schedule-refresh))))
+
+(define (hl-todo--sync-global-buffers)
+  (let ([origin (current-buffer)]
+        [buffers (buffer-list)])
+    (for-each
+     (lambda (buffer)
+       (when (buffer-live-p buffer)
+         (set-buffer buffer)
+         (if hl-todo--global-enabled
+             (hl-todo--turn-on-if-desired)
+             (when (buffer-local-value 'hl-todo--global-active buffer)
+               (hl-todo-mode -1)))))
+     buffers)
+    (set-buffer origin)))
+
+(define (global-hl-todo-mode . mode-argument)
+  "Enable comment keyword highlighting in included current and future buffers."
+  (setq hl-todo--global-enabled
+        (if (nil? mode-argument)
+            (not hl-todo--global-enabled)
+            (if (Number? (car mode-argument))
+                (> (car mode-argument) 0)
+                (car mode-argument))))
+  (hl-todo--sync-global-buffers)
+  hl-todo--global-enabled)
+(set-procedure-property! global-hl-todo-mode 'interactive-spec "")
+
+(provide 'hl-todo)

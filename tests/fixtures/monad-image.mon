@@ -1,0 +1,3 @@
+(begin
+  (define (image-file-add x y) (+ x y))
+  (image-file-add 20 22))

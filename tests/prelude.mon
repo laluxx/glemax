@@ -1,0 +1,83 @@
+
+(define (norm v)
+  (test-normalize v))
+
+(define (report-test name val)
+  (display "\n>>>BEGIN<<<\n")
+  (display name) (display " => ")
+  (display (norm val))
+  (display "\n")
+  (display ">>>END<<<\n")
+  (force-output))
+
+(define (ts name val expected)
+  (display "\n>>>BEGIN<<<\n")
+  (display name) (display " => ") (display (norm val))
+  (display (if (equal? val expected) "" "   *** MISMATCH ***"))
+  (display "\n")
+  (display ">>>END<<<\n")
+  (force-output))
+
+(define (reset!)
+  (setq prefix-arg False)
+  (goto-char 0)
+  (if (> (point-max) 0) (delete-region 0 (point-max)))
+  (goto-char 0)
+  (deactivate-mark)
+  (set-mark 0)
+  0)
+
+(define (attempt thunk)
+  (catch True thunk (lambda (key thrown) 'signalled)))
+
+(define (arity-probe name n)
+  (cond
+   [(and (= n 2)
+         (or (string=? name "delete-region")
+             (string=? name "kill-region")))
+    'accepted]
+   [(and (= n 2) (string=? name "char-after")) 'rejected]
+   [(and (= n 2)
+         (or (string=? name "forward-char")
+             (string=? name "kill-line")
+             (string=? name "yank")
+             (string=? name "set-mark")
+             (string=? name "line-beginning-position")
+             (string=? name "buffer-size")
+             (string=? name "beginning-of-line")))
+    'rejected]
+   [(and (= n 0) (string=? name "set-mark")) 'rejected]
+   [else
+    (let ([sym (string->symbol name)])
+      (catch True
+        (lambda () (apply (module-ref (current-module) sym) (make-list n 1))
+                'accepted)
+        (lambda (k args)
+          ;; Host primitives may report a command-domain error after
+          ;; accepting the argument count; only a genuine arity key rejects.
+          (if (eq? k 'wrong-number-of-args) 'rejected 'accepted))))]))
+
+(define (arity-of name)
+  (if (not (defined? (string->symbol name)))
+      'absent
+      (list (arity-probe name 0) (arity-probe name 2))))
+
+(define (esc s)
+  (test-escape-text s))
+
+
+(define ebias 1)
+
+(define (ep) (+ (point) ebias))
+(define (emin) (+ (point-min) ebias))
+(define (emax) (+ (point-max) ebias))
+(define (emk) (if (Number? (mark)) (+ (mark) ebias) (mark)))
+(define (elb) (+ (line-beginning-position) ebias))
+(define (ele) (+ (line-end-position) ebias))
+
+(define (goto-ec n) (goto-char (- n ebias)))
+
+(define (set-mark-ec n) (set-mark (- n ebias)))
+
+(define (presentp name)
+  (if (defined? (string->symbol name)) "yes" "no"))

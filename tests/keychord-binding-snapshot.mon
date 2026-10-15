@@ -1,0 +1,13 @@
+(primitive-load "init.mon")
+
+(define snapshot-original-command
+  (lambda ()
+    ;; Replacing the active binding mutates the KeyChordBinding that Obsidian
+    ;; passes to the after hook. Stress that entry's lifetime during dispatch.
+    (keymap-global-set "C-c z" (lambda () 99))
+    (garbage-collect)
+    42))
+(keymap-global-set "C-c z" snapshot-original-command)
+(keychord-process-key "C-c z")
+(keychord-process-key "C-c z")
+(display "ok: command hooks retain the dispatched procedure across rebinding\n")

@@ -1,0 +1,26 @@
+(set-buffer (get-buffer-create "*marker-finalizer-test*"))
+(insert "ab")
+(define marker-finalizer-live-marker (make-marker))
+(set-marker marker-finalizer-live-marker 1)
+
+(let ([count 2048])
+  (while (> count 0)
+    (make-marker)
+    (set! count (- count 1))))
+(garbage-collect)
+
+(goto-char 1)
+(insert "x")
+(unless (= (marker-position marker-finalizer-live-marker) 1)
+  (error "garbage-collected markers disturbed a live marker during insertion"))
+
+(let ([count 2048])
+  (while (> count 0)
+    (make-marker)
+    (set! count (- count 1))))
+(garbage-collect)
+(delete-region 0 1)
+(unless (= (marker-position marker-finalizer-live-marker) 0)
+  (error "garbage-collected markers disturbed a live marker during deletion"))
+
+(display "ok: marker finalizers reap safely without disturbing live markers\n")

@@ -1,0 +1,1 @@
+(define (diagnostic-fixture) (missing-diagnostic-binding 1))

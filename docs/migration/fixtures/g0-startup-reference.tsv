@@ -1,0 +1,5 @@
+startup-buffer-name => "*scratch*"
+startup-point => 0
+startup-point-min => 0
+startup-point-max => 0
+startup-buffer-size => 0

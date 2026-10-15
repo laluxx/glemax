@@ -1,0 +1,14 @@
+:TEST-ID glemax.compat.markers.deletion-collapse
+:TEST-CONTEXT emacs.test.src.marker-tests
+:TEST-PURPOSE Exercise marker collapse when the containing text is deleted.
+:TEST-ATOM A marker inside deleted text collapses to the deletion start.
+:TEST-EXPECT identical normalized reports
+:TEST-TIER regression
+
+(reset!)
+(insert "abcd")
+(define m (make-marker))
+(set-marker m 3)
+(delete-region 1 4)
+(report-test "marker-collapses-to-deletion-start"
+             (+ (marker-position m) ebias))

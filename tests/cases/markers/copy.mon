@@ -1,0 +1,15 @@
+:TEST-ID glemax.compat.markers.copy
+:TEST-CONTEXT emacs.test.src.marker-tests
+:TEST-PURPOSE Exercise marker copying and insertion-type preservation.
+:TEST-ATOM A copied marker retains the source position and requested insertion type.
+:TEST-EXPECT identical normalized reports
+:TEST-TIER regression
+
+(reset!)
+(insert "abcd")
+(define m (make-marker))
+(set-marker m 2)
+(set-marker-insertion-type m True)
+(define mc (copy-marker m True))
+(report-test "copy-marker-position" (+ (marker-position mc) ebias))
+(report-test "copy-marker-insertion-type" (marker-insertion-type mc))

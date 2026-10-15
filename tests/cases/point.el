@@ -1,6 +1,6 @@
 ;;; Core point arithmetic, buffer mutation, and position queries.
 ;;;
-;;; Mirrors cases/point.scm.  All positions go through the coordinate
+;;; Mirrors cases/point.mon.  All positions go through the coordinate
 ;;; adapter in the prelude (an identity on the Emacs side).
 
 (reset!)
@@ -55,15 +55,12 @@
 (t "eolp" (progn (goto-ec 5) (eolp)))
 
 ;; --- delete-region -------------------------------------------------------
-;; NOTE: signature divergence.  Emacs is (delete-region BEG END); glemax's
-;; takes no arguments and deletes the active region (edit.c:1622).  We
-;; therefore compare the *behaviour* by setting the mark; the arity itself
-;; is asserted in cases/api-arity.el.
+;; Both implementations take explicit bounds in their native coordinates.
 (reset!)
 (insert "0123456789")
 (goto-ec 6)
 (set-mark-ec 3)
-(delete-region (region-beginning) (region-end))
+(delete-region (min (point) (mark)) (max (point) (mark)))
 (t "after-delete-region-size" (buffer-size))
 (t "after-delete-region-content" (esc (buffer-substring (point-min) (point-max))))
 (t "after-delete-region-point" (ep))

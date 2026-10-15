@@ -1,0 +1,8 @@
+# date_utc	2026-10-09
+# binary_sha256	a79e56d28cdc3e12124c7acd9f52b65346c191aac99978b24e6f374dd90ef684
+# status	failed follow-up measurement; excluded from successful samples
+# diagnostic	point follow-up: ./lisp/ert.mon:151:5: 'or' requires at least 2 argument(s), followed by SIGSEGV
+# diagnostic	words repetition 2: SIGSEGV before fixture output; shell reported the Glemax child fault at tests/g0/run.sh:73
+fixture	attempt	wall_s	user_s	system_s	peak_rss_kib	exit
+point	follow-up-1	16.245	6.945	3.480	2386552	139
+words	repetition-2	2.581	1.434	0.400	205092	139

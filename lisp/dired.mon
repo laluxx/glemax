@@ -1,0 +1,1233 @@
+;;; dired.mon --- Directory-browsing commands -*- mode: monad -*-
+
+(define dired-listing-switches "-al"
+  "Switches passed to ls for Dired. MUST contain -l.")
+
+(define dired-auto-revert-buffer f
+  "Non-nil means revert the Dired buffer before listing.")
+
+(define dired-kill-when-opening-new-dired-buffer f
+  "Non-nil means kill current Dired buffer when opening a new one.")
+
+(define dired-dwim-target f
+  "If non-nil, Dired tries to guess a default target directory.")
+
+(define dired-recursive-deletes 'top
+  "Whether Dired deletes directories recursively.")
+
+(define dired-recursive-copies 'top
+  "Whether Dired copies directories recursively.")
+
+(define dired-copy-preserve-time t
+  "Non-nil means preserve file timestamps when copying.")
+
+(define dired-use-ls-dired t
+  "Non-nil means pass --dired to ls.")
+
+(define dired-hide-details-mode--enabled f
+  "Non-nil means hide permission/size/date columns in Dired buffers.")
+
+(define dired-actual-switches "-al"
+  "Listing switches used to produce the current Dired buffer.")
+
+(define dired-del-marker (Char 68)
+  "Character used to flag files for deletion.")
+
+(define dired-mark-region 'file
+  "Whether marking commands operate on the active region.")
+
+(define dired-recursive-deletes 'top
+  "Whether recursive deletion of non-empty directories is allowed.")
+
+(define dired-log-buffer "*Dired log*"
+  "Buffer containing failures from Dired file operations.")
+
+
+(define dired-directory f
+  "Absolute directory path this Dired buffer is showing (with trailing /).")
+(define dired--previous-buffer f
+  "Buffer to restore when quitting this Dired listing.")
+
+(define dired-subdirectories '()
+  "Directories explicitly inserted below the root listing.")
+
+(define dired-marked-files '()
+  "List of absolute paths of marked files in this Dired buffer.")
+
+(define dired-flagged-files '()
+  "List of absolute paths flagged for deletion in this Dired buffer.")
+
+(define (dired--shell-quote-loop value index)
+  "Return the escaped suffix of VALUE starting at INDEX."
+  (if (>= index (string-length value))
+      ""
+      (string-append
+       (if (char=? (string-ref value index) (Char 39))
+           (string-append "'" "\\" "'" "'")
+           (substring value index (+ index 1)))
+       (dired--shell-quote-loop value (+ index 1)))))
+
+(define (dired--shell-quote value)
+  "Quote VALUE as one POSIX shell argument."
+  (string-append "'"
+                 (dired--shell-quote-loop value 0)
+                 "'"))
+
+(define (dired--run-command command)
+  "Run shell COMMAND, drain its output, and return non-nil on success."
+  (let* ([wrapped (string-append
+                   "(" command "); status=$?; "
+                   "if test \"$status\" -eq 0; then "
+                   "echo __GLEMAX_DIRED_OK__; "
+                   "else echo __GLEMAX_DIRED_FAIL__; fi")]
+         [port (open-input-pipe wrapped)]
+         [success f])
+    (letrec ([drain (lambda (last-status)
+      (let ([line (read-line port)])
+        (if (eof-object? line)
+            last-status
+          (drain (cond
+                  [(string=? line "__GLEMAX_DIRED_OK__") t]
+                  [(string=? line "__GLEMAX_DIRED_FAIL__") f]
+                  [else last-status])))))])
+      (set! success (drain f)))
+    (close-pipe port)
+    success))
+
+(define (dired--replace-stars command quoted-files)
+  "Replace each * in COMMAND with QUOTED-FILES."
+  (let ([position (string-position "*" command)])
+    (if (nil? position)
+        command
+      (string-append
+       (substring command 0 position)
+       quoted-files
+       (dired--replace-stars
+        (substring command (+ position 1))
+        quoted-files)))))
+
+(define (dired--file-name-nondirectory path)
+  "Return the final path component of PATH."
+  (let* ([end (string-length path)]
+         [trimmed (string-trim-right path
+                                     (lambda (c) (char=? c (Char 47))))]
+         [slash (string-rindex trimmed (Char 47))])
+    (if (nil? slash) trimmed (substring trimmed (+ slash 1)))))
+
+(define (dired--operation-destination destination source multiple)
+  "Choose the destination path for SOURCE and DESTINATION."
+  (if (or multiple (file-directory? destination))
+      (string-append
+       (if (string-suffix? "/" destination) destination
+           (string-append destination "/"))
+       (dired--file-name-nondirectory source))
+      destination))
+
+(define (dired--run-file-command command paths destination multiple)
+  "Run COMMAND on PATHS, using DESTINATION when supplied.
+Return the list of paths whose operations failed."
+  (letrec ([loop (lambda (rest failures)
+    (if (nil? rest)
+        failures
+        (let* ([source (car rest)]
+               [target (if destination
+                           (dired--operation-destination
+                            destination source multiple)
+                           f)]
+               [argv (cond
+                      [(string=? command "delete")
+                       (string-append "rm -r -- " (dired--shell-quote source))]
+                      [(string=? command "copy")
+                       (string-append "cp "
+                                      (if dired-copy-preserve-time "-a" "-R")
+                                      " -- " (dired--shell-quote source)
+                                      " " (dired--shell-quote target))]
+                      [(string=? command "move")
+                       (string-append "mv -- " (dired--shell-quote source)
+                                      " " (dired--shell-quote target))]
+                      [(string=? command "chmod")
+                       (string-append "chmod " (dired--shell-quote destination)
+                                      " -- " (dired--shell-quote source))]
+                      [else f])]
+               [success (if argv (dired--run-command argv) f)])
+          (loop (cdr rest)
+                (if success failures (cons source failures))))))])
+    (loop paths '())))
+
+(define (dired--log-failures operation failures)
+  "Record failures from OPERATION and report their count."
+  (when (pair? failures)
+    (let* ([buffer (get-buffer-create dired-log-buffer)]
+           [old (current-buffer)])
+      (set-buffer buffer)
+      (goto-char (buffer-size-current))
+      (insert (string-append "\n" operation " failed:\n"))
+      (for-each (lambda (file)
+                  (insert (string-append "  " file "\n")))
+                (reverse failures))
+      (set-buffer old)
+      (message "%d Dired operation(s) failed; see %s"
+               (length failures) dired-log-buffer))))
+
+
+(defface 'dired-header
+  '((t (:foreground "#e0af68" :weight bold)))
+  "Face used for directory headers.")
+
+(defface 'dired-mark
+  '((t (:inherit font-lock-constant-face)))
+  "Face used for Dired mark characters.")
+
+(defface 'dired-marked
+  '((t (:inherit warning)))
+  "Face used for marked file names.")
+
+(defface 'dired-flagged
+  '((t (:inherit error)))
+  "Face used for files flagged for deletion.")
+
+(defface 'dired-warning
+  '((t (:inherit font-lock-warning-face)))
+  "Face used to highlight warnings in Dired.")
+
+(defface 'dired-perm-write
+  '((t (:inherit font-lock-comment-delimiter-face)))
+  "Face used for group/world-writable permission bits.")
+
+(defface 'dired-directory
+  '((t (:foreground "#7aa2f7" :weight bold)))
+  "Face used for subdirectory names.")
+
+(defface 'dired-symlink
+  '((t (:foreground "#bb9af7")))
+  "Face used for symbolic link names.")
+
+(defface 'dired-broken-symlink
+  '((t (:foreground "yellow1" :background "red1" :weight bold)))
+  "Face used for broken symbolic links.")
+
+(defface 'dired-executable
+  '((t (:foreground "#9ece6a" :weight bold)))
+  "Face used for executable file names.")
+
+(defface 'dired-file-name
+  '((t (:foreground "#c0caf5")))
+  "Face used for ordinary file names in Dired.")
+
+(defface 'dired-special
+  '((t (:inherit font-lock-variable-name-face)))
+  "Face used for special files (sockets, pipes, block/char devices).")
+
+(defface 'dired-ignored
+  '((t (:inherit shadow)))
+  "Face used for ignored/object file names.")
+
+
+(define (dired--run-ls quoted-dir switches)
+  "Run ls SWITCHES -- QUOTED-DIR and return output as a string."
+  (let* ([flags (if dired-use-ls-dired
+                    (string-append switches " --dired")
+                    switches)]
+         [cmd  (string-append "ls " flags " -- "
+                              (dired--shell-quote quoted-dir))]
+         [port (open-input-pipe cmd)]
+         [out  (letrec ([loop (lambda (acc)
+                 (let ([line (read-line port)])
+                   (if (eof-object? line) acc
+                       (loop (string-append acc line "\n")))))]) (loop ""))])
+    (close-pipe port)
+    out))
+
+(define (dired--ignored-name? name)
+  "Return t if NAME should use the dired-ignored face."
+  (or (string-suffix? ".o"   name)
+      (string-suffix? ".a"   name)
+      (string-suffix? ".so"  name)
+      (string-suffix? ".pyc" name)
+      (string-suffix? "~"    name)
+      (string-suffix? ".elc" name)))
+
+(define (dired--skip-fields str n)
+  "Skip N whitespace-separated fields in STR.
+Returns the character index where field N begins, or f."
+  (let ([len (string-length str)])
+    (letrec ([loop (lambda (i fields in-space)
+      (cond
+       [(>= i len) f]
+       [(or (char=? (string-ref str i) (Char 32))
+            (char=? (string-ref str i) (Char 9)))
+        (loop (+ i 1) fields t)]
+       [in-space
+        (if (= fields n)
+            i
+            (loop (+ i 1) (+ fields 1) f))]
+       [else
+       (loop (+ i 1) fields f)]))]) (loop 0 0 t))))
+
+(define (dired--entry-mark-field-count line)
+  "Return the number of separate nonblank Dired mark fields in LINE."
+  (if (and (> (string-length line) 0)
+           (not (char=? (string-ref line 0) (Char 32)))
+           (not (char=? (string-ref line 0) (Char 9))))
+      1
+      0))
+
+(define (dired--listing-extra-field-count)
+  "Return the number of inode/block columns in the current listing."
+  (let ([switches (buffer-local-value 'dired-actual-switches
+                                      (current-buffer))])
+    (+ (if (string-contains? switches "i") 1 0)
+       (if (string-contains? switches "s") 1 0))))
+
+(define (dired--trim-leading-space str)
+  "Return STR without leading spaces or tabs."
+  (let ([len (string-length str)])
+    (letrec ([loop (lambda (i)
+      (if (and (< i len)
+               (or (char=? (string-ref str i) (Char 32))
+                   (char=? (string-ref str i) (Char 9))))
+          (loop (+ i 1))
+          (substring str i)) )])
+      (loop 0))))
+
+(define (dired--symlink-arrow-position name)
+  "Return the start of NAME's ` -> ' separator, or f."
+  (let ([end (string-rindex name (Char 62))])
+    (if (and (>= end 2)
+             (<= (+ end 2) (string-length name))
+             (string=? (substring name (- end 2) (+ end 2)) " -> "))
+        (- end 2)
+        f)))
+
+(define (dired--strip-ls-type-tag name)
+  "Remove the one-character suffix added by `ls -F', if present."
+  (let* ([switches (buffer-local-value 'dired-actual-switches
+                                       (current-buffer))]
+         [length (string-length name)])
+    (if (and (string-contains? switches "F")
+             (> length 0)
+             (string-contains? "*/@=|" (String (string-ref name (- length 1)))))
+        (substring name 0 (- length 1))
+        name)))
+
+(define (dired--listing-line-p line)
+  "Return non-nil for a real `ls -l' entry line."
+  (and (> (string-length line) 0)
+       (not (string-prefix? "total" (dired--trim-leading-space line)))
+       (not (string-prefix? "//DIRED" line))
+       (not (string-prefix? "//DIRED-OPTIONS" line))))
+
+(define (dired--set-line-details-invisible line-start line hide)
+  "Set metadata invisibility for LINE, which starts at LINE-START."
+  (let ([name-position
+         (dired--skip-fields
+          line (+ 8 (dired--entry-mark-field-count line)
+                  (dired--listing-extra-field-count)))])
+    (when (and name-position (> name-position 1))
+      (if hide
+          (put-text-property (+ line-start 1)
+                             (+ line-start name-position)
+                             'invisible 'dired-hide-details)
+          (remove-text-properties (+ line-start 1)
+                                  (+ line-start name-position)
+                                  '(invisible))))))
+
+(define (dired--set-listing-invisibility hide)
+  "Set the detail-field visibility for all existing Dired listing rows."
+  (let ([saved-point (point)])
+    (goto-char 0)
+    (while (< (point) (point-max))
+      (let* ([line-start (line-beginning-position)]
+             [line-end (line-end-position)]
+             [line (buffer-substring line-start line-end)])
+        (when (dired--listing-line-p line)
+          (dired--set-line-details-invisible line-start line hide))
+        (goto-char (if (< line-end (point-max))
+                       (+ line-end 1)
+                       line-end))))
+    (goto-char saved-point)))
+
+(define (dired--insert-listing dir switches)
+  "Insert an ls listing for DIR (with trailing /) using SWITCHES."
+  (let* ([quoted dir]
+         [output (dired--run-ls quoted switches)]
+         [lines  (string-split output (Char 10))]
+         [start  (point)])
+
+    (let ([hstart (point)])
+      (insert (string-append "  " dir ":\n"))
+      (put-text-property hstart (point) 'face
+                         (face-id-from-name "dired-header")))
+
+    (for-each
+     (lambda (line)
+       (when (dired--listing-line-p line)
+         (let ([line-start (point)])
+           (insert line)
+           ;; Keep the row intact; only its detail fields are invisible.
+           (dired--set-line-details-invisible
+            line-start line dired-hide-details-mode--enabled))
+         (insert "\n")))
+     lines)
+    (put-text-property start (point) 'dired-subdirectory dir)
+    f))
+
+
+(define (dired--current-line-filename )
+  "Return the bare filename on the current line, or f."
+  (let* ([bol  (line-beginning-position)]
+         [eol  (line-end-position)]
+         [line (buffer-substring bol eol)])
+    (if (>= (string-length line) 10)
+        (let ([col
+               (dired--skip-fields
+                line (+ 8 (dired--entry-mark-field-count line)
+                        (dired--listing-extra-field-count)))])
+          (if col (substring line col) f))
+        f)))
+
+(define (dired--current-file-full-path )
+  "Return the absolute path of the file on the current line, or f."
+  (let* ([fname (dired--current-line-filename)]
+         [subdir (get-text-property (point) 'dired-subdirectory)]
+         [dir (if subdir subdir
+                  (buffer-local-value 'dired-directory))])
+    (if (and fname dir)
+        (let* ([arrow  (dired--symlink-arrow-position fname)]
+               [actual (string-trim-right
+                        (dired--strip-ls-type-tag
+                         (if arrow
+                             (substring fname 0 arrow)
+                             fname)))])
+          (string-append dir actual))
+        f)))
+
+(define (dired--all-marked-files )
+  "Return files marked with `*' in listing order."
+  (buffer-local-value 'dired-marked-files (current-buffer)))
+
+(define (dired--all-flagged-files )
+  "Return files flagged with `D' in listing order."
+  (buffer-local-value 'dired-flagged-files (current-buffer)))
+
+(define (dired--set-mark-char ch face-name)
+  "Replace the first character of the current line with CH."
+  (let ([bol (line-beginning-position)])
+    (goto-char bol)
+    (delete-char 1)
+    (let ([mark-start (point)])
+      (insert (String ch))
+      (when face-name
+        (put-text-property mark-start (point) 'face
+                           (face-id-from-name face-name)))
+      (run-hooks 'dired-after-mark-hook))))
+
+(define (dired--mark-matching kind marker face-name regexp)
+  "Apply MARKER to visible files matching KIND and optional REGEXP."
+  (let ([origin (point)] [count 0])
+    (goto-char 0)
+    (read-only-mode -1)
+    (letrec ([scan (lambda ()
+      (when (< (point) (buffer-size-current))
+        (let ([path (dired--current-file-full-path)])
+          (when (and (not (nil? path))
+                     (not (string=? (dired--file-name-nondirectory path) "."))
+                     (not (string=? (dired--file-name-nondirectory path) ".."))
+                     (cond
+                      [(string=? kind "directory") (file-directory? path)]
+                      [(string=? kind "executable")
+                       (dired--run-command (string-append "test -x "
+                                                          (dired--shell-quote path)))]
+                      [(string=? kind "regexp")
+                       (not (nil? (string-match
+                                   regexp
+                                   (dired--file-name-nondirectory path))))]
+                      [else f]))
+            (dired--set-mark-char marker face-name)
+            (setq-impl 'dired-marked-files
+                       (cons path (dired--all-marked-files)))
+            (setq-impl 'dired-flagged-files
+                       (filter (lambda (file) (not (string=? file path)))
+                               dired-flagged-files))
+            (setq count (+ count 1))))
+        (next-line 1)
+        (scan)))])
+      (scan))
+    (read-only-mode 1)
+    (goto-char origin)
+    (message "Marked %d file(s)" count)))
+
+(define (dired-mark-files-regexp regexp)
+  (interactive "sMark files (regexp): ")
+  "Mark filenames matching REGEXP."
+  (dired--mark-matching "regexp" (Char 42) "dired-mark" regexp))
+
+(define (dired-mark-directories )
+  (interactive "")
+  "Mark directory entries other than dot and dot-dot."
+  (dired--mark-matching "directory" (Char 42) "dired-mark" ""))
+
+(define (dired-mark-executables )
+  (interactive "")
+  "Mark executable files."
+  (dired--mark-matching "executable" (Char 42) "dired-mark" ""))
+
+(define (dired-unmark-all-files )
+  (interactive "")
+  "Remove all file marks and deletion flags."
+  (let ([origin (point)])
+    (goto-char 0)
+    (read-only-mode -1)
+    (letrec ([scan (lambda ()
+      (when (< (point) (buffer-size-current))
+        (let ([path (dired--current-file-full-path)])
+          (when path (dired--set-mark-char (Char 32) f)))
+        (next-line 1)
+        (scan)))])
+      (scan))
+    (setq-impl 'dired-marked-files '())
+    (setq-impl 'dired-flagged-files '())
+    (read-only-mode 1)
+    (goto-char origin)
+    (message "Marks cleared")))
+
+(define (dired--goto-first-entry )
+  "Move point to the filename column of the first non-dot entry."
+  (goto-char 0)
+  (next-line 1)
+  (letrec ([loop (lambda ()
+    (let ([fname (dired--current-line-filename)])
+      (when (and fname
+                 (or (string=? (string-trim-right fname) ".")
+                     (string=? (string-trim-right fname) "..")))
+        (next-line 1)
+        (loop))))]) (loop))
+  (let* ([bol  (line-beginning-position)]
+         [line (buffer-substring bol (line-end-position))]
+         [col  (dired--skip-fields
+                line (+ 8 (dired--entry-mark-field-count line)
+                        (dired--listing-extra-field-count)))])
+    (when col
+      (goto-char (+ bol col)))
+    (set-goal-column)))
+
+(define (dired--apply-listing-faces )
+  "Apply file type faces to entries in the current Dired buffer."
+  (dired--goto-first-entry)
+  (while (dired--current-file-full-path)
+    (let* ([line (buffer-substring (line-beginning-position)
+                                   (line-end-position))]
+           [full-name (dired--current-line-filename)]
+           [arrow (dired--symlink-arrow-position full-name)]
+           [name (if arrow (substring full-name 0 arrow) full-name)]
+           [face-id
+            (cond
+             [arrow (face-id-from-name "dired-symlink")]
+             [(file-directory? (dired--current-file-full-path))
+              (face-id-from-name "dired-directory")]
+             [(dired--ignored-name? name)
+              (face-id-from-name "dired-ignored")]
+             [else (face-id-from-name "dired-file-name")])])
+      (when (> (string-length name) 0)
+        (put-text-property (point) (+ (point) (string-length name)) 'face face-id))
+      (next-line 1)))
+  (run-hooks 'dired-after-readin-hook))
+
+(define (dired-maybe-insert-subdir )
+  (interactive "")
+  "Append a listing for the directory at point."
+  (let* ([path (dired--current-file-full-path)]
+         [origin (point)])
+    (if (or (nil? path) (not (file-directory? path)))
+        (message "No directory on this line")
+        (let ([subdir (if (string-suffix? "/" path) path
+                          (string-append path "/"))])
+        (if (member subdir
+                    (buffer-local-value 'dired-subdirectories
+                                        (current-buffer)))
+            (message "Directory is already listed")
+            (begin
+              (setq-impl 'dired-subdirectories
+                         (cons subdir
+                               (buffer-local-value 'dired-subdirectories
+                                                   (current-buffer))))
+              (read-only-mode)
+              (goto-char (buffer-size-current))
+              (insert "\n")
+              (dired--insert-listing subdir dired-actual-switches)
+              (dired--apply-listing-faces)
+              (goto-char origin)
+              (read-only-mode)))))))
+
+(define (dired--get-target-files )
+  "Return marked files, or a singleton list of the file at point."
+  (let ([marked (dired--all-marked-files)])
+    (if (not (nil? marked))
+      marked
+      (let ([f (dired--current-file-full-path)])
+        (if f (list f) '())))))
+
+
+(define (dired-next-line n)
+  (interactive "p")
+  "Move N lines forward in the Dired listing."
+  (next-line n))
+
+(define (dired-previous-line n)
+  (interactive "p")
+  "Move N lines backward in the Dired listing."
+  (previous-line n))
+
+(define (dired-find-file )
+  (interactive "")
+  "Visit the file or directory on the current line."
+  (let ([path (dired--current-file-full-path)])
+    (if path
+        (find-file path)
+        (message "No file on this line"))))
+
+(define (dired-find-file-other-window )
+  (interactive "")
+  "Visit the file on the current line in the other window."
+  (let ([path (dired--current-file-full-path)])
+    (if (not path)
+        (message "No file on this line")
+        (begin
+          (split-window-sensibly)
+          (other-window 1)
+          (find-file path)))))
+
+(define (dired-mark )
+  (interactive "")
+  "Mark the file on the current line with `*'."
+  (let ([path (dired--current-file-full-path)])
+    (if path
+        (begin
+      (unless (member path (dired--all-marked-files))
+        (setq-impl 'dired-marked-files
+                   (cons path (dired--all-marked-files))))
+      (setq-impl 'dired-flagged-files
+                 (filter (lambda (f) (not (string=? f path)))
+                         dired-flagged-files))
+      (read-only-mode)
+      (dired--set-mark-char (Char 42) "dired-mark")
+      (read-only-mode)
+      (next-line 1)
+      t)
+        f)))
+
+(define (dired-unmark )
+  (interactive "")
+  "Unmark the file on the current line."
+  (let ([path (dired--current-file-full-path)])
+    (when path
+      (setq-impl 'dired-marked-files
+                 (filter (lambda (f) (not (string=? f path)))
+                         dired-marked-files))
+      (setq-impl 'dired-flagged-files
+                 (filter (lambda (f) (not (string=? f path)))
+                         dired-flagged-files))
+      (read-only-mode)
+      (dired--set-mark-char (Char 32) f)
+      (read-only-mode)
+      (next-line 1))))
+
+(define (dired-unmark-backward )
+  (interactive "")
+  "Move up one line and unmark it."
+  (previous-line 1)
+  (dired-unmark)
+  (previous-line 1))
+
+(define (dired-flag-file-deletion )
+  (interactive "")
+  "Flag the file on the current line for deletion with `D'."
+  (let ([path (dired--current-file-full-path)])
+    (when path
+      (setq-impl 'dired-marked-files
+                 (filter (lambda (f) (not (string=? f path)))
+                         dired-marked-files))
+      (setq-impl 'dired-flagged-files
+                 (cons path
+                       (filter (lambda (f) (not (string=? f path)))
+                               dired-flagged-files)))
+      (read-only-mode)
+      (dired--set-mark-char (Char 68) "dired-flagged")
+      (read-only-mode)
+      (next-line 1))))
+
+(define (dired-goto-file filename)
+  "Move point to FILENAME in the listing. Return non-nil when found."
+  (goto-char 0)
+  (letrec ([loop (lambda ()
+    (let ([path (dired--current-file-full-path)])
+      (cond
+       [(and path (string=? path filename)) t]
+       [(>= (point) (- (buffer-size-current) 1)) f]
+       [else (next-line 1) (loop)])))])
+    (loop)))
+
+(define (dired-revert )
+  (interactive "")
+  "Refresh the directory listing while retaining marked files."
+  (let ([dir (buffer-local-value 'dired-directory)])
+    (when dir
+      (let ([saved-marks (dired--all-marked-files)]
+            [saved-flags (dired--all-flagged-files)]
+            [saved-subdirectories
+             (buffer-local-value 'dired-subdirectories (current-buffer))])
+      (setq-impl 'dired-marked-files '())
+      (read-only-mode -1)
+      (goto-char 0)
+      (delete-region 0 (buffer-size-current))
+      (dired--insert-listing dir dired-actual-switches)
+      (for-each (lambda (subdir)
+                  (goto-char (buffer-size-current))
+                  (insert "\n")
+                  (dired--insert-listing subdir dired-actual-switches))
+                saved-subdirectories)
+      (dired--apply-listing-faces)
+      (setq-impl 'dired-marked-files saved-marks)
+      (setq-impl 'dired-flagged-files saved-flags)
+      (for-each
+       (lambda (file)
+         (when (dired-goto-file file)
+           (dired--set-mark-char (Char 42) "dired-mark")))
+       saved-marks)
+      (for-each
+       (lambda (file)
+         (when (dired-goto-file file)
+           (dired--set-mark-char (Char 68) "dired-flagged")))
+       saved-flags)
+      (dired--goto-first-entry)
+      (read-only-mode 1)))))
+
+(define (dired-toggle-marks )
+  (interactive "")
+  "Toggle marks: `*' becomes unmarked and unmarked becomes `*'."
+  (let ([origin (point)])
+  (goto-char 0)
+  (read-only-mode)
+  (while (< (point) (- (buffer-size-current) 1))
+    (let ([path (dired--current-file-full-path)]
+          [marker (char-after (line-beginning-position))])
+      (if path
+          (if (char=? marker (Char 42))
+              (begin
+                (setq-impl 'dired-marked-files
+                           (filter (lambda (file)
+                                     (not (string=? file path)))
+                                   (dired--all-marked-files)))
+                (dired--set-mark-char (Char 32) f))
+              (if (char=? marker (Char 32))
+                  (begin
+                    (setq-impl 'dired-marked-files
+                               (cons path (dired--all-marked-files)))
+                    (dired--set-mark-char (Char 42) "dired-mark"))
+                  f))
+          f))
+    (next-line 1))
+  (read-only-mode)
+  (goto-char origin)))
+
+
+(define (dired-do-delete )
+  (interactive "")
+  "Delete marked files, or the file at point if none are marked."
+  (let ([files (dired--get-target-files)])
+    (if (nil? files)
+        (message "No files to delete")
+      (when (string=? (read-from-minibuffer "Delete files? Type y to confirm: ")
+                      "y")
+        (let ([failures (dired--run-file-command "delete" files f f)])
+          (dired--log-failures "Delete" failures)
+          (setq-impl 'dired-marked-files '())
+          (setq-impl 'dired-flagged-files '())
+          (dired-revert))))))
+
+(define (dired-do-flagged-delete )
+  (interactive "")
+  "Delete files flagged with D after confirmation."
+  (let ([files (dired--all-flagged-files)])
+    (if (nil? files)
+        (message "(No deletions requested)")
+      (when (string=? (read-from-minibuffer
+                       "Delete flagged files? Type y to confirm: ")
+                      "y")
+        (let ([failures (dired--run-file-command "delete" files f f)])
+          (dired--log-failures "Delete" failures)
+          (setq-impl 'dired-flagged-files failures)
+          (dired-revert))))))
+
+(define (dired-do-touch )
+  (interactive "")
+  "Update timestamps of marked files or the file at point."
+  (let ([files (dired--get-target-files)])
+    (for-each
+     (lambda (path)
+       (unless (dired--run-command (string-append "touch -- "
+                                                  (dired--shell-quote path)))
+         (dired--log-failures "Touch" (list path))))
+     files)
+    (dired-revert)))
+
+(define (dired-do-hardlink )
+  (interactive "")
+  "Create hard links for marked files or the file at point."
+  (let* ([files (dired--get-target-files)]
+         [destination (read-file-name "Hard link to: ")])
+    (when (and (pair? files) (not (string=? destination "")))
+      (for-each
+       (lambda (path)
+         (let ([target (dired--operation-destination
+                        destination path (> (length files) 1))])
+           (unless (= (dired--run-command (string-append "ln -- "
+                                                         (dired--shell-quote path)
+                                                         " "
+                                                         (dired--shell-quote target))) 0)
+             (dired--log-failures "Hard link" (list path)))))
+       files)
+      (dired-revert))))
+
+(define (dired-do-symlink )
+  (interactive "")
+  "Create symbolic links for marked files or the file at point."
+  (let* ([files (dired--get-target-files)]
+         [destination (read-file-name "Symbolic link to: ")])
+    (when (and (pair? files) (not (string=? destination "")))
+      (for-each
+       (lambda (path)
+         (let ([target (dired--operation-destination
+                        destination path (> (length files) 1))])
+           (unless (= (dired--run-command (string-append "ln -s -- "
+                                                         (dired--shell-quote path)
+                                                         " "
+                                                         (dired--shell-quote target))) 0)
+             (dired--log-failures "Symbolic link" (list path)))))
+       files)
+      (dired-revert))))
+
+(define (dired-do-copy )
+  (interactive "")
+  "Copy marked files (or file at point) to a destination."
+  (let* ([files (dired--get-target-files)]
+         [dest  (read-file-name "Copy to: ")])
+    (when (and (not (nil? files)) dest (not (string=? dest "")))
+      (let ([failures (dired--run-file-command
+                       "copy" files dest (> (length files) 1))])
+        (dired--log-failures "Copy" failures))
+      (dired-revert))))
+
+(define (dired-do-rename )
+  (interactive "")
+  "Rename/move marked files (or file at point) to a destination."
+  (let* ([files (dired--get-target-files)]
+         [dest  (read-file-name "Rename to: ")])
+    (when (and (not (nil? files)) dest (not (string=? dest "")))
+      (let ([failures (dired--run-file-command
+                       "move" files dest (> (length files) 1))])
+        (dired--log-failures "Rename" failures))
+      (setq-impl 'dired-marked-files '())
+      (setq-impl 'dired-flagged-files '())
+      (dired-revert))))
+
+(define (dired-do-chmod )
+  (interactive "")
+  "Change permissions of marked files (or file at point)."
+  (let* ([files (dired--get-target-files)]
+         [mode  (read-from-minibuffer "Change mode (e.g. 755): ")])
+    (when (and (not (nil? files)) mode (not (string=? mode "")))
+      (let ([failures (dired--run-file-command "chmod" files mode f)])
+        (dired--log-failures "Change mode" failures))
+      (dired-revert))))
+
+(define (dired-do-shell-command )
+  (interactive "")
+  "Run a shell command on marked files (or file at point)."
+  (let* ([files (dired--get-target-files)]
+         [cmd   (read-from-minibuffer "Shell command: ")])
+    (when (and (not (nil? files)) cmd (not (string=? cmd "")))
+      (let* ([quoted-files (string-join (map dired--shell-quote files) " ")]
+             [full-cmd
+              (if (string-contains cmd "*")
+                  (dired--replace-stars cmd quoted-files)
+                  (string-append cmd " " quoted-files))])
+        (dired--run-command full-cmd)
+        (message (string-append "Done: " cmd))))))
+
+(define (dired-do-async-shell-command )
+  (interactive "")
+  "Run a shell command on marked files in the background."
+  (let* ([files (dired--get-target-files)]
+         [cmd (read-from-minibuffer "Async shell command: ")])
+    (when (and (pair? files) (not (string=? cmd "")))
+      (let* ([quoted-files (string-join (map dired--shell-quote files) " ")]
+             [expanded (if (string-contains cmd "*")
+                           (dired--replace-stars cmd quoted-files)
+                           (string-append cmd " " quoted-files))]
+             [status (dired--run-command
+                      (string-append "(" expanded
+                                     ") >/dev/null 2>&1 </dev/null &"))])
+        (if status
+            (message "Started: %s" cmd)
+            (message "Could not start: %s" cmd))))))
+
+(define (dired-do-compress )
+  (interactive "")
+  "Compress or decompress marked files (or file at point)."
+  (let ([files (dired--get-target-files)])
+    (for-each
+     (lambda (f)
+       (cond
+        [(or (string-suffix? ".tar.gz" f)
+             (string-suffix? ".tgz"    f)) (dired--run-command (string-append "tar xzf -- " (dired--shell-quote f)))]
+        [(string-suffix? ".tar.bz2" f)     (dired--run-command (string-append "tar xjf -- " (dired--shell-quote f)))]
+        [(string-suffix? ".tar.xz"  f)     (dired--run-command (string-append "tar xJf -- " (dired--shell-quote f)))]
+        [(string-suffix? ".gz"      f)     (dired--run-command (string-append "gunzip -- " (dired--shell-quote f)))]
+        [(string-suffix? ".zip"     f)     (dired--run-command (string-append "unzip -- " (dired--shell-quote f)))]
+        [else                              (dired--run-command (string-append "gzip -- " (dired--shell-quote f)))]))
+     files)
+    (dired-revert)))
+
+(define (dired-create-directory )
+  (interactive "")
+  "Create a new directory inside the current Dired directory."
+  (let* ([dir  (buffer-local-value 'dired-directory)]
+         [name (read-from-minibuffer "Create directory: ")])
+    (when (and name (not (string=? name "")))
+      (dired--run-command (string-append
+               "mkdir -p -- "
+               (dired--shell-quote
+               (if (string-prefix? "/" name) name (string-append dir name))
+               )))
+      (dired-revert))))
+
+(define (dired-create-empty-file )
+  (interactive "")
+  "Create an empty file in the current Dired directory."
+  (let* ([directory (buffer-local-value 'dired-directory)]
+         [name (read-file-name "Create file: " directory)]
+         [path (expand-file-name name directory)])
+    (when (and (not (nil? name)) (not (string=? name ""))
+               (not (file-exists? path)))
+      (if (dired--run-command (string-append "touch -- " (dired--shell-quote path)))
+          (dired-revert)
+          (message "Could not create %s" path)))))
+
+(define (dired-find-alternate-file )
+  (interactive "")
+  "Visit the file or directory at point, replacing this Dired buffer."
+  (let ([path (dired--current-file-full-path)])
+    (if path (find-file path)
+        (message "No file on this line"))))
+
+(define (dired-view-file )
+  (interactive "")
+  "View the file at point."
+  (let ([path (dired--current-file-full-path)])
+    (if path
+        (begin (find-file path) (read-only-mode 1))
+        (message "No file on this line"))))
+
+(define (dired-display-file )
+  (interactive "")
+  "Display the file at point in another window."
+  (let ([path (dired--current-file-full-path)])
+    (if path
+        (begin (split-window-sensibly) (other-window 1) (find-file path))
+        (message "No file on this line"))))
+
+(define (dired-do-open )
+  (interactive "")
+  "Open marked files or the file at point using the system default application."
+  (let ([files (dired--get-target-files)])
+    (for-each
+     (lambda (path)
+       (unless (dired--run-command (string-append "xdg-open "
+                                                  (dired--shell-quote path)
+                                                  " >/dev/null 2>&1 &"))
+         (dired--log-failures "Open" (list path))))
+     files)))
+
+(define (dired-do-print )
+  (interactive "")
+  "Print marked files or the file at point with lpr."
+  (let ([files (dired--get-target-files)])
+    (for-each
+     (lambda (path)
+       (unless (dired--run-command (string-append "lpr -- "
+                                                  (dired--shell-quote path)))
+         (dired--log-failures "Print" (list path))))
+     files)))
+
+(define (dired-do-chgrp )
+  (interactive "")
+  "Change the group of marked files or the file at point."
+  (let* ([files (dired--get-target-files)]
+         [group (read-from-minibuffer "Change group to: ")])
+    (for-each
+     (lambda (path)
+       (unless (dired--run-command (string-append "chgrp "
+                                                  (dired--shell-quote group)
+                                                  " -- "
+                                                  (dired--shell-quote path)))
+         (dired--log-failures "Change group" (list path))))
+     files)
+    (dired-revert)))
+
+(define (dired-do-chown )
+  (interactive "")
+  "Change the owner of marked files or the file at point."
+  (let* ([files (dired--get-target-files)]
+         [owner (read-from-minibuffer "Change owner to: ")])
+    (for-each
+     (lambda (path)
+       (unless (dired--run-command (string-append "chown "
+                                                  (dired--shell-quote owner)
+                                                  " -- "
+                                                  (dired--shell-quote path)))
+         (dired--log-failures "Change owner" (list path))))
+     files)
+    (dired-revert)))
+
+
+(define (dired-unmark-all-marks )
+  (interactive "")
+  "Remove all marks by reverting the buffer."
+  (dired-revert))
+
+(define (dired-sort-toggle )
+  (interactive "")
+  "Toggle between sorting by name and sorting by date (-t)."
+  (if (string-contains dired-actual-switches "t")
+      (setq dired-actual-switches
+            (list->string
+             (filter (lambda (c) (not (char=? c 't')))
+                     (string->list dired-actual-switches))))
+      (setq dired-actual-switches
+            (string-append dired-actual-switches "t")))
+  (dired-revert))
+
+(define (dired-hide-details-mode )
+  (interactive "")
+  "Toggle visibility of detailed information in this Dired buffer."
+  (let ([hidden (buffer-local-value 'dired-hide-details-mode--enabled
+                                    (current-buffer))])
+    (setq-impl 'dired-hide-details-mode--enabled (if hidden f t))
+    (dired--set-listing-invisibility
+     (buffer-local-value 'dired-hide-details-mode--enabled
+                         (current-buffer)))
+    (message (if (buffer-local-value 'dired-hide-details-mode--enabled
+                                      (current-buffer))
+                 "Details hidden"
+                 "Details shown"))))
+
+(define (dired-summary )
+  (interactive "")
+  "Show a one-line summary of the file at point in the echo area."
+  (let ([path (dired--current-file-full-path)])
+    (if (not path)
+        (message "No file on this line")
+        (let* ([port   (open-input-pipe
+                        (string-append "ls -lah -- "
+                                       (dired--shell-quote path)))]
+               [result (read-line port)])
+          (close-pipe port)
+          (message (if (eof-object? result) "No info available" result))))))
+
+(define (quit-window)
+  "Return to the buffer that opened this Dired listing."
+  (interactive "")
+  (let ([previous (buffer-local-value 'dired--previous-buffer
+                                      (current-buffer))])
+    (if (and (buffer-live-p previous)
+             (not (eq? previous (current-buffer))))
+        (switch-to-buffer previous)
+        (kill-buffer-and-window))))
+
+
+(define dired-mode-map (make-sparse-keymap))
+(define dired-mode-hook '())
+
+;; Command closures are registered by the host command bridge after the live
+;; image is complete.  Keeping this map allocation here avoids compiling a
+;; transient REPL getter for every forward-referenced closure.
+
+
+(define-derived-mode dired-mode fundamental-mode "Dired"
+  "Major mode for directory listings produced by ls."
+  (setq truncate-lines t)
+  (use-local-map dired-mode-map)
+  (run-hooks 'dired-mode-hook))
+
+
+(define (dired dirname)
+  "Open a Dired buffer for DIRNAME."
+  (let* ([origin (current-buffer)]
+         [expanded (expand-file-name dirname)]
+         ;; `expand-file-name' canonicalizes away a trailing slash (except
+         ;; for `/').  Dired's entry paths are relative to this directory,
+         ;; so normalize the directory spelling here, after expansion.
+         [dir      (if (or (string=? expanded "/")
+                          (string-suffix? "/" expanded))
+                       expanded
+                       (string-append expanded "/"))]
+         [base-name (let* ([trimmed (string-trim-right dir (lambda (c) (char=? c (Char 47))))]
+                            [slash   (string-rindex trimmed (Char 47))])
+                      (if slash
+                          (substring trimmed (+ slash 1))
+                          trimmed))]
+         [candidate (get-buffer base-name)]
+         ;; A normal file buffer can have the same basename as the
+         ;; directory (for example the project buffer `glemax').  Reuse a
+         ;; candidate only when it is actually a Dired buffer; otherwise
+         ;; allocate a distinct, stable Dired name.
+         [buf-name (if (and candidate
+                            (String? (buffer-local-value 'dired-directory candidate)))
+                       base-name
+                       (string-append "*dired " base-name "*"))]
+         [collision (get-buffer buf-name)]
+         [collision-dir (and collision
+                             (buffer-local-value 'dired-directory collision))]
+         ;; A Dired buffer's short name is not its identity.  When another
+         ;; directory maps to the same short name, allocate a path-qualified
+         ;; name instead of silently switching back to the old listing.
+         [unique-buf-name
+          (if (and collision
+                   (not (and (String? collision-dir)
+                             (string=? collision-dir dir))))
+              (string-append "*dired " base-name " <" dir ">*")
+              buf-name)]
+         [existing (get-buffer unique-buf-name)])
+    (if (and existing (not dired-auto-revert-buffer)
+             (String? (buffer-local-value 'dired-directory existing)))
+        (begin
+          (unless (eq? origin existing)
+            (set-buffer existing)
+            (make-local-variable 'dired--previous-buffer)
+            (setq-impl 'dired--previous-buffer origin)
+            (set-buffer origin))
+          (switch-to-buffer existing))
+        (let ([buf (get-buffer-create unique-buf-name)])
+          (switch-to-buffer buf)
+          (dired-mode)
+          ;; These values describe this listing, not the caller's buffer.
+          ;; Make them local before `setq`; otherwise Monad updates the
+          ;; image/global binding and `buffer-local-value` remains nil.
+          (make-local-variable 'dired-directory)
+          (make-local-variable 'dired-subdirectories)
+          (make-local-variable 'default-directory)
+          (make-local-variable 'dired-marked-files)
+          (make-local-variable 'dired-flagged-files)
+          (make-local-variable 'dired-actual-switches)
+          (make-local-variable 'dired-hide-details-mode--enabled)
+          (make-local-variable 'dired--previous-buffer)
+          (setq-impl 'dired--previous-buffer origin)
+          (setq dired-directory   dir)
+          (setq-impl 'dired-subdirectories '())
+          (setq default-directory dir)
+          (setq dired-actual-switches dired-listing-switches)
+          (setq-impl 'dired-marked-files '())
+          (setq-impl 'dired-flagged-files '())
+          (dired--insert-listing dir dired-listing-switches)
+          (dired--apply-listing-faces)
+          (dired--goto-first-entry)
+          (read-only-mode)
+          buf))))
+
+(define (dired-jump )
+  (interactive "")
+  "Jump to Dired buffer for the current file's directory."
+  (let* ([file (buffer-file-name)]
+         [directory (buffer-local-value 'default-directory (current-buffer))])
+    (dired (if (nil? file) directory (file-name-directory file)))))
+
+(define (dired-other-window dirname)
+  (interactive "DDirectory: ")
+  "Open DIRNAME in another window."
+  (split-window-sensibly)
+  (other-window 1)
+  (dired dirname))
+
+;; Dired is entered from M-x as well as from Lisp.  Keep its directory
+;; argument explicit so command completion and interactive dispatch agree.
+(set-procedure-property! dired 'interactive-spec "DDirectory: ")
+
+;; Preserve the interactive declarations from the former Emacs Lisp module
+;; in the Monad procedure metadata used by `commandp' and M-x completion.
+(set-procedure-property! dired-next-line 'interactive-spec "p")
+(set-procedure-property! dired-previous-line 'interactive-spec "p")
+(for-each (lambda (command)
+            (set-procedure-property! command 'interactive-spec ""))
+          (list dired-find-file dired-find-file-other-window dired-jump
+                dired-mark dired-unmark dired-unmark-backward
+                dired-flag-file-deletion dired-revert dired-toggle-marks
+                dired-do-delete dired-do-flagged-delete dired-do-copy
+                dired-do-rename dired-do-chmod dired-do-chgrp dired-do-chown
+                dired-do-shell-command dired-do-async-shell-command
+                dired-do-compress dired-do-touch dired-do-hardlink
+                dired-do-symlink dired-do-open dired-do-print
+                dired-create-directory dired-create-empty-file
+                dired-maybe-insert-subdir dired-find-alternate-file
+                dired-view-file dired-display-file dired-other-window
+                dired-mark-files-regexp dired-mark-directories
+                dired-mark-executables dired-unmark-all-files
+                dired-sort-toggle dired-hide-details-mode dired-summary
+                quit-window))
+
+(define (dired-up-directory )
+  (interactive "")
+  "Navigate to the parent directory."
+  (let* ([dir     (buffer-local-value 'dired-directory)]
+         [trimmed (string-trim-right dir (lambda (c) (char=? c (Char 47))))]
+         [parent  (file-name-directory trimmed)])
+    (if parent
+        (dired parent)
+        (message "Already at root"))))
+
+(define-key dired-mode-map "j"      dired-next-line)
+(define-key dired-mode-map "k"      dired-previous-line)
+(define-key dired-mode-map "l"      dired-find-file)
+(define-key dired-mode-map "h"      dired-up-directory)
+(define-key dired-mode-map "n"      dired-next-line)
+(define-key dired-mode-map "p"      dired-previous-line)
+(define-key dired-mode-map "<down>" dired-next-line)
+(define-key dired-mode-map "<up>"   dired-previous-line)
+(define-key dired-mode-map "^"      dired-up-directory)
+(define-key dired-mode-map "RET"    dired-find-file)
+(define-key dired-mode-map "f"      dired-find-file)
+(define-key dired-mode-map "o"      dired-find-file-other-window)
+(define-key dired-mode-map "a"      dired-find-alternate-file)
+(define-key dired-mode-map "v"      dired-view-file)
+(define-key dired-mode-map "e"      dired-do-open)
+(define-key dired-mode-map "C-o"    dired-display-file)
+(define-key dired-mode-map "m"      dired-mark)
+(define-key dired-mode-map "u"      dired-unmark)
+(define-key dired-mode-map "U"      dired-unmark-all-marks)
+(define-key dired-mode-map "t"      dired-toggle-marks)
+(define-key dired-mode-map "d"      dired-flag-file-deletion)
+(define-key dired-mode-map "x"      dired-do-flagged-delete)
+(define-key dired-mode-map "DEL"    dired-unmark-backward)
+(define-key dired-mode-map "D"      dired-do-delete)
+(define-key dired-mode-map "C"      dired-do-copy)
+(define-key dired-mode-map "R"      dired-do-rename)
+(define-key dired-mode-map "M"      dired-do-chmod)
+(define-key dired-mode-map "G"      dired-do-chgrp)
+(define-key dired-mode-map "O"      dired-do-chown)
+(define-key dired-mode-map "T"      dired-do-touch)
+(define-key dired-mode-map "H"      dired-do-hardlink)
+(define-key dired-mode-map "S"      dired-do-symlink)
+(define-key dired-mode-map "P"      dired-do-print)
+(define-key dired-mode-map "Z"      dired-do-compress)
+(define-key dired-mode-map "!"      dired-do-shell-command)
+(define-key dired-mode-map "&"      dired-do-async-shell-command)
+(define-key dired-mode-map "+"      dired-create-directory)
+(define-key dired-mode-map "i"      dired-maybe-insert-subdir)
+(define-key dired-mode-map "g"      dired-revert)
+(define-key dired-mode-map "s"      dired-sort-toggle)
+(define-key dired-mode-map "("      dired-hide-details-mode)
+(define-key dired-mode-map "?"      dired-summary)
+(define-key dired-mode-map "q"      quit-window)
+
+;; Retain the global directory jump binding from the Scheme startup layer.
+(keymap-global-set "C-x C-j" dired-jump)

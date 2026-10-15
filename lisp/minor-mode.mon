@@ -1,0 +1,110 @@
+
+
+
+
+
+(define minor-mode-table '())
+
+(define (minor-mode-symbol name)
+  (string->symbol name))
+
+(define (make-minor-mode-info lighter keymap enable-hook disable-hook global?)
+  (list (cons 'lighter lighter)
+        (cons 'keymap keymap)
+        (cons 'enable-hook enable-hook)
+        (cons 'disable-hook disable-hook)
+        (cons 'global? global?)))
+
+(define (minor-mode-info-lighter info)      (assq-ref info 'lighter))
+(define (minor-mode-info-keymap info)       (assq-ref info 'keymap))
+(define (minor-mode-info-enable-hook info)  (assq-ref info 'enable-hook))
+(define (minor-mode-info-disable-hook info) (assq-ref info 'disable-hook))
+(define (minor-mode-info-global? info)      (assq-ref info 'global?))
+
+(define (register-minor-mode [mode-symbol : Symbol] info)
+  "Register a minor mode with its metadata."
+  (setq minor-mode-table (acons mode-symbol info minor-mode-table)))
+
+(define (get-minor-mode-info [mode-symbol : Symbol])
+  "Get metadata for a minor mode."
+  (assq-ref minor-mode-table mode-symbol))
+
+
+(define (parse-minor-mode-options options)
+  "Parse keyword options for define-minor-mode."
+  (letrec ([loop (lambda (opts result)
+    (if (nil? opts)
+        result
+        (let ([key (car opts)])
+          (cond
+           [(eq? key ':lighter)
+            (loop (cddr opts) (acons 'lighter (cadr opts) result))]
+           [(eq? key ':keymap)
+            (loop (cddr opts) (acons 'keymap (cadr opts) result))]
+           [(eq? key ':enable-hook)
+            (loop (cddr opts) (acons 'enable-hook (cadr opts) result))]
+           [(eq? key ':disable-hook)
+            (loop (cddr opts) (acons 'disable-hook (cadr opts) result))]
+           [(eq? key ':global)
+            (loop (cddr opts) (acons 'global (cadr opts) result))]
+           [else
+           (acons 'body opts result)]))))]) (loop options '())))
+
+(define (minor-mode-enable [mode-symbol : Symbol] info global? body)
+  "Enable a minor mode."
+  (begin
+    (if global?
+        (module-define! (current-module) mode-symbol t)
+        (setq mode-symbol t))
+    (unless global?
+      (enable-minor-mode mode-symbol (current-buffer)))
+    ;; Native mode declarations run their body from the generated mode
+    ;; procedure; a legacy raw body is intentionally not re-evaluated here.
+    (when (and info (minor-mode-info-enable-hook info))
+      (let ([hook (minor-mode-info-enable-hook info)])
+        (when (Fn? hook) (hook))))))
+
+(define (minor-mode-disable [mode-symbol : Symbol] info global?)
+  "Disable a minor mode."
+  (begin
+    (if global?
+        (module-define! (current-module) mode-symbol f)
+        (setq mode-symbol f))
+    (unless global?
+      (disable-minor-mode mode-symbol (current-buffer)))
+    (when (and info (minor-mode-info-disable-hook info))
+      (let ([hook (minor-mode-info-disable-hook info)])
+        (when (Fn? hook) (hook))))))
+
+
+(define (minor-mode-toggle [mode-symbol : Symbol] arg body)
+  "Toggle or set a minor mode state."
+  (let* ([info (get-minor-mode-info mode-symbol)]
+         [global? (and info (minor-mode-info-global? info))]
+         [current-value
+          (if global?
+              (let ([var (module-variable (current-module) mode-symbol)])
+                (if var (variable-ref var) f))
+              (buffer-local-value mode-symbol (current-buffer)))]
+         [new-value
+          (cond
+           [(eq? arg 'toggle) (not current-value)]
+           [(Number? arg)     (> arg 0)]
+           [else              arg])])
+    (if new-value
+        (minor-mode-enable mode-symbol info global? body)
+        (minor-mode-disable mode-symbol info global?))
+    new-value))
+
+(define (minor-mode-list)
+  "Return list of all defined minor modes."
+  (letrec ([collect (lambda (entries)
+    (if (nil? entries)
+        '()
+        (cons (car (car entries)) (collect (cdr entries)))))])
+    (collect minor-mode-table)))
+
+(define (active-minor-modes . buf)
+  "Return list of active minor modes in BUF (or current buffer)."
+  (let ([buffer (if (nil? buf) (current-buffer) (car buf))])
+    (active-minor-modes-list buffer)))

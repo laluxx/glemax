@@ -1,0 +1,2 @@
+;;; find-feature-child.mon --- Fixture café 世界 summary long enough to exercise UTF-8 truncation at the field boundary
+(provide 'glemax-find-feature-child)

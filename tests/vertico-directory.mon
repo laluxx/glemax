@@ -1,0 +1,38 @@
+:TEST-ID glemax.vertico.directory-paths
+:TEST-CONTEXT vertico.directory navigation
+:TEST-PURPOSE Check directory component deletion at minibuffer boundaries.
+:TEST-ATOM Directory navigation edits only the input after the prompt.
+:TEST-EXPECT Parent-directory and backward-delete operations preserve prompt text.
+:TEST-TIER editor
+
+(primitive-load "init.mon")
+(primitive-load "lisp/vertico-directory.mon")
+
+(define (vertico-directory-test-buffer name path)
+  (let ([buffer (get-buffer-create name)])
+    (set-buffer buffer)
+    (insert "Path: ")
+    (insert path)
+    (put-text-property 0 6 'read-only t)
+    (goto-char (buffer-size))
+    buffer))
+
+(vertico-directory-test-buffer
+ "*Vertico Directory Up Test*" "/tmp/foo/bar/")
+(vertico-directory-up 1)
+(unless (string=? (buffer-substring 6 (buffer-size)) "/tmp/foo/")
+  (error "directory-up did not remove the final directory component"))
+
+(vertico-directory-test-buffer
+ "*Vertico Directory Delete Test*" "/tmp/foo/bar/")
+(vertico-directory-delete-char 1)
+(unless (string=? (buffer-substring 6 (buffer-size)) "/tmp/foo/")
+  (error "directory-delete-char did not delete the preceding component"))
+
+(vertico-directory-test-buffer
+ "*Vertico Directory Character Test*" "/tmp/foo/bar")
+(vertico-directory-delete-char 1)
+(unless (string=? (buffer-substring 6 (buffer-size)) "/tmp/foo/ba")
+  (error "directory-delete-char did not delete one ordinary character"))
+
+(display "ok: Vertico directory commands preserve prompts and edit path components\n")

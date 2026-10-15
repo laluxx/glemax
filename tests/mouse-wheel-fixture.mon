@@ -1,0 +1,58 @@
+(primitive-load "init.mon")
+
+(define mouse-wheel-buffer (get-buffer-create "*Mouse-Wheel*"))
+(define mouse-wheel-window (selected-window))
+(define mouse-wheel-erase-buffer
+  (module-ref (current-module) 'erase-buffer))
+(define mouse-wheel-report-prefix "/tmp/glemax-mouse-wheel-report")
+
+(set-window-buffer mouse-wheel-window mouse-wheel-buffer)
+(set-buffer mouse-wheel-buffer)
+
+(define (mouse-wheel-fill lines)
+  (let ((line 0))
+    (while (< line lines)
+      (insert "wheel-line\n")
+      (set! line (+ line 1))))
+  #f)
+
+(mouse-wheel-erase-buffer)
+(mouse-wheel-fill 120)
+(goto-char 300)
+(keychord-process-key "C-v")
+
+(define (mouse-wheel-report suffix)
+  (with-output-to-file
+    (string-append mouse-wheel-report-prefix suffix)
+    (lambda ()
+      (display (window-start mouse-wheel-window))
+      (display " ")
+      (display (window-point mouse-wheel-window))
+      (display " ")
+      (display (if (eq? (selected-window) mouse-wheel-window) 1 0))
+      (display " ")
+      (display (buffer-local-value 'text-scale-wheel-amount mouse-wheel-buffer))
+      (display " ")
+      (display global-text-scale-mode-amount)
+      (display " ")
+      (display (if (equal? (current-message) "") 1 0))
+      (newline))))
+
+(mouse-wheel-report ".before")
+
+(define mouse-wheel-report-phase 0)
+
+;; GUI automation presses F12 after each physical wheel event and checks the
+;; viewport start printed by the same API used in the Monad batch regression.
+(keymap-global-set
+ "F12"
+ (lambda ()
+   (interactive)
+   (begin
+     (setq mouse-wheel-report-phase (+ mouse-wheel-report-phase 1))
+     (mouse-wheel-report
+       (if (= mouse-wheel-report-phase 1) ".up"
+         (if (= mouse-wheel-report-phase 2) ".down"
+           (if (= mouse-wheel-report-phase 3) ".control" ".control-meta")))))))
+
+(display "ok: mouse wheel fixture ready\n")

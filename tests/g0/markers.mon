@@ -1,0 +1,45 @@
+;;; G0 marker insertion affinity and deletion checks, asserted in Monad.
+;;; Expected values are frozen in docs/migration/fixtures/g0-markers-reference.tsv.
+
+(define (g0-check actual expected message)
+  (unless (equal? actual expected)
+    (error message)))
+
+(reset!)
+(insert "abcd")
+(define before-marker (make-marker))
+(set-marker before-marker 2)
+(g0-check (marker-position before-marker) 2
+          "G0 marker native position must be zero-based")
+(g0-check (+ (marker-position before-marker) ebias) 3
+          "G0 initial marker position changed")
+(goto-char 2)
+(insert "X")
+(g0-check (marker-position before-marker) 2
+          "G0 marker without insertion affinity moved")
+(g0-check (+ (marker-position before-marker) ebias) 3
+          "G0 marker without insertion affinity changed")
+
+(reset!)
+(insert "abcd")
+(define after-marker (make-marker))
+(set-marker after-marker 2)
+(set-marker-insertion-type after-marker True)
+(goto-char 2)
+(insert "X")
+(g0-check (marker-position after-marker) 3
+          "G0 marker with insertion affinity did not advance")
+(g0-check (+ (marker-position after-marker) ebias) 4
+          "G0 advancing marker position changed")
+
+(reset!)
+(insert "abcd")
+(define deleted-marker (make-marker))
+(set-marker deleted-marker 3)
+(delete-region 1 4)
+(g0-check (marker-position deleted-marker) 1
+          "G0 marker did not collapse to deletion start")
+(g0-check (+ (marker-position deleted-marker) ebias) 2
+          "G0 marker deletion position changed")
+
+(display "ok: G0 marker affinity and deletion behavior matches captured C data\n")

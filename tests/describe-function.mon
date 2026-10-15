@@ -1,0 +1,15 @@
+(describe-function)
+(set-buffer "*Help*")
+(define describe-function-report (buffer-substring 0 (buffer-size)))
+(for-each
+ (lambda (section)
+   (unless (string-contains describe-function-report section)
+     (error (string-append "describe-function is missing section: " section))))
+ (list "describe-function is an interactive"
+       "Signature"
+       "Documentation"
+       "Interactive Spec"
+       "Key Bindings"
+       "Source Code"
+       "Symbol Properties"))
+(display "ok: describe-function Help sections\n")

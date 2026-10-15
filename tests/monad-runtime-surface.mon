@@ -1,0 +1,72 @@
+:TEST-ID glemax.editor.monad-runtime-surface
+:TEST-CONTEXT glemax.editor.runtime
+:TEST-PURPOSE Verify the live Monad runtime surface.
+:TEST-ATOM runtime-surface-contract
+:TEST-EXPECT The runtime surface assertions complete successfully.
+:TEST-TIER regression
+(define (surface-check condition message)
+  (unless condition (error message)))
+
+(surface-check (Boolean? True) "Boolean? rejects True")
+(surface-check (String? "text") "String? rejects string")
+(surface-check (char=? (Char (string-ref "abc" 1)) (Char 98))
+               "string-ref character conversion is incorrect")
+(surface-check (Number? 42) "Number? rejects integer")
+(surface-check (symbol? 'symbol) "symbol? rejects symbol")
+(surface-check (pair? '(1 2)) "pair? rejects pair")
+(surface-check (nil? nil) "nil? rejects nil")
+(surface-check
+ (equal? (assq-ref (acons 'answer 42 nil) 'answer) 42)
+ "assq-ref lost a dotted association value")
+(surface-check
+ (equal? (assq-ref (list (list 'answer 42)) 'answer) '(42))
+ "assq-ref changed a proper-list association cdr")
+(surface-check
+ (equal? (cdr (car (acons 'answer "value" nil))) "value")
+ "acons lost its dotted cdr value")
+(surface-check
+ (string=? (call-with-output-string (lambda (port) (write (list 1 2) port)))
+           "(1 2)")
+ "write list output differs")
+(surface-check
+ (string=? (call-with-output-string (lambda (port) (write (make-list 2 1) port)))
+           "(1 1)")
+ "make-list output differs")
+(surface-check
+ (string=? (call-with-output-string
+            (lambda (port)
+              (for-each (lambda (value) (display value port)) '(1 2))))
+           "12")
+ "for-each/display output differs")
+(let ([table (make-hash-table)])
+  (hash-set! table 'answer 42)
+  (surface-check (= (car (hash-map->list (lambda (key value) value) table)) 42)
+                 "hash-map->list lost its value"))
+(surface-check (= (string-length (car (string-split "ab:cd" (Char 58)))) 2)
+               "string-split result differs")
+(let ([port (open-input-string "abc")])
+  (surface-check (and (input-port? port) (input-port? (current-input-port)))
+                 "input port construction differs")
+  (close-input-port port))
+(let ([port (open-input-string "abc")])
+  (surface-check (char=? (read-char port) (Char 97)) "read-char differs")
+  (surface-check (string=? (read-line port) "bc") "read-line differs")
+  (surface-check (eof-object? (read-char port)) "read-char missed EOF")
+  (close-input-port port))
+(let ([port (open-input-string "(a 1)")])
+  (surface-check
+   (string=? (call-with-output-string (lambda (sink) (write (read port) sink)))
+             "(a 1)")
+   "read returned the wrong form")
+  (close-input-port port))
+(let ([port (open-input-file "tests/fixtures/diagnostic-missing.mon")])
+  (surface-check (string-prefix? "(define" (read-line port))
+                 "open-input-file read the wrong file")
+  (close-input-port port))
+(surface-check
+ (string=? (catch True (lambda () (set-mark "bad"))
+                   (lambda (key args) "caught"))
+           "caught")
+ "catch did not return the handler value")
+(provide 'runtime-surface)
+(display "ok: Monad runtime surface\n")

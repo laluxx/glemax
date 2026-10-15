@@ -1,0 +1,56 @@
+;;; G0 undo and property restoration checks, asserted in Monad.
+;;; Expected values are frozen in docs/migration/fixtures/g0-undo-properties-reference.tsv.
+
+(define (g0-check actual expected message)
+  (unless (equal? actual expected)
+    (display "G0 mismatch: ")
+    (display message)
+    (display "\nactual: ")
+    (display (norm actual))
+    (display "\nexpected: ")
+    (display (norm expected))
+    (display "\n")
+    (error message)))
+
+(reset!)
+(insert "abcdef")
+(put-text-property 1 2 'cycle3-prop 'left)
+(put-text-property 2 4 'cycle3-prop 'inside)
+(set-buffer-undo-list! '())
+(delete-region 1 4)
+(undo-boundary)
+(undo-only 1)
+(g0-check (esc (buffer-substring 0 (point-max))) "abcdef"
+          "G0 undo did not restore deleted text")
+(g0-check (get-text-property 1 'cycle3-prop) 'left
+          "G0 undo lost left text property")
+(g0-check (get-text-property 2 'cycle3-prop) 'inside
+          "G0 undo lost first interior property")
+(g0-check (get-text-property 3 'cycle3-prop) 'inside
+          "G0 undo lost second interior property")
+(g0-check (nil? (get-text-property 4 'cycle3-prop)) True
+          "G0 undo changed the following property-free character")
+
+(reset!)
+(insert "abcd")
+(put-text-property 0 1 'cycle3-prop 'edge)
+(set-buffer-undo-list! '())
+(delete-region 1 3)
+(undo-boundary)
+(undo-only 1)
+(g0-check (nil? (get-text-property 1 'cycle3-prop)) True
+          "G0 undo spread property into first gap character")
+(g0-check (nil? (get-text-property 2 'cycle3-prop)) True
+          "G0 undo spread property into second gap character")
+
+(reset!)
+(insert "one two")
+(set-buffer-undo-list! '())
+(goto-char 0)
+(upcase-word 2)
+(undo-boundary)
+(undo-only 1)
+(g0-check (esc (buffer-substring 0 (point-max))) "one two"
+          "G0 undo did not restore a multiword command as one unit")
+
+(display "ok: G0 undo and text-property behavior matches captured C data\n")

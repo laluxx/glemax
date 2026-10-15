@@ -1,0 +1,23 @@
+;;; G0 terminal-independent keychord dispatch and self-insert checks in Monad.
+;;; Expected values are frozen in docs/migration/fixtures/g0-keychord-reference.tsv.
+
+(define (g0-check actual expected message)
+  (unless (equal? actual expected)
+    (error message)))
+
+(primitive-load "init.mon")
+(reset!)
+(define control-a-handled (keychord-process-key "C-a"))
+(define literal-a-handled (keychord-process-key "a"))
+(report-test "keychord-C-a-handled" control-a-handled)
+(report-test "keychord-a-handled" literal-a-handled)
+(report-test "keychord-point-after-insert" (point))
+(report-test "keychord-buffer-content"
+             (esc (buffer-substring 0 (point-max))))
+(g0-check control-a-handled True "G0 C-a did not dispatch")
+(g0-check literal-a-handled True "G0 physical a did not dispatch")
+(g0-check (point) 1 "G0 self-insert point changed")
+(g0-check (buffer-substring 0 (point-max)) "a"
+          "G0 self-insert buffer contents changed")
+
+(display "ok: G0 keychord dispatch and self-insert match captured C data\n")

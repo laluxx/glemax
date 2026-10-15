@@ -1,0 +1,28 @@
+(primitive-load "init.mon")
+
+(help-for-help)
+(set-buffer "*Help*")
+(unless (eq? (buffer-local-value 'major-mode (current-buffer))
+             'helpful-mode)
+  (error "help-for-help bypassed the standard Helpful report mode"))
+(unless (equal? (get-text-property 0 'face)
+                (face-id-from-name "helpful-heading"))
+  (error "the Help guide title is not styled as a navigable heading"))
+(unless (keychord-process-key "n")
+  (error "Helpful heading navigation did not dispatch in the guide"))
+(unless (and (equal? (get-text-property (point) 'face)
+                     (face-id-from-name "helpful-heading"))
+             (string-contains
+              (buffer-substring (line-beginning-position)
+                                (line-end-position))
+              "Commands, keys, and functions"))
+  (error "heading navigation skipped the guide section heading"))
+
+(describe-bindings)
+(set-buffer "*Help*")
+(unless (and (eq? (buffer-local-value 'major-mode (current-buffer))
+                  'helpful-mode)
+             (string-contains (buffer-substring 0 (buffer-size)) "C-h K"))
+  (error "describe-bindings did not use the standard Help report surface"))
+
+(display "ok: Help reports share Helpful mode and heading navigation\n")

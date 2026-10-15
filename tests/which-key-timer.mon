@@ -1,0 +1,51 @@
+(primitive-load "init.mon")
+(set-buffer (get-buffer "*scratch*"))
+(which-key-mode 1)
+(define which-key-test-timer which-key--timer-handle)
+(unless which-key-test-timer
+  (error "which-key did not create its idle timer"))
+
+(keychord-process-key "C-x")
+(unless (keychord-current-prefix-bindings)
+  (error "C-x did not leave a pending key prefix"))
+
+(setq timer-last-activity (- (timer-current-time) 2))
+(timer-set-next-run! which-key-test-timer 0)
+(timer-event-handler)
+
+(unless which-key--buffer
+  (error "which-key timer did not render the pending prefix"))
+(set-buffer which-key--buffer)
+(define which-key-test-popup (buffer-substring 0 (buffer-size)))
+(unless (string-contains which-key-test-popup "C-x")
+  (error "which-key popup omitted its active prefix"))
+(unless (and which-key--window
+             (eq? (window-buffer which-key--window) which-key--buffer))
+  (error "which-key timer did not display its popup window"))
+
+(define which-key-test-recursive-count 0)
+(define which-key-test-recursive-timer f)
+(setq which-key-test-recursive-timer
+      (run-at-time 0.0 1.0
+                   (lambda ()
+                     (setq which-key-test-recursive-count
+                           (+ which-key-test-recursive-count 1))
+                     (timer-event-handler)
+                     (cancel-timer which-key-test-recursive-timer))))
+(timer-set-next-run! which-key-test-recursive-timer 0)
+(timer-event-handler)
+(unless (= which-key-test-recursive-count 1)
+  (error "re-entering the timer handler fired one repeating timer twice"))
+(when (timer-active? which-key-test-recursive-timer)
+  (error "timer callback cancellation was lost during dispatch"))
+
+(set-buffer (get-buffer "*scratch*"))
+(which-key-mode -1)
+(when (timer-active? which-key-test-timer)
+  (error "disabling which-key left its repeating timer active"))
+(when (get-buffer-window which-key--buffer)
+  (error "disabling which-key left the popup window visible"))
+(unless (eq? (current-buffer) (get-buffer "*scratch*"))
+  (error "which-key timer changed the selected buffer"))
+
+(display "ok: which-key timer renders once without callback recursion\n")

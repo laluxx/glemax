@@ -1,0 +1,21 @@
+:TEST-ID glemax.vertico.unobtrusive
+:TEST-CONTEXT vertico.unobtrusive
+:TEST-PURPOSE Preserve and restore the candidate count when toggling unobtrusive mode.
+:TEST-ATOM Unobtrusive mode shows one candidate and restores the user's count.
+:TEST-EXPECT Enabling sets vertico-count to one; disabling restores its prior value.
+:TEST-TIER editor
+
+(primitive-load "init.mon")
+(primitive-load "lisp/vertico-unobtrusive.mon")
+
+(let ([original (variable-ref (module-variable (current-module) 'vertico-count))])
+  (setq-impl 'vertico-count 7)
+  (vertico-unobtrusive-mode 1)
+  (unless (= (variable-ref (module-variable (current-module) 'vertico-count)) 1)
+    (error "unobtrusive mode did not limit the candidate count"))
+  (vertico-unobtrusive-mode -1)
+  (unless (= (variable-ref (module-variable (current-module) 'vertico-count)) 7)
+    (error "unobtrusive mode did not restore the previous candidate count"))
+  (setq-impl 'vertico-count original))
+
+(display "ok: Vertico unobtrusive mode restores the previous candidate count\n")

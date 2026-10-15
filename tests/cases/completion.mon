@@ -1,0 +1,28 @@
+;; Emacs basic-completion contract, independent of the graphical minibuffer.
+(report-test "none" (try-completion "z" (list "foo" "far")))
+(report-test "unique-prefix" (try-completion "fo" (list "foo" "far")))
+(report-test "unique-exact" (try-completion "foo" (list "foo")))
+(report-test "common-prefix" (try-completion "f" (list "foo" "food")))
+(report-test "exact-not-unique" (try-completion "foo" (list "foo" "food")))
+(report-test "all-order" (all-completions "f" (list "food" "bar" "foo")))
+(report-test "symbols" (all-completions "f" '(food bar foo)))
+(report-test "alist" (all-completions "f" '(("food" . "a") ("bar" . "b") ("foo" . "c"))))
+(report-test "alist-exact" (try-completion "foo" '(("foo" . "a"))))
+(report-test "unicode-prefix" (try-completion "" (list "é" "ê")))
+(report-test "case-sensitive" (all-completions "F" (list "foo" "Foo")))
+(report-test "predicate" (all-completions "f" (list "foo" "food")
+                          (lambda (item) (string=? item "food"))))
+(report-test "test-exact" (test-completion "foo" (list "foo" "food")))
+(report-test "test-prefix" (test-completion "fo" (list "foo" "food")))
+(report-test "unicode-whole" (try-completion "" (list "éa" "éb")))
+(report-test "alist-predicate" (all-completions "f" '(("foo" "skip") ("food" "keep"))
+                                (lambda (item) (string=? (cadr item) "keep"))))
+(report-test "programmed-try" (try-completion "f"
+                              (lambda (string predicate action) "food")))
+(report-test "programmed-all" (all-completions "f"
+                              (lambda (string predicate action) (list "food"))))
+(report-test "programmed-test" (test-completion "food"
+                                (lambda (string predicate action) (eq? action 'lambda))))
+(setq completion-ignore-case True)
+(report-test "folded" (all-completions "F" (list "foo" "Foo")))
+(report-test "folded-case-adjust" (try-completion "FOO" (list "foo")))

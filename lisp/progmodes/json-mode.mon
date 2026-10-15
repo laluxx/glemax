@@ -1,0 +1,56 @@
+
+
+
+
+
+(define json-treesit-highlight-query
+  "
+   (string) @string
+
+   (pair
+    key: (_) @property)
+
+   (escape_sequence) @string.escape
+
+   (number) @number
+
+   [
+     (null)
+     (true)
+     (false)
+   ] @constant.builtin
+
+
+   (comment) @comment
+
+   ([\"[\" \"]\" \"{\" \"}\"]) @bracket
+
+   ([ \",\" \":\" ]) @delimiter
+
+   (ERROR) @error
+
+
+")
+
+
+
+(define json-mode-map (make-sparse-keymap))
+
+(define (json-mode-setup-treesitter)
+  "Initialize tree-sitter for Json mode."
+  (when (treesit-language-available? 'json)
+    (if (treesit-parser-create 'json)
+        (begin
+          (if (treesit-set-highlight-query! json-treesit-highlight-query)
+              (begin
+                (treesit-apply-highlights)
+                )
+              ))
+        )))
+
+(define-derived-mode json-mode prog-mode "Json"
+  "Major mode for editing Json."
+  (use-local-map json-mode-map)
+  (setq tab-width 4)
+  (json-mode-setup-treesitter)
+  (run-hooks 'prog-mode-hook))

@@ -1,0 +1,39 @@
+#+TITLE: Source closure rest-tail binding
+
+Context: [[file:../etc/TODO.org::#work-guile-embedding-restoration-research][restoration goal]],
+[[file:../../monadc/context/embedding.org][native embedding contracts]].
+
+Source functions with a rest parameter enter the existing closure ABI with a
+flat =argc/argv= vector. The final source binder must form a list from the
+remaining vector entries; assigning =argv[rest_index]= makes a singleton tail
+a scalar and reads beyond the array for an empty tail. This binder repair is
+specific to source closures. Host variadic callbacks retain their flat ABI,
+and closed scalar calls retain their direct native path.
+
+The authored =tests/closure-rest-parity.mon= checks zero/one/multiple values,
+list-valued arguments, required prefix arguments, and explicit =0=/=1=
+optional arguments versus the zero-argument toggle behavior used by migrated
+minor modes. It now runs as part of =make test-monad-source=.
+The companion compiler fixture is
+=../monadc/tests/codegen/branches/symbol-env/closures/atom.codegen.closure.rest-tail/rest-tail.mon=.
+Its four source-behavior checks use Monad's native =tests= block and assert the
+zero, singleton, ordered multi-value and nested-list results directly. The
+The original Glemax shell wrapper verified process startup and module loading
+in the editor build; those host checks now come from the batch run in
+=make test-monad-source=, while the test assertions remain in Monad.
+
+Proof (2026-10-04): =../monadc/./make test --name 'closure.rest-tail'
+--no-build --no-contracts= passes 1/1 using the fixture's authored assertions.
+The source suite also runs inside the Glemax build. Before the compiler repair,
+the focused shell gate failed
+with =singleton rest argument was bound as a scalar=. After the repair and
+SDK/editor rebuild it passes, and the original =argprobe 1= prints
+=((1) nil 1 t)=. The canonical compiler command
+=./make test --name 'closure.rest-tail' --no-build --no-contracts= passes the
+captured-closure fixture; =./make test closures --no-build --no-contracts=
+passes 7/7 with one automatic worker. Fixture metadata validation passes.
+=sh tests/keymap-lifecycle.sh= also passes. The integrated
+=sh tests/minor-mode-registry.sh= fails with =minor-mode-list omitted a registered mode=,
+and =sh tests/show-paren.sh= passes its main section but fails its delayed idle
+update section. Those failures remain explicit with the coordinator; broad
+compiler/editor and sanitizer integration are not claimed by this packet.

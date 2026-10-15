@@ -1,0 +1,442 @@
+;; A Monad-native core for the Elisp ERT interface.  This module keeps test
+;; definitions and assertions in the Elisp surface syntax; it does not load or
+;; translate Emacs Lisp source through an Emacs process.
+
+(defvar ert--tests (list)
+  "Tests registered by `ert-deftest', in declaration order.")
+
+(defvar ert--selected-test-count 0
+  "Number of tests selected by the most recent batch run.")
+
+(defvar ert--passed-test-count 0
+  "Number of tests that passed in the most recent batch run.")
+
+(defvar ert--failed-test-count 0
+  "Number of tests that failed in the most recent batch run.")
+
+(defvar ert--expected-failure-count 0
+  "Number of failed tests matching their expected result type.")
+
+(defvar ert--current-test-failed False
+  "Whether an assertion failed during the current ERT test.")
+
+(defvar ert--current-test-failure-condition nil
+  "Condition recorded by the first failed assertion in the current test.")
+
+(define (ert--registered-test-name-p tests name)
+  (if (pair? tests)
+      (if (eq? (cadr (car tests)) name)
+          True
+        (ert--registered-test-name-p (cdr tests) name))
+    False))
+
+(define (ert--register-test name thunk documentation expected-result-type tags)
+  (unless (symbol? name)
+    (error "ert-deftest requires a symbol name"))
+  (when (ert--registered-test-name-p ert--tests name)
+    (error (string-append "duplicate ERT test name: "
+                          (symbol->string name))))
+  (setq ert--tests
+        (append ert--tests
+                (list (list 'ert-test name thunk documentation
+                            expected-result-type tags))))
+  name)
+
+(define (ert-test-boundp name)
+  (ert--registered-test-name-p ert--tests name))
+
+(define (ert-test-exists-p name)
+  (ert-test-boundp name))
+
+(define (ert--find-test tests name)
+  (if (pair? tests)
+      (let ([test (car tests)])
+        (if (eq? (cadr test) name)
+            test
+          (ert--find-test (cdr tests) name)))
+    False))
+
+(define (ert-get-test name)
+  (let ([test (ert--find-test ert--tests name)])
+    (if test
+        test
+      (error (string-append "unknown ERT test: " (symbol->string name))))))
+
+(define (ert-test-p value)
+  (and (pair? value) (eq? (car value) 'ert-test)))
+
+(define (ert-test-name test)
+  (if (ert-test-p test)
+      (cadr test)
+    (error "ert-test-name expects a registered test")))
+
+(define (ert-test-body test)
+  (if (ert-test-p test)
+      (caddr test)
+    (error "ert-test-body expects a registered test")))
+
+(define (ert-test-documentation test)
+  (if (ert-test-p test)
+      (cadddr test)
+    (error "ert-test-documentation expects a registered test")))
+
+(define (ert-test-expected-result-type test)
+  (if (ert-test-p test)
+      (list-ref test 4)
+    (error "ert-test-expected-result-type expects an ERT test")))
+
+(define (ert-test-tags test)
+  (if (ert-test-p test)
+      (list-ref test 5)
+    (error "ert-test-tags expects an ERT test")))
+
+(define (ert--plist-value properties key fallback)
+  (if (pair? properties)
+      (if (eq? (car properties) key)
+          (if (pair? (cdr properties)) (cadr properties) fallback)
+        (if (pair? (cdr properties))
+            (ert--plist-value (cddr properties) key fallback)
+          fallback))
+    fallback))
+
+(define (make-ert-test . [properties])
+  "Construct a test object from :name, :body, and :documentation properties."
+  (list 'ert-test
+        (ert--plist-value properties :name nil)
+        (ert--plist-value properties :body nil)
+        (ert--plist-value properties :documentation nil)
+        (ert--plist-value properties :expected-result-type 'passed)
+        (ert--plist-value properties :tags nil)))
+
+(define (ert-run-test test)
+  (if (ert-test-p test)
+      (begin
+        (let ([previous-failed ert--current-test-failed]
+              [previous-condition ert--current-test-failure-condition])
+          (setq ert--current-test-failed False)
+          (setq ert--current-test-failure-condition nil)
+          (let ([result
+                 (catch True
+                   (lambda () (funcall (ert-test-body test)) 'ert-test-passed)
+                   (lambda (condition data)
+                     (list 'ert-test-failed
+                           (cons (if (eq? condition 'misc-error)
+                                     'error
+                                   condition)
+                                 data))))])
+            (let ([test-result
+                   (if ert--current-test-failed
+                       (list 'ert-test-failed
+                             (if ert--current-test-failure-condition
+                                 ert--current-test-failure-condition
+                               '(ert-test-failed "assertion failed")))
+                     result)])
+              (setq ert--current-test-failed previous-failed)
+              (setq ert--current-test-failure-condition previous-condition)
+              test-result))))
+    (error "ert-run-test expects a registered test")))
+
+(define (ert-test-passed-p result)
+  (eq? result 'ert-test-passed))
+
+(define (ert-test-failed-p result)
+  (if (pair? result)
+      (eq? (car result) 'ert-test-failed)
+    False))
+
+(define (ert-test-result-with-condition-condition result)
+  (if (ert-test-failed-p result)
+      (cadr result)
+    nil))
+
+(define (ert-test-failed-condition result)
+  (if (ert-test-failed-p result)
+      (ert-test-result-with-condition-condition result)
+    nil))
+
+(define (ert--result-type-p type actual)
+  (cond
+   [(nil? type) False]
+   [(or (eq? type True) (eq? type 't)) True]
+   [(and (symbol? type) (string=? (symbol->string type) ":passed"))
+    (eq? actual 'passed)]
+   [(and (symbol? type) (string=? (symbol->string type) ":failed"))
+    (eq? actual 'failed)]
+   [(eq? type 'passed) (eq? actual 'passed)]
+   [(eq? type 'failed) (eq? actual 'failed)]
+   [(and (pair? type) (eq? (car type) 'and))
+    (if (pair? (cdr type))
+        (and (ert--result-type-p (cadr type) actual)
+             (ert--result-type-p (cons 'and (cddr type)) actual))
+      True)]
+   [(and (pair? type) (eq? (car type) 'or))
+    (if (pair? (cdr type))
+        (or (ert--result-type-p (cadr type) actual)
+            (ert--result-type-p (cons 'or (cddr type)) actual))
+      False)]
+   [(and (pair? type) (eq? (car type) 'not))
+    (and (= (length type) 2)
+         (not (ert--result-type-p (cadr type) actual)))]
+   [else False]))
+
+(define (ert-test-result-expected-p test result)
+  (if (ert-test-p test)
+      (ert--result-type-p
+       (list-ref test 4)
+       (if (ert-test-passed-p result) 'passed 'failed))
+    (error "ert-test-result-expected-p expects an ERT test")))
+
+(define (ert-fail [message])
+  (setq ert--current-test-failed True)
+  (setq ert--current-test-failure-condition
+        (list 'ert-test-failed message))
+  False)
+
+(define (ert--assert value)
+  (if value
+      value
+    (begin
+      (setq ert--current-test-failed True)
+      (unless ert--current-test-failure-condition
+        (setq ert--current-test-failure-condition
+              '(ert-test-failed "assertion failed")))
+      False)))
+
+(define (ert--normalize-error-condition condition)
+  (if (eq? condition 'misc-error)
+      'error
+    condition))
+
+(define (ert--error-type-matches-p expected actual)
+  (or (eq? expected actual)
+      (and (eq? expected 'error)
+           (not (eq? actual 'ert--no-error)))))
+
+(define (ert--should-error thunk expected-type)
+  (let ([result
+         (catch True
+           (lambda () (funcall thunk) 'ert--no-error)
+           (lambda (condition data)
+             (cons (ert--normalize-error-condition condition) data)))])
+    (if (eq? result 'ert--no-error)
+        (error "should-error form did not signal")
+      (if (and (not (nil? expected-type))
+               (not (ert--error-type-matches-p expected-type (car result))))
+          (ert-fail "should-error signaled an unexpected condition type")
+        result))))
+
+(define (ert--selector-member-p value candidates)
+  (if (pair? candidates)
+      (let ([candidate (car candidates)])
+        (if (or (eq? value candidate)
+                (and (ert-test-p value)
+                     (symbol? candidate)
+                     (eq? (ert-test-name value) candidate)))
+          True
+          (ert--selector-member-p value (cdr candidates))))
+    False))
+
+(define (ert--test-selected-p selector name test)
+  (cond
+   [(or (eq? selector True) (eq? selector 't)) True]
+   [(nil? selector) False]
+   [(String? selector)
+    (not (nil? (string-match selector (symbol->string name))))]
+   [(symbol? selector) (eq? selector name)]
+   [(ert-test-p selector) (eq? (ert-test-name selector) name)]
+   [(and (pair? selector) (eq? (car selector) 'member))
+    (ert--selector-member-p test (cdr selector))]
+   [(and (pair? selector) (eq? (car selector) 'eql))
+    (and (= (length selector) 2)
+         (ert--selector-member-p test (cdr selector)))]
+   [(and (pair? selector) (eq? (car selector) 'tag))
+    (and (= (length selector) 2)
+         (ert--selector-member-p (cadr selector) (ert-test-tags test)))]
+   [(and (pair? selector) (eq? (car selector) 'and))
+    (if (pair? (cdr selector))
+        (if (ert--test-selected-p (cadr selector) name test)
+            (ert--test-selected-p (cons 'and (cddr selector)) name test)
+          False)
+      True)]
+   [(and (pair? selector) (eq? (car selector) 'or))
+    (if (pair? (cdr selector))
+        (if (ert--test-selected-p (cadr selector) name test)
+            True
+          (ert--test-selected-p (cons 'or (cddr selector)) name test))
+      False)]
+   [(and (pair? selector) (eq? (car selector) 'not))
+    (and (= (length selector) 2)
+         (not (ert--test-selected-p (cadr selector) name test)))]
+   [else False]))
+
+(define (ert--deftest-options [forms] [expected-result-type] [tags] -> Syntax)
+  (if (= (syntax-list-length forms) 0)
+      (syntax-list expected-result-type tags forms)
+    (let ([key (syntax-list-ref forms 0)])
+      (if (== (syntax-kind key) "keyword")
+          (if (< (syntax-list-length forms) 2)
+              (syntax-error key "ERT test keyword requires a value")
+            (let ([key-name (syntax-keyword-text key)]
+                  [value (syntax-list-ref forms 1)]
+                  [remaining (syntax-list-tail
+                              (syntax-list-tail forms))])
+              (cond
+               [(== key-name "expected-result")
+                (ert--deftest-options remaining value tags)]
+               [(== key-name "tags")
+                (ert--deftest-options remaining expected-result-type value)]
+               [else
+                (syntax-error key "unsupported ert-deftest keyword")])))
+        (syntax-list expected-result-type tags forms)))))
+
+(define (ert--run-tests tests selector)
+  (when (pair? tests)
+    (let ([test (car tests)]
+          [name (ert-test-name (car tests))])
+      (when (ert--test-selected-p selector name test)
+        (setq ert--selected-test-count (+ ert--selected-test-count 1))
+        (let ([result (ert-run-test test)])
+          (if (ert-test-result-expected-p test result)
+              (if (ert-test-passed-p result)
+                  (begin
+                    (setq ert--passed-test-count (+ ert--passed-test-count 1))
+                    (display "PASS ")
+                    (display (symbol->string name))
+                    (display "\n"))
+                (begin
+                  (setq ert--expected-failure-count
+                        (+ ert--expected-failure-count 1))
+                  (display "XFAIL ")
+                  (display (symbol->string name))
+                  (display ": expected failure ")
+                  (display (format f "~a" result))
+                  (display "\n")))
+            (begin
+              (setq ert--failed-test-count (+ ert--failed-test-count 1))
+              (display "FAIL ")
+              (display (symbol->string name))
+              (display (if (ert-test-passed-p result)
+                           ": unexpected pass"
+                         (string-append ": " (format f "~a" result))))
+              (display "\n")))))
+      (ert--run-tests (cdr tests) selector))))
+
+(define (ert--select-tests tests selector)
+  (if (pair? tests)
+      (let ([test (car tests)])
+        (if (ert--test-selected-p selector (ert-test-name test) test)
+            (cons test (ert--select-tests (cdr tests) selector))
+          (ert--select-tests (cdr tests) selector)))
+    (list)))
+
+(define (ert-select-tests [selector] . [universe])
+  "Return tests matching an ERT selector from an optional universe."
+  (let ([tests
+         (if (pair? universe)
+             (if (or (eq? (car universe) True) (eq? (car universe) 't))
+                 ert--tests
+               (car universe))
+           ert--tests)])
+    (ert--select-tests tests selector)))
+
+(define (ert-run-tests-batch selector)
+  "Run registered tests selected by an ERT selector."
+  (setq ert--selected-test-count 0)
+  (setq ert--passed-test-count 0)
+  (setq ert--expected-failure-count 0)
+  (setq ert--failed-test-count 0)
+  (let ([tests (ert-select-tests selector)])
+    (when (and (not (or (eq? selector True) (eq? selector 't) (nil? selector)))
+               (not (pair? tests)))
+      (error "ERT selector matched no tests"))
+    (ert--run-tests tests True))
+  (display "Ran ")
+  (display (format f "~a" ert--selected-test-count))
+  (display " tests: ")
+  (display (format f "~a" ert--passed-test-count))
+  (display " passed, ")
+  (display (format f "~a" ert--expected-failure-count))
+  (display " expected failures, ")
+  (display (format f "~a" ert--failed-test-count))
+  (display " failed\n")
+  (= ert--failed-test-count 0))
+
+(define (ert-run-tests-batch-and-exit selector)
+  "Run selected ERT tests and return true only when all selected tests pass."
+  (ert-run-tests-batch selector))
+
+(define (ert-deftest [name] [arguments] . [body] -> Syntax)
+  (let* ([forms (syntax-list-tail (quote (begin . body)))]
+         [has-documentation
+          (if (> (syntax-list-length forms) 0)
+              (syntax-string? (syntax-list-ref forms 0))
+            False)]
+         [documentation
+          (if has-documentation
+              (syntax-list-ref forms 0)
+            (syntax-string ""))]
+         [forms-after-documentation
+          (if has-documentation (syntax-list-tail forms) forms)]
+         [parsed
+          (ert--deftest-options
+           forms-after-documentation
+           (syntax-keyword "passed")
+           (syntax-symbol "nil"))]
+         [expected-result-type (syntax-list-ref parsed 0)]
+         [tags (syntax-list-ref parsed 1)]
+         [tags-expression
+          (syntax-list (syntax-symbol "syntax-quote") tags)]
+         [body-syntax (syntax-list-ref parsed 2)])
+    (syntax-list
+     (syntax-symbol "begin")
+     (syntax-list
+      (syntax-symbol "define")
+      name
+      (syntax-lambda arguments body-syntax))
+     (syntax-list
+      (syntax-symbol "ert--register-test")
+      (syntax-list (syntax-symbol "quote") name)
+      name
+      documentation
+      expected-result-type
+      tags-expression))))
+
+(define (should [form] -> Syntax)
+  (let ([expression
+         (if (syntax-quoted? form)
+             (syntax-list (syntax-symbol "syntax-quote") form)
+           form)])
+    (syntax-list
+     (syntax-symbol "ert--assert")
+     expression)))
+
+(define (should-not [form] -> Syntax)
+  (let ([expression
+         (if (syntax-quoted? form)
+             (syntax-list (syntax-symbol "syntax-quote") form)
+           form)])
+    (syntax-list
+     (syntax-symbol "begin")
+     (syntax-list
+      (syntax-symbol "ert--assert")
+      (syntax-list (syntax-symbol "not") expression))
+     (syntax-symbol "nil"))))
+
+(define (should-error [form] . [options] -> Syntax)
+  (let* ([expression
+          (if (syntax-quoted? form)
+              (syntax-list (syntax-symbol "syntax-quote") form)
+            form)]
+         [option-syntax (syntax-list-tail (quote (begin . options)))]
+         [expected-type
+          (if (> (syntax-list-length option-syntax) 1)
+              (syntax-list
+               (syntax-symbol "quote")
+               (syntax-list-ref option-syntax 1))
+            (syntax-symbol "nil"))])
+    (syntax-list
+     (syntax-symbol "ert--should-error")
+     (syntax-lambda
+      (syntax-list)
+      (syntax-list expression))
+     expected-type)))

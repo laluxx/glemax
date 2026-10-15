@@ -1,0 +1,30 @@
+(primitive-load "init.mon")
+
+(define (scroll-context-test-start context-lines name)
+  (let ((buffer (get-buffer-create name)))
+    (set-buffer buffer)
+    (set-window-buffer (selected-window) buffer)
+    (insert (make-string 5000 (Char 120)))
+    (goto-char 0)
+    (set-window-point (selected-window) 0)
+    (unless (= (window-point (selected-window)) 0)
+      (error "Scroll test window point did not reset to buffer start"))
+    (setq next-screen-context-lines context-lines)
+    (keychord-process-key "C-v")
+    (window-start)))
+
+(define scroll-context-start-2
+  (scroll-context-test-start 2 "*scroll-context-2*"))
+(define scroll-context-start-8
+  (scroll-context-test-start 8 "*scroll-context-8*"))
+
+(report-test "context-lines-2-window-start" scroll-context-start-2)
+(unless (= scroll-context-start-2 845)
+  (error "G0 two-context-line scroll position changed"))
+(report-test "context-lines-8-window-start" scroll-context-start-8)
+(unless (= scroll-context-start-8 0)
+  (error "G0 eight-context-line scroll position changed"))
+
+(unless (> scroll-context-start-2 scroll-context-start-8)
+  (error "Changing next-screen-context-lines did not change page overlap"))
+(display "ok: G0 scroll positions match captured C data\n")

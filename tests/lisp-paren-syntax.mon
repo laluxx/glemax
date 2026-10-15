@@ -1,0 +1,27 @@
+:TEST-ID glemax.editor.lisp-paren-syntax
+:TEST-CONTEXT glemax.editor.elisp-reader
+:TEST-PURPOSE Verify parenthesized Elisp letrec and cond forms in Monad.
+:TEST-ATOM elisp-parenthesized-binding-and-conditional-forms
+:TEST-EXPECT Both letrec and cond assertions pass.
+:TEST-TIER regression
+(primitive-load "init.mon")
+
+(defun lisp-paren-syntax-probe (value)
+  "Exercise Emacs Lisp binding and cond delimiters in Monad source."
+  (letrec ((identity (lambda (item) item)))
+    (cond
+     (else (identity value)))))
+
+(unless (string=? (lisp-paren-syntax-probe "value") "value")
+  (error "parenthesized letrec did not bind its local function"))
+
+(defun lisp-paren-cond-probe (value)
+  (cond
+   ((= value 0) 1)
+   (else 2)))
+(unless (= (lisp-paren-cond-probe 0) 1)
+  (error "parenthesized cond did not select its matching clause"))
+(unless (= (lisp-paren-cond-probe 9) 2)
+  (error "parenthesized cond did not select its else clause"))
+
+(display "ok: Emacs-style parenthesized letrec and cond syntax\n")

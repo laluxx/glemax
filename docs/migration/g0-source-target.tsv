@@ -1,0 +1,19 @@
+current_owner_tu	registered_items	families	candidate_m_tasks	declared_dependencies	maintainer	deletion_gate
+src/buffer.c	1	interactive command	m-buffer-core,m-rope,m-wrap,m-render-caches	m-buffer-core,m-edit-diff,m-g1-abi,m-identity,m-render-display,m-rope,m-textprop	UNASSIGNED	pending per-symbol caller and parity audit
+src/edit.c	2	callback registration	m-first-command,m-motion,m-edit-commands,m-regions,m-search,m-command-state	m-edit-commands,m-edit-transaction,m-first-command,m-g0-golden,m-g1-abi,m-marker-core,m-motion	UNASSIGNED	pending per-symbol caller and parity audit
+src/faces.c	18	Lisp primitive	m-theme,m-font-metrics,m-render-editor	m-font-shaping,m-live-metadata,m-render-display,m-render-editor,m-vk-abi,m-window-core	UNASSIGNED	pending per-symbol caller and parity audit
+src/fileio.c	4	Lisp primitive	m-fileio,m-platform-files,m-platform-watch	m-buffer-core,m-platform-files,m-platform-reactor,m-platform-syscalls	UNASSIGNED	pending per-symbol caller and parity audit
+src/frame.c	27	Lisp primitive	m-frames,m-platform-window,m-vk-swapchain	m-platform-wayland,m-platform-window,m-platform-x11,m-vk-device,m-vk-swapchain,m-window-core	UNASSIGNED	pending per-symbol caller and parity audit
+src/fringe.c	3	Lisp primitive	m-status-ui	m-render-editor	UNASSIGNED	pending per-symbol caller and parity audit
+src/glemax.c	2	Lisp primitive	m-bootstrap,m-dual-build,m-platform-lifecycle	m-layout,m-live-core,m-platform-lifecycle,m-platform-syscalls	UNASSIGNED	pending per-symbol caller and parity audit
+src/lisp.c	422	Lisp primitive,callback registration,interactive command,native command publication,native key action	m-first-command,m-edit-commands,m-command-state,m-language-personalities,m-live-metadata,m-automation,m-reified-objects	m-edit-commands,m-edit-transaction,m-g0-golden,m-g1-abi,m-identity,m-keymaps,m-language-personalities,m-live-core,m-live-metadata,m-motion	UNASSIGNED	pending per-symbol caller and parity audit
+src/lisp_compat.c	3	Lisp primitive	m-language-personalities,m-live-metadata,m-automation	m-edit-transaction,m-keymaps,m-live-core,m-live-metadata	UNASSIGNED	pending per-symbol caller and parity audit
+src/main.c	10	callback registration	m-bootstrap,m-platform-lifecycle,m-keymaps,m-platform-reactor,m-input-runtime,m-vterm-input,m-platform-window	m-g1-abi,m-input-runtime,m-live-core,m-live-publication,m-platform-lifecycle,m-platform-reactor,m-platform-syscalls,m-platform-wayland,m-platform-x11,m-vterm-baseline	UNASSIGNED	pending per-symbol caller and parity audit
+src/marker.c	9	Lisp primitive	m-marker-core,m-regions	m-buffer-core,m-marker-core,m-motion	UNASSIGNED	pending per-symbol caller and parity audit
+src/minibuf.c	36	Lisp primitive,native command publication	m-minibuffer	m-buffer-core,m-keymaps	UNASSIGNED	pending per-symbol caller and parity audit
+src/paren.c	8	Lisp primitive	m-highlighting	m-textprop,m-work-budget	UNASSIGNED	pending per-symbol caller and parity audit
+src/textprop.c	12	Lisp primitive	m-textprop,m-test-editor-props	m-buffer-core,m-edit-diff,m-edit-transaction	UNASSIGNED	pending per-symbol caller and parity audit
+src/theme.c	7	Lisp primitive,interactive command	m-theme	m-live-metadata,m-render-editor	UNASSIGNED	pending per-symbol caller and parity audit
+src/treesit.c	11	Lisp primitive	m-highlighting	m-textprop,m-work-budget	UNASSIGNED	pending per-symbol caller and parity audit
+src/undo.c	7	Lisp primitive	m-undo-core,m-edit-transaction	m-buffer-core,m-identity,m-marker-core,m-undo-core	UNASSIGNED	pending per-symbol caller and parity audit
+src/wm.c	4	Lisp primitive	m-window-core,m-window-scroll,m-render-display,m-status-ui,m-interactions	m-buffer-core,m-identity,m-input-runtime,m-render-editor,m-textprop,m-vk-commands,m-vterm-damage,m-window-core,m-wrap	UNASSIGNED	pending per-symbol caller and parity audit

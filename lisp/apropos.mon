@@ -1,0 +1,144 @@
+;; apropos.mon --- apropos-style help buffers for Glemax  -*- lexical-binding: t -*-
+;;
+;; Adapted for Monad and Glemax from GNU Emacs apropos.el.
+;; Copyright (C) 1989-2026 Free Software Foundation, Inc.
+;;
+;; This program is free software: you can redistribute it and/or modify it
+;; under the terms of the GNU General Public License as published by the Free
+;; Software Foundation, either version 3 of the License, or (at your option)
+;; any later version.
+;;
+;; This program is distributed in the hope that it will be useful, but WITHOUT
+;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;; FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+;; more details.
+;;
+;; You should have received a copy of the GNU General Public License along
+;; with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+(define apropos-mode-map (make-sparse-keymap))
+
+(define (apropos-next-symbol)
+  "Move point to the next symbol in an Apropos buffer."
+  (interactive "")
+  (let ([position (next-single-property-change 'apropos-symbol (point))])
+    (while (and (< position (point-max))
+                (nil? (get-text-property position 'apropos-symbol)))
+      (set! position (next-single-property-change 'apropos-symbol position)))
+    (when (< position (point-max)) (goto-char position))))
+
+(define (apropos-previous-symbol)
+  "Move point to the previous symbol in an Apropos buffer."
+  (interactive "")
+  (let ([position (previous-single-property-change 'apropos-symbol (point))])
+    (while (and (> position (point-min))
+                (nil? (get-text-property position 'apropos-symbol)))
+      (set! position (previous-single-property-change 'apropos-symbol position)))
+    (when (not (nil? (get-text-property position 'apropos-symbol)))
+      (goto-char position))))
+
+(define (apropos-follow)
+  "Activate the Apropos entry on this line."
+  (interactive "")
+  (let* ([start (line-beginning-position)]
+         [limit (line-end-position)]
+         [position start])
+    (while (and (< position limit)
+                (nil? (get-text-property position 'button)))
+      (set! position (next-single-property-change 'button position)))
+    (if (and (< position limit)
+             (not (nil? (get-text-property position 'button))))
+        (push-button position)
+        (message "No Apropos entry on this line"))))
+
+(define-derived-mode apropos-mode special-mode "Apropos"
+  "Major mode for following links in Apropos results."
+  (use-local-map apropos-mode-map)
+  (goto-char (point-min))
+  (%buffer-set-read-only t))
+
+(define (apropos-type-button-action position)
+  "Describe the function or variable represented by POSITION."
+  (goto-char position)
+  (let ([name (get-text-property position 'apropos-symbol)]
+        [kind (get-text-property position 'apropos-kind)])
+    (if (eq? kind 'variable)
+        (%describe-variable-by-name name)
+        (%describe-function-by-name name))))
+
+(define (apropos--insert-result-rows entries help-echo)
+  (unless (nil? entries)
+    (let* ([entry (car entries)]
+           [name (car entry)]
+           [legacy-description (cdr entry)]
+           [structured (not (String? legacy-description))]
+           [kind (if structured (cadr entry) 'function)]
+           [description (if structured (caddr entry) legacy-description)]
+           [kind-label (if structured
+                           (string-append (symbol->string kind) "  ")
+                           "")]
+           [start (point)]
+           [label-length (string-length name)]
+           [face (if (eq? kind 'variable)
+                     'font-lock-variable-name-face
+                     'font-lock-function-name-face)])
+      (insert (string-append name "\n"))
+      (make-text-button
+       start (+ start label-length)
+       'face face
+       'help-echo help-echo
+       'action apropos-type-button-action
+       'apropos-symbol name
+       'apropos-kind kind)
+      (insert (string-append "  " kind-label description "\n\n"))
+      (apropos--insert-result-rows (cdr entries) help-echo))))
+
+(define (apropos--insert-results heading empty-line results help-echo)
+  (let* ([old-buffer (current-buffer)]
+         [buffer (get-buffer-create "*Apropos*")])
+    (set-buffer buffer)
+    (%buffer-set-read-only f)
+    (delete-region 0 (buffer-size-current))
+    (insert heading)
+    (if (nil? results)
+        (insert empty-line)
+        (apropos--insert-result-rows results help-echo))
+    (apropos-mode)
+    (set-buffer old-buffer)
+    (display-buffer buffer)))
+
+(define (apropos--insert-type-results query results)
+  (apropos--insert-results
+   (string-append "Functions matching type: " query "\n\n")
+   "No functions match this type fragment.\n"
+   results
+   "RET: describe this function"))
+
+(define (apropos--insert-command-results pattern results)
+  (apropos--insert-results
+   (string-append "Commands matching: " pattern "\n\n")
+   "No commands match this pattern.\n"
+   results
+   "RET: describe this command"))
+
+(define (apropos--insert-documentation-results pattern results)
+  (apropos--insert-results
+   (string-append "Documentation matching: " pattern "\n\n")
+   "No matching documentation.\n"
+   results
+   "RET: describe this function or variable"))
+
+(define (apropos-type)
+  "Search Monad functions by inferred type and show Apropos results."
+  (interactive "")
+  (let* ([candidates (%function-type-search-candidates)]
+         [query (read-from-minibuffer-with-completion
+                 "Search function type: " "" candidates f
+                 'apropos-type-history)]
+         [results (%function-type-search-results query)])
+    (apropos--insert-type-results query results)))
+
+(define-key apropos-mode-map "RET" apropos-follow)
+(define-key apropos-mode-map "n" apropos-next-symbol)
+(define-key apropos-mode-map "p" apropos-previous-symbol)
+(define-key apropos-mode-map "q" kill-buffer-and-window)

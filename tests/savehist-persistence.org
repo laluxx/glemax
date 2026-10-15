@@ -1,0 +1,68 @@
+#+TITLE: Savehist persistence and lifecycle regression
+
+* Contract
+
+=sh tests/savehist-persistence.sh= executes the public batch editor with the
+single Monad image.  It saves all four standard minibuffer histories and
+additional String, List, and Symbol variables, restores an already-defined
+value, saves/loads the same filename twice, then restores everything into a
+fresh editor process.  Quoted compound values, escaped quotes/newlines, and
+paths containing spaces must retain their exact values.
+=savehist-save-minibuffer= set to False omits histories while continuing to
+save configured additional variables.  A malformed history file retains the
+compiler's source diagnostic and reports the load failure instead of announcing
+that the history was restored.
+
+The mode packet verifies that =savehist-mode= stays callable while its raw
+Boolean state lives in =savehist--enabled=.  Enabling twice must install one
+timer and one exit hook; an exit hook and due timer must save; disabling must
+save once, cancel the timer, and remove the hook.  False autosave intervals
+must leave the mode enabled without a timer.
+
+=sh tests/timer-identity.sh= separately proves that retained timer records keep
+their unique numeric identity across active checks and cancellation.  Two
+timers with the same callback/interval are distinct; cancelling one or
+cancelling it twice must leave the other scheduled.  The existing
+=sh tests/timer-repeat-deadline.sh= protects deadline scheduling.
+
+* Diagnosed failures
+
+- The image loader originally rejected extensionless history filenames.
+- Redefining an existing variable emitted a duplicate permanent ORC getter.
+  The getter now remains a declaration of the original getter, which reads
+  the same raw persistent cell.  The Monad C live-binding regression verifies
+  stable scalar address, an already-compiled reader, and String redefinition.
+- Startup's once-only file cache originally skipped the second history load.
+  Explicit =load= now reloads through the single image; startup and
+  =primitive-load= retain their existing once-only behavior.
+- The mode name collided with its Boolean state and the migrated procedure
+  called only save/load instead of the complete enable/disable helpers.
+- Timer pointer identity failed when persistent value snapshots produced an
+  equivalent list allocation.  The existing unique timer ID is the identity.
+- Additional List/Symbol values were emitted without quotation, evaluating
+  their contents as code on reload.
+
+These focused tests do not certify every savehist customization, arbitrary
+unprintable values, or general Guile-era feature parity.  The coordinator
+records integrated public/sanitizer proof in =../etc/TODO.org= and updates
+=../docs/module-compatibility.md=.
+
+* Outstanding compiler boundary
+
+=sh tests/savehist-persistence.sh nullable-setting= currently fails because a
+native Int setting initialized to 300 still reads as 300 after a host =setq=
+of False.  The mode packet reaches the same exact assertion.  A False
+autosave interval must mean disabled, while numeric zero remains a valid
+numeric interval.  Testing =interval > 0= would hide this type/storage error
+and change those semantics.
+
+An explicit =Int?= value declaration currently does not repair that contract.
+A constant conditional with Int/False branches infers a dynamic boxed slot
+and accepts the write, but deliberately forcing that representation would
+not satisfy the raw native embedding target.  This packet leaves the failing
+assertion in place for a real nullable/inference/storage repair.
+
+Every normal batch invocation rejects emitted compiler/runtime diagnostics
+and requires =SAVEHIST-TEST-PASS= after its assertions, in addition to checking
+the process exit status.  Compiler error recovery must not produce a passing
+test merely by permitting later forms or shell commands to execute.

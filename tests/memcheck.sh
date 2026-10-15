@@ -18,7 +18,7 @@
 #    is run at two iteration counts and the totals compared: equal totals mean
 #    the operation is leak-free, a rising total means it leaks per call.
 #
-# A case file defines (work n) and may assume `rep' from _base.scm, which is
+# A case file defines (work n) and may assume `rep' from _base.mon, which is
 # loaded first.  rep swallows errors, so probing an operation glemax does not
 # implement yet does not abort the rest of the case.
 set -uo pipefail
@@ -27,7 +27,7 @@ cd "$root"
 
 bin=${GLEMAX_ASAN_BIN:-$root/glemax_asan}
 cases_dir=$root/tests/mem/cases
-base=$cases_dir/_base.scm
+base=$cases_dir/_base.mon
 
 if [[ ! -x $bin ]]; then
   echo "memcheck: $bin not found; run 'make asan' first" >&2
@@ -53,10 +53,10 @@ leak_allocs() { # leak_allocs N <casefile> -> allocation count
   run "$2" "$1" | grep -oE 'leaked in [0-9]+ alloc' | grep -oE '[0-9]+' | head -1
 }
 
-for f in "$cases_dir"/*.scm; do
+for f in "$cases_dir"/*.mon; do
   [[ -e $f ]] || continue
   case $(basename "$f") in _*) continue ;; esac
-  name=$(basename "$f" .scm)
+  name=$(basename "$f" .mon)
   if (($#)) && [[ " $* " != *" $name "* ]]; then continue; fi
 
   small=2; big=150

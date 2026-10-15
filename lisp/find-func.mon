@@ -1,0 +1,639 @@
+(defvar find-library-source-path nil
+  "Directories searched by `find-library'; nil uses `load-path'.")
+
+(defvar find-library-include-other-files t
+  "Whether library completion includes files other than .mon source files.")
+
+(defvar find-library-history nil
+  "History of library names read by `find-library'.")
+
+(defvar find-library--not-found "#<find-library-not-found>")
+
+(defvar find-function-read-history nil
+  "History of function names read by source navigation commands.")
+
+(defvar find-variable-read-history nil
+  "History of variable names read by source navigation commands.")
+
+(defvar find-face-read-history nil
+  "History of face names read by source navigation commands.")
+
+(defvar find-function-recenter-line 1
+  "Window line used to recenter a located definition; nil centers it.")
+
+(defvar find-function-after-hook nil
+  "Hook run after a function or library source buffer is selected.")
+
+(defvar find-function-regexp-alist
+  (list
+   (car (acons nil
+               "^[[:blank:]]*[(](defun|define-derived-mode)[[:space:]]+%s([[:space:]]|[)])|^[[:blank:]]*[(]define[[:space:]]+[(][[:space:]]*%s([[:space:]]|[)])"
+               nil))
+   (car (acons 'defvar
+               "^[[:blank:]]*[(](defvar|defvar-local|defconst)[[:space:]]+%s([[:space:]]|[)])|^[[:blank:]]*[(]define[[:space:]]+%s([[:space:]]|[)])"
+               nil))
+   (car (acons 'defface
+               "^[[:blank:]]*[(]defface[[:space:]]+'?%s([[:space:]]|[)])"
+               nil))
+   (car (acons 'defalias
+               "^[[:blank:]]*[(]defalias[[:space:]]+'?%s([[:space:]]|[)])"
+               nil))
+   (car (acons 'feature
+               "^[[:blank:]]*[(]provide[[:space:]]+'?%s([[:space:]]|[)])"
+               nil)))
+  "Source searchers keyed by definition type.
+String values are regexp templates and receive the quoted symbol name as
+their `%s' argument.  A procedure value is called with the symbol while the
+candidate source buffer is current; it should search from the beginning and
+return non-nil on a match.  A symbol value names a variable containing one of
+those searchers.")
+
+(defvar find-function-mode-map (make-sparse-keymap))
+
+(defvar find-function-mode--enabled nil
+  "Non-nil when find-function commands are installed on the global map.")
+
+(defvar find-function-mode-lower-precedence nil
+  "If non-nil, leave existing global bindings untouched.")
+
+(defvar find-function-mode--saved-bindings nil)
+
+(define find-function-mode--key-sequences
+  (list "C-x F" "C-x 4 F" "C-x 5 F"
+        "C-x K" "C-x 4 K" "C-x 5 K"
+        "C-x V" "C-x 4 V" "C-x 5 V"
+        "C-x L" "C-x 4 L" "C-x 5 L"))
+
+(defun find-library--directories ()
+  (if (nil? find-library-source-path)
+      load-path
+      find-library-source-path))
+
+(defun find-library-suffixes ()
+  "Return the source suffixes supported by `find-library'."
+  (list ".mon"))
+
+(defun find-library--source-name-p (name)
+  (let ((length (string-length name)))
+    (and (>= length 4)
+         (string=? (substring name (- length 4) length) ".mon"))))
+
+(defun find-library--completion-name (filename)
+  (if (find-library--source-name-p filename)
+      (substring filename 0 (- (string-length filename) 4))
+      filename))
+
+(defun find-library--directory-candidate-loop (entries directory)
+  (if (nil? entries)
+      '()
+      (let* ((filename (car entries))
+             (candidate (expand-file-name filename directory))
+             (rest (find-library--directory-candidate-loop
+                    (cdr entries) directory))
+             (source (find-library--source-name-p filename))
+             (usable (and (not (string=? filename "."))
+                          (not (string=? filename ".."))
+                          (not (file-directory? candidate))
+                          (or source find-library-include-other-files))))
+        (if usable
+            (cons (find-library--completion-name filename) rest)
+            rest))))
+
+(defun find-library--directory-candidates (directory)
+  (if (file-directory? directory)
+      (find-library--directory-candidate-loop (directory-files directory)
+                                               directory)
+      '()))
+
+(defun find-library--completion-candidates (directories)
+  (let ((paths directories)
+        (candidates '()))
+    (while (pair? paths)
+      (set! candidates
+            (append candidates
+                    (find-library--directory-candidates (car paths))))
+      (set! paths (cdr paths)))
+    candidates))
+
+(defun find-library--filename (library)
+  (if (find-library--source-name-p library)
+      library
+      (string-append library ".mon")))
+
+(defun find-library--missing-p (filename)
+  (if (nil? filename)
+      t
+      (string=? filename find-library--not-found)))
+
+(defun find-library--missing-result (library)
+  (message (string-append "Cannot find library: " library))
+  find-library--not-found)
+
+(defun find-library-name (library)
+  "Return the source filename for LIBRARY, searching configured paths."
+  (let* ((filename (find-library--filename library))
+         (directories (find-library--directories))
+         (exact (%find-library-in-path library directories))
+         (path (if (find-library--missing-p exact)
+                   (%find-library-in-path filename directories)
+                   exact))
+         (feature-source
+          (if (find-library--missing-p path)
+              (%feature-source-file (string->symbol library))
+              nil))
+         (loaded-source
+          (if (and (find-library--missing-p path)
+                   (nil? feature-source))
+              (%loaded-module-source library)
+              nil)))
+    (if (not (find-library--missing-p path))
+        path
+        (cond
+         ((not (nil? feature-source)) feature-source)
+         ((not (nil? loaded-source)) loaded-source)
+         (else (find-library--missing-result library))))))
+
+(defun find-library--default-name (candidates)
+  (let ((symbol (symbol-at-point)))
+    (if (nil? symbol) "" (symbol->string symbol))))
+
+(defun find-func--switch-buffer-other-window (buffer)
+  "Display BUFFER in another window and select that window."
+  (let ((window (display-buffer buffer)))
+    (if (nil? window)
+        (begin
+          (other-window 1)
+          (switch-to-buffer buffer))
+        (select-window window))))
+
+(defun read-library-name ()
+  "Read a library name using the source directories as completion candidates."
+  (let* ((candidates (find-library--completion-candidates
+                      (find-library--directories)))
+         (point-name (find-library--default-name candidates))
+         (default (if (member point-name candidates) point-name "")))
+    (read-from-minibuffer-with-library-completion
+     "Find library: " default candidates f 'find-library-history)))
+
+(defun find-library-do-it-with-switch (library destination)
+  "Visit LIBRARY using DESTINATION and run `find-function-after-hook'."
+  (let ((filename (find-library-name library)))
+    (if (not (find-library--missing-p filename))
+        (let ((buffer (find-file-noselect filename)))
+          (cond
+           ((eq? destination 'other-window)
+            (find-func--switch-buffer-other-window buffer))
+           ((eq? destination 'other-frame)
+            (switch-to-buffer-other-frame buffer))
+           (else
+            (switch-to-buffer buffer)))
+          (run-hooks 'find-function-after-hook)
+          buffer)
+        find-library--not-found)))
+
+(defun find-library (library)
+  "Visit the Monad source file for LIBRARY.
+Interactively, prompt using libraries in `find-library-source-path' or
+`load-path'.  `find-library-include-other-files' controls completion names."
+  (find-library-do-it-with-switch
+   (if (and (called-interactively-p) (nil? library))
+       (read-library-name)
+       library)
+   'current-buffer))
+
+(defun find-library-other-window (library)
+  "Visit LIBRARY in another window."
+  (find-library-do-it-with-switch
+   (if (and (called-interactively-p) (nil? library))
+       (read-library-name)
+       library)
+   'other-window))
+
+(defun find-library-other-frame (library)
+  "Visit LIBRARY in another frame."
+  (find-library-do-it-with-switch
+   (if (and (called-interactively-p) (nil? library))
+       (read-library-name)
+       library)
+   'other-frame))
+
+(defun find-function-read (prompt candidates history)
+  "Read a source symbol using CANDIDATES and HISTORY."
+  (let ((symbol (symbol-at-point))
+        (default ""))
+    (when (and (not (nil? symbol)) (member symbol candidates))
+      (setq default (symbol->string symbol)))
+    (read-from-minibuffer-with-completion
+     prompt default candidates f history)))
+
+(defun find-function--definition-name-loop (original symbol seen remaining)
+  (if (<= remaining 0)
+      original
+      (let ((name (object-property symbol 'definition-name)))
+        (if (and (symbol? name) (not (eq? name symbol)))
+            (if (member name seen)
+                original
+                (find-function--definition-name-loop
+                 original name (cons symbol seen) (- remaining 1)))
+            symbol))))
+
+(defun find-function--definition-name (symbol)
+  "Return SYMBOL's underlying definition name, if it has one."
+  (find-function--definition-name-loop symbol symbol '() 32))
+
+(defun find-function-noselect (name)
+  "Return (BUFFER . POSITION) for the source definition of NAME.
+Native C procedures resolve to their implementation body when Tree-sitter
+has parsed the C source, with their registration location as fallback."
+  (let* ((name (find-function--definition-name name))
+         (location (%definition-source-buffer-position name)))
+    (if (and location
+             (string-suffix? ".c" (buffer-file-name (car location))))
+        (let ((implementation
+               (%native-function-source-buffer-position name)))
+          (if implementation implementation location))
+        location)))
+
+(defun find-function--resolve-searcher (searcher)
+  "Resolve a regexp variable name, leaving literal regexps and functions intact."
+  (if (and (symbol? searcher) (variable-bound? searcher))
+      (variable-ref searcher)
+      searcher))
+
+(defun find-function--type-regexp (symbol type)
+  (let* ((properties (object-property symbol 'find-function-type-alist))
+         (symbol-alist (if (eq? properties f) '() properties))
+         (symbol-regexp (assq-ref symbol-alist type))
+         (global-regexp (assq-ref find-function-regexp-alist type)))
+    (find-function--resolve-searcher
+     (if (not (nil? symbol-regexp))
+         symbol-regexp
+         global-regexp))))
+
+(defun find-function--search-buffer (buffer symbol regexp)
+  (if (nil? regexp)
+      (cons buffer nil)
+      (%buffer-search-regexp buffer symbol regexp)))
+
+(defun find-function--search-buffer-or-generic (buffer symbol regexp)
+  (let ((result (find-function--search-buffer buffer symbol regexp)))
+    (if (cdr result)
+        result
+        (%buffer-search-regexp
+         buffer symbol
+         "^[[:blank:]]*[(][^ )]+([[:space:]]|;[^\n]*\n)+['(]?%s([[:space:]]|[)])"))))
+
+(defun find-function-C-source (symbol file type)
+  "Return SYMBOL's C definition in FILE, falling back to its registration.
+TYPE is accepted for compatibility; C variable implementation lookup is not
+available unless the native definition has source metadata."
+  (let ((location (%definition-source-buffer-position symbol)))
+    (if (and location
+             (string-contains (buffer-file-name (car location)) file)
+             (or (nil? type) (eq? type 'defvar)))
+        (let ((implementation
+               (%native-function-source-buffer-position symbol)))
+          (if (and implementation
+                   (string-contains
+                    (buffer-file-name (car implementation)) file))
+              implementation
+              location))
+        nil)))
+
+(defun find-function-search-for-symbol (symbol type library)
+  "Return (BUFFER . POSITION) for SYMBOL's definition in LIBRARY.
+TYPE distinguishes function, variable, face, alias, or feature forms. Searches
+use the configured regexp or matcher for the requested definition type."
+  (let ((symbol (find-function--definition-name symbol)))
+    (if (nil? library)
+        (error
+         (string-append "Don't know where "
+                        (if (symbol? symbol) (symbol->string symbol) symbol)
+                        " is defined"))
+        (if (string-suffix? ".c" library)
+            (find-function-C-source symbol library type)
+            (let* ((filename (find-library-name library))
+                   (regexp (find-function--type-regexp symbol type)))
+              (if (find-library--missing-p filename)
+                  nil
+                  (find-function--search-buffer-or-generic
+                   (find-file-noselect filename) symbol regexp)))))))
+
+(defun find-variable-noselect (name)
+  "Return (BUFFER . POSITION) for the variable NAME."
+  (find-function-noselect name))
+
+(defun find-function--alist-set (alist key value)
+  (cond
+   ((nil? alist) (list (car (acons key value nil))))
+   ((eq? (caar alist) key)
+    (cons (car (acons key value nil)) (cdr alist)))
+   (else
+    (cons (car alist)
+          (find-function--alist-set (cdr alist) key value)))))
+
+(defun find-function-update-type-alist (symbol type variable)
+  "Update SYMBOL's `find-function-type-alist' searcher for TYPE."
+  (let ((properties (object-property symbol 'find-function-type-alist)))
+    (set-object-property!
+     symbol 'find-function-type-alist
+     (find-function--alist-set
+      (if (eq? properties f) '() properties)
+      type variable)))
+  variable)
+
+(defun find-face--search-named-candidates (name candidates)
+  (if (nil? candidates)
+      nil
+      (let* ((library (car candidates))
+             (filename (find-library-name library))
+             (regexp (find-function--type-regexp name 'defface)))
+        (if (find-library--missing-p filename)
+            (find-face--search-named-candidates name (cdr candidates))
+            (let ((result
+                   (if (procedure? regexp)
+                       (find-function-search-for-symbol
+                        name 'defface library)
+                       (%file-search-regexp filename name regexp))))
+              (if (not (nil? (cdr result)))
+                  (if (procedure? regexp)
+                      result
+                      (cons (find-file-noselect filename) (cdr result)))
+                  (find-face--search-named-candidates name
+                                                      (cdr candidates))))))))
+
+(defun find-face-noselect (name)
+  "Return the source buffer and declaration position for face NAME."
+  (let ((directories (find-library--directories)))
+    (find-face--search-named-candidates
+     name (find-library--completion-candidates directories))))
+
+(defun find-definition-noselect (name type)
+  "Return (BUFFER . POSITION) for definition NAME of TYPE."
+  (cond
+   ((eq? type 'defvar) (find-variable-noselect name))
+   ((nil? type) (find-function-noselect name))
+   ((eq? type 'defface) (find-face-noselect name))
+   (else nil)))
+
+(defun find-function-library (name)
+  "Return (NAME . SOURCE-FILE) for the definition of NAME."
+  (let* ((name (find-function--definition-name name))
+         (location (%definition-source-location name)))
+    (if (nil? location)
+        nil
+        (cons name (car location)))))
+
+(defun find-function--source-location (name type)
+  (let ((location (find-definition-noselect name type)))
+    (if location
+        location
+        (let ((library (find-function-library name)))
+          (if library
+              (let ((searched
+                     (find-function-search-for-symbol
+                      name type (cdr library))))
+                (if (cdr searched) searched nil))
+              nil)))))
+
+(defun find-function--do-it-with-switch (name destination type)
+  "Visit NAME's definition of TYPE in DESTINATION."
+  (let ((existing-buffers (buffer-list))
+        (origin-point (point)))
+    (let ((buffer-point (find-function--source-location name type)))
+      (if (nil? buffer-point)
+          (begin
+            (message "No source location available")
+            nil)
+          (let ((buffer (car buffer-point))
+                (position (cdr buffer-point)))
+            (when (member buffer existing-buffers)
+              (set-mark origin-point))
+            (cond
+             ((eq? destination 'other-window)
+              (find-func--switch-buffer-other-window buffer))
+             ((eq? destination 'other-frame)
+              (switch-to-buffer-other-frame buffer))
+             (else
+              (switch-to-buffer buffer)))
+            (goto-char position)
+            (recenter find-function-recenter-line)
+            (run-hooks 'find-function-after-hook)
+            nil)))))
+
+(defun find-function-do-it-with-switch (name destination)
+  "Visit NAME's function definition in DESTINATION and run the after hook."
+  (find-function--do-it-with-switch name destination nil))
+
+(defun find-function-do-it (name)
+  "Visit the definition of NAME and position point at its source line."
+  (find-function-do-it-with-switch name 'current-buffer))
+
+(defun function-called-at-point ()
+  "Return the function symbol under point, or nil if it is not callable."
+  (let ((symbol (symbol-at-point)))
+    (if (and symbol
+             (member symbol (%find-function-completion-candidates)))
+        symbol
+        nil)))
+
+(defun variable-at-point ()
+  "Return the variable symbol under point, or nil if it is not defined."
+  (let ((symbol (symbol-at-point)))
+    (if (and symbol
+             (member symbol (%find-variable-completion-candidates)))
+        symbol
+        nil)))
+
+(defun find-function (name)
+  "Visit the definition of function NAME."
+  (interactive
+   (list (find-function-read "Find function: "
+                             (%find-function-completion-candidates)
+                             'find-function-read-history)))
+  (find-function-do-it name))
+
+(defun find-variable (name)
+  "Visit the definition of variable NAME."
+  (interactive
+   (list (find-function-read "Find variable: "
+                             (%find-variable-completion-candidates)
+                             'find-variable-read-history)))
+  (find-function--do-it-with-switch name 'current-buffer 'defvar))
+
+(defun find-face-definition (name)
+  "Visit the definition of face NAME."
+  (interactive
+   (list (find-function-read "Find face: "
+                             (face-names)
+                             'find-face-read-history)))
+  (find-function--do-it-with-switch name 'current-buffer 'defface))
+
+(defun find-function-other-window (name)
+  "Visit function NAME in another window."
+  (interactive
+   (list (find-function-read "Find function in other window: "
+                             (%find-function-completion-candidates)
+                             'find-function-read-history)))
+  (find-function-do-it-with-switch name 'other-window))
+
+(defun find-function-other-frame (name)
+  "Visit function NAME in another frame."
+  (interactive
+   (list (find-function-read "Find function in other frame: "
+                             (%find-function-completion-candidates)
+                             'find-function-read-history)))
+  (find-function-do-it-with-switch name 'other-frame))
+
+(defun find-variable-other-window (name)
+  "Visit variable NAME in another window."
+  (interactive
+   (list (find-function-read "Find variable in other window: "
+                             (%find-variable-completion-candidates)
+                             'find-variable-read-history)))
+  (find-function--do-it-with-switch name 'other-window 'defvar))
+
+(defun find-variable-other-frame (name)
+  "Visit variable NAME in another frame."
+  (interactive
+   (list (find-function-read "Find variable in other frame: "
+                             (%find-variable-completion-candidates)
+                             'find-variable-read-history)))
+  (find-function--do-it-with-switch name 'other-frame 'defvar))
+
+(defun find-function-at-point ()
+  "Find the function at point in another window."
+  (interactive "")
+  (let ((function (function-called-at-point)))
+    (if function
+        (find-function-do-it-with-switch function 'other-window)
+        nil)))
+
+(defun find-variable-at-point ()
+  "Find the variable at point in another window."
+  (interactive "")
+  (let ((variable (variable-at-point)))
+    (if variable
+        (find-function--do-it-with-switch variable 'other-window 'defvar)
+        nil)))
+
+(defun find-function-on-key-do-it (key destination)
+  "Visit the function bound to KEY using DESTINATION."
+  (let ((command (%active-keymap-binding-command key)))
+    (if command
+        (cond
+         ((eq? destination 'other-window)
+          (find-function-do-it-with-switch command 'other-window))
+         ((eq? destination 'other-frame)
+          (find-function-do-it-with-switch command 'other-frame))
+         (else
+          (find-function-do-it command)))
+        (begin
+          (message (string-append "No function is bound to " key))
+          -1))))
+
+(defun find-function-on-key (key)
+  "Find the function invoked by key sequence KEY."
+  (interactive (list (read-from-minibuffer "Find function on key: ")))
+  (find-function-on-key-do-it key 'current-buffer))
+
+(defun find-function-on-key-other-window (key)
+  "Find the function invoked by KEY in another window."
+  (interactive (list (read-from-minibuffer
+                      "Find function on key in other window: ")))
+  (find-function-on-key-do-it key 'other-window))
+
+(defun find-function-on-key-other-frame (key)
+  "Find the function invoked by KEY in another frame."
+  (interactive (list (read-from-minibuffer
+                      "Find function on key in other frame: ")))
+  (find-function-on-key-do-it key 'other-frame))
+
+(define-key find-function-mode-map "C-x L" find-library)
+(define-key find-function-mode-map "C-x 4 L" find-library-other-window)
+(define-key find-function-mode-map "C-x 5 L" find-library-other-frame)
+(define-key find-function-mode-map "C-x F" find-function)
+(define-key find-function-mode-map "C-x 4 F" find-function-other-window)
+(define-key find-function-mode-map "C-x 5 F" find-function-other-frame)
+(define-key find-function-mode-map "C-x K" find-function-on-key)
+(define-key find-function-mode-map "C-x 4 K" find-function-on-key-other-window)
+(define-key find-function-mode-map "C-x 5 K" find-function-on-key-other-frame)
+(define-key find-function-mode-map "C-x V" find-variable)
+(define-key find-function-mode-map "C-x 4 V" find-variable-other-window)
+(define-key find-function-mode-map "C-x 5 V" find-variable-other-frame)
+(keymap-global-set "C-h C-l" find-library)
+(keymap-global-set "C-h M-f" find-function-at-point)
+(keymap-global-set "C-h M-v" find-variable-at-point)
+
+(define find-function-mode
+  (lambda (. arguments)
+    "Enable or disable global keys for find-function commands.
+With no argument, toggle the mode; positive arguments enable it and
+zero or negative arguments disable it."
+    (interactive "P")
+    (let* ((argument (if (nil? arguments) nil (car arguments)))
+           (enabled (if (nil? argument)
+                        (not find-function-mode--enabled)
+                        (> argument 0))))
+      (if (eq? enabled find-function-mode--enabled)
+          find-function-mode--enabled
+          (begin
+            (if enabled
+                (begin
+                  (setq find-function-mode--saved-bindings '())
+                  (for-each
+                   (lambda (key)
+                     (let ((binding
+                            (keymap-binding-command
+                             (current-global-map) key)))
+                       (unless (and find-function-mode-lower-precedence binding)
+                         (setq find-function-mode--saved-bindings
+                               (cons (cons key binding)
+                                     find-function-mode--saved-bindings))
+                         (keymap-global-set
+                          key
+                          (keymap-binding-command find-function-mode-map key)))))
+                   find-function-mode--key-sequences)
+                  (setq find-function-mode--enabled t))
+                (begin
+                  (for-each
+                   (lambda (entry)
+                     (let ((key (car entry))
+                           (binding (cdr entry)))
+                       (if binding
+                           (keymap-global-set key binding)
+                           (keymap-global-unset key))))
+                   find-function-mode--saved-bindings)
+                  (setq find-function-mode--saved-bindings '())
+                  (setq find-function-mode--enabled f)))
+            find-function-mode--enabled)))))
+
+(set-procedure-property! find-library 'interactive-spec "")
+(set-procedure-property! find-library-other-window 'interactive-spec "")
+(set-procedure-property! find-library-other-frame 'interactive-spec "")
+(set-procedure-property! find-library 'interactive-arguments-as-list t)
+(set-procedure-property! find-library-other-window 'interactive-arguments-as-list t)
+(set-procedure-property! find-library-other-frame 'interactive-arguments-as-list t)
+(set-procedure-property! find-function 'interactive-arguments-as-list t)
+(set-procedure-property! find-variable 'interactive-arguments-as-list t)
+(set-procedure-property! find-face-definition 'interactive-arguments-as-list t)
+(set-procedure-property! find-function-other-window 'interactive-arguments-as-list t)
+(set-procedure-property! find-variable-other-window 'interactive-arguments-as-list t)
+(set-procedure-property! find-variable-other-frame 'interactive-arguments-as-list t)
+(set-procedure-property! find-function-other-frame 'interactive-arguments-as-list t)
+(set-procedure-property! find-function-on-key 'interactive-arguments-as-list t)
+(set-procedure-property! find-function-on-key-other-window 'interactive-arguments-as-list t)
+(set-procedure-property! find-function-on-key-other-frame 'interactive-arguments-as-list t)
+(set-procedure-property! find-function-mode 'interactive-arguments-as-list t)
+(set-procedure-property! find-function-at-point 'interactive-spec "")
+(set-procedure-property! find-function-at-point 'interactive-arguments-as-list t)
+(set-procedure-property! find-variable-at-point 'interactive-spec "")
+(set-procedure-property! find-variable-at-point 'interactive-arguments-as-list t)
+
+(defun find-function-setup-keys ()
+  "Enable `find-function-mode' and its source-navigation key bindings."
+  (interactive "")
+  (find-function-mode 1))
+(set-procedure-property! find-function-setup-keys 'interactive-spec "")
+
+(provide 'find-func)

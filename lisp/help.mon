@@ -1,0 +1,229 @@
+;; Help commands for the live Monad image.
+
+(define helpful-mode-map (make-sparse-keymap))
+
+(defface 'helpful-heading
+  '((t (:weight bold)))
+  "Face used for section headings in Help reports.")
+
+(define (helpful--move-source-link forward?)
+  (let ([position (if forward?
+                      (next-single-property-change 'helpful-source-link
+                                                   (point))
+                      (previous-single-property-change 'helpful-source-link
+                                                       (point)))])
+    (if forward?
+        (begin
+          (while (and (< position (point-max))
+                      (nil? (get-text-property position 'helpful-source-link)))
+            (set! position
+                  (next-single-property-change 'helpful-source-link position)))
+          (when (< position (point-max)) (goto-char position)))
+        (begin
+          (while (and (> position (point-min))
+                      (nil? (get-text-property position 'helpful-source-link)))
+            (set! position
+                  (previous-single-property-change 'helpful-source-link
+                                                  position)))
+          (when (and (>= position (point-min))
+                     (get-text-property position 'helpful-source-link))
+            (goto-char position))))))
+
+(define (helpful-next-link)
+  "Move to the next source link in the Help report."
+  (interactive "")
+  (helpful--move-source-link t))
+
+(define (helpful-previous-link)
+  "Move to the previous source link in the Help report."
+  (interactive "")
+  (helpful--move-source-link f))
+
+(define (helpful-visit-reference)
+  "Visit the source location represented by the report at point."
+  (interactive "")
+  (cond
+   [(get-text-property (point) 'helpful-source-link)
+    (help-find-source)]
+   [(get-text-property (point) 'button)
+    (push-button (point))]
+   [else
+    (message "No Help link at point; use TAB to move to a link.")]))
+
+(define (helpful--move-heading forward?)
+  (let ([position (if forward?
+                      (next-single-property-change 'face (point))
+                      (previous-single-property-change 'face (point)))]
+        [heading-face (face-id-from-name "helpful-heading")])
+    (if forward?
+        (begin
+          (while (and (< position (point-max))
+                      (not (equal? (get-text-property position 'face)
+                                   heading-face)))
+            (set! position (next-single-property-change 'face position)))
+          (when (< position (point-max)) (goto-char position)))
+        (begin
+          (while (and (> position (point-min))
+                      (not (equal? (get-text-property position 'face)
+                                   heading-face)))
+            (set! position (previous-single-property-change 'face position)))
+          (when (and (>= position (point-min))
+                     (equal? (get-text-property position 'face) heading-face))
+            (goto-char position))))))
+
+(define (helpful-next-heading)
+  "Move point to the next section heading in the Help report."
+  (interactive "")
+  (helpful--move-heading t))
+
+(define (helpful-previous-heading)
+  "Move point to the previous section heading in the Help report."
+  (interactive "")
+  (helpful--move-heading f))
+
+(define (helpful-callable)
+  "Describe a function, macro, or other callable with its signature and source."
+  (interactive "")
+  (describe-function))
+
+(define (helpful-variable)
+  "Describe a variable, its current value, customization, and documentation."
+  (interactive "")
+  (describe-variable))
+
+(define (helpful--command-candidates names)
+  (if (nil? names)
+      '()
+      (let ([name (car names)])
+        (if (commandp name)
+            (cons name (helpful--command-candidates (cdr names)))
+            (helpful--command-candidates (cdr names))))))
+
+(define (helpful-command)
+  "Describe an interactive command with its signature, bindings, and source."
+  (interactive "")
+  (let ([name (read-from-minibuffer-with-completion
+               "Describe command: " "" (helpful--command-candidates
+                                        (command-names))
+               f 'command-name-history)])
+    (unless (or (nil? name) (string=? name ""))
+      (%describe-function-by-name name))))
+
+(define (helpful-key [key : String])
+  "Read a key sequence and show the full report for its command."
+  (let* ([local-command (keymap-binding-command (current-local-map) key)]
+         [command (if (nil? local-command)
+                      (keymap-binding-command (current-global-map) key)
+                      local-command)])
+    (if (and command (commandp command))
+        (%helpful-describe-procedure command)
+        (help-display-report
+         (string-append key " is not bound to a named interactive command.\n")))))
+
+(define-key helpful-mode-map "n" helpful-next-heading)
+(define-key helpful-mode-map "p" helpful-previous-heading)
+(define-key helpful-mode-map "TAB" helpful-next-link)
+(define-key helpful-mode-map "S-TAB" helpful-previous-link)
+(define-key helpful-mode-map "RET" helpful-visit-reference)
+(define-key helpful-mode-map "s" help-find-source)
+(define-key helpful-mode-map "q" kill-buffer-and-window)
+
+(define-derived-mode helpful-mode special-mode "Help"
+  "Major mode for read-only, navigable Help reports."
+  (use-local-map helpful-mode-map)
+  (goto-char (point-min))
+  (%buffer-set-read-only t))
+
+(for-each (lambda (command)
+            (set-procedure-property! command 'interactive-spec ""))
+          (list helpful-next-heading helpful-previous-heading
+                helpful-next-link helpful-previous-link
+                helpful-visit-reference
+                helpful-callable helpful-variable helpful-command))
+(set-procedure-property! helpful-key 'interactive-spec
+                         "sDescribe key sequence: ")
+
+(define (help--binding-report bindings)
+  (if (nil? bindings)
+      "No global key bindings are available.\n"
+      (let* ([entry (car bindings)]
+             [notation (car entry)]
+             [description (cdr entry)])
+        (string-append
+         notation
+         "  "
+         (if (String? description) description "(no description)")
+         "\n"
+         (help--binding-report (cdr bindings))))))
+
+(define (describe-bindings)
+  "Display the global key bindings and their command descriptions."
+  (interactive)
+  (help-display-report
+   (string-append
+    "Global Key Bindings\n"
+    "===================\n\n"
+    (help--binding-report (keychord-bindings))
+    "\nBindings are listed from the active global keymap.\n")))
+
+(define (help--apropos-command-entries names pattern)
+  (if (nil? names)
+      '()
+      (let* ([name (car names)]
+             [text (symbol->string name)])
+        (if (nil? (string-match pattern text))
+            (help--apropos-command-entries (cdr names) pattern)
+            (cons (list text 'function "Interactive command")
+                  (help--apropos-command-entries (cdr names) pattern))))))
+
+(define (apropos-command [pattern : String])
+  "Search command names matching PATTERN and display the matches."
+  (interactive "sApropos command (regexp): ")
+  (let ([matches (help--apropos-command-entries (command-names) pattern)])
+    (apropos--insert-command-results pattern matches)))
+(set-procedure-property! apropos-command 'interactive-spec
+                         "sApropos command (regexp): ")
+
+(define (help-apropos-documentation)
+  "Search function and variable documentation."
+  (interactive)
+  (apropos-documentation))
+
+(define (help-for-help)
+  "Display the help command guide."
+  (interactive)
+  (help-display-report
+   (string-append
+    "Glemax Help\n"
+    "===========\n\n"
+    "Commands, keys, and functions\n"
+    "------------------------------\n"
+    "  C-h f   Describe a callable with its signature, bindings, and source.\n"
+    "  C-h v   Describe a variable, its value, and documentation.\n"
+    "  C-h k   Read a key sequence and describe its command.\n"
+    "  C-h x   Describe an interactive command.\n"
+    "  C-h c   Show the command run by a key sequence.\n"
+    "  C-h b   List global key bindings and descriptions.\n"
+    "  C-h K   Describe the current local keymap.\n"
+    "  C-h m   Describe major and active minor modes.\n"
+    "  C-h a   Search command names with a regular expression.\n"
+    "  C-h d   Search function and variable documentation.\n"
+    "  C-h t   Search functions by inferred Monad type.\n"
+    "  C-h 4 s Visit source for the last described definition.\n"
+    "  M-x     Find and run an interactive command.\n\n"
+    "Other help\n"
+    "----------\n"
+    "  C-h e   Show recent messages.\n"
+    "  C-h C-f Describe a face and preview its appearance.\n"
+    "  C-h ?   Show this guide.\n\n"
+    "In a help buffer, n/p move between headings, TAB/S-TAB move between\n"
+    "source links, RET visits the selected link, s visits the definition,\n"
+    "and q closes the help buffer.\n")))
+
+(keymap-global-set "C-h ?" help-for-help)
+(keymap-global-set "C-h C-h" help-for-help)
+(keymap-global-set "C-h a" apropos-command)
+(keymap-global-set "C-h b" describe-bindings)
+(keymap-global-set "C-h d" help-apropos-documentation)
+(keymap-global-set "C-h t" apropos-type)
+(keymap-global-set "C-h 4 s" help-find-source)

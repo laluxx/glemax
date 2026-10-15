@@ -1,0 +1,15 @@
+:TEST-ID glemax.compat.markers.insertion-affinity
+:TEST-CONTEXT emacs.test.src.marker-tests
+:TEST-PURPOSE Exercise a marker with false insertion type when text is inserted at its position.
+:TEST-ATOM A marker with false insertion type stays before inserted text at the same position.
+:TEST-EXPECT identical normalized reports
+:TEST-TIER regression
+
+(reset!)
+(insert "abcd")
+(define m (make-marker))
+(set-marker m 2)
+(report-test "marker-initial" (+ (marker-position m) ebias))
+(goto-char 2)
+(insert "X")
+(report-test "marker-stays-before-insert" (+ (marker-position m) ebias))

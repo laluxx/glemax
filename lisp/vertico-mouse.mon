@@ -1,0 +1,17 @@
+(define vertico-mouse-mode--enabled f
+  "Non-nil enables mouse selection of rendered Vertico candidates.")
+
+(define (vertico-mouse-mode . arguments)
+  "Toggle mouse selection for Vertico candidates."
+  (let* ([arg (if (nil? arguments) 'toggle (car arguments))]
+         [enabled
+          (cond
+           [(eq? arg 'toggle) (not vertico-mouse-mode--enabled)]
+           [(Number? arg) (> arg 0)]
+           [else (not (nil? arg))])])
+    (setq vertico-mouse-mode--enabled enabled)
+    enabled))
+
+(set-procedure-property! vertico-mouse-mode 'interactive-spec "")
+
+(provide 'vertico-mouse)

@@ -1,0 +1,63 @@
+
+(define major-mode 'fundamental-mode "Symbol for the current buffer's major mode.")
+(make-variable-buffer-local 'major-mode)
+
+(define mode-name "Fundamental")
+(make-variable-buffer-local 'mode-name)
+
+
+(define (fundamental-mode--root)
+  "No-op parent for `fundamental-mode'."
+  f)
+
+; Native Monad Syntax transformer.  The old Guile syntax-rules spelling was
+; only a second macro language; constructing the same AST directly keeps the
+; mode declaration in Monad's one compile-time transformer system.
+(define (define-derived-mode [mode] [parent-mode] [name] [docstring] . [body] -> Syntax)
+  (let* ([parent-call
+          (syntax-list
+           (syntax-symbol (syntax-symbol-text parent-mode)))]
+         [quoted-mode
+          (syntax-list (syntax-symbol "quote")
+                       (syntax-symbol (syntax-symbol-text mode)))]
+         [expanded-body
+          (syntax-list-tail
+           (quote
+             (begin
+               docstring
+               (kill-all-local-variables)
+               parent-call
+               (setq-impl (quote major-mode) quoted-mode)
+               (setq-impl (quote mode-name) name)
+               . body)))])
+    (syntax-list
+     (syntax-symbol "begin")
+     (syntax-list
+      (syntax-symbol "define")
+      mode
+      (syntax-lambda (syntax-list) expanded-body))
+     (syntax-list (syntax-symbol "set-procedure-property!")
+                  mode
+                  (syntax-list (syntax-symbol "quote")
+                               (syntax-symbol "interactive-spec"))
+                  "")
+     (syntax-list (syntax-symbol "set-procedure-property!")
+                  mode
+                  (syntax-list (syntax-symbol "quote")
+                               (syntax-symbol "derived-mode-parent"))
+                  (syntax-quote parent-mode))
+     (syntax-list (syntax-symbol "set-object-property!")
+                  (syntax-quote mode)
+                  (syntax-list (syntax-symbol "quote")
+                               (syntax-symbol "derived-mode-parent"))
+                  (syntax-quote parent-mode))
+     (syntax-list (syntax-symbol "set-procedure-property!")
+                  mode
+                  (syntax-list (syntax-symbol "quote")
+                               (syntax-symbol "documentation"))
+                  docstring)
+     (syntax-list (syntax-symbol "set-object-property!")
+                  (syntax-quote mode)
+                  (syntax-list (syntax-symbol "quote")
+                               (syntax-symbol "documentation"))
+                  docstring))))

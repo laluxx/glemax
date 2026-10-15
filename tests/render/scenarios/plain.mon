@@ -1,0 +1,6 @@
+;; Render benchmark: ordinary source-like text, no explicit property churn.
+(define render-bench-i 0)
+(while (< render-bench-i 700)
+  (insert "int render_fast_path(int x) { return (x * 17) + 3; } // glemax\n")
+  (setq render-bench-i (+ render-bench-i 1)))
+(goto-char 0)

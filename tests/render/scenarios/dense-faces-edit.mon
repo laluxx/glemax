@@ -1,0 +1,17 @@
+;; Character-granular face fragmentation with repeated text edits.  This forces
+;; render-plan invalidation and measures the preparation path rather than only
+;; the steady-state cache hit.
+(define render-bench-i 0)
+(while (< render-bench-i 900)
+  (insert "abcdefghijklmnopqrstuvwxyz 0123456789()[]{}<> +-*/=; editing\n")
+  (setq render-bench-i (+ render-bench-i 1)))
+(define render-bench-pos 0)
+(define render-bench-toggle 0)
+(define render-bench-limit (buffer-size-current))
+(while (< render-bench-pos render-bench-limit)
+  (put-text-property render-bench-pos (+ render-bench-pos 1) 'face
+    (if (= render-bench-toggle 0) 'font-lock-keyword-face 'font-lock-string-face))
+  (setq render-bench-toggle (if (= render-bench-toggle 0) 1 0))
+  (setq render-bench-pos (+ render-bench-pos 1)))
+(goto-char 0)
+(run-at-time 0.02 0.02 (lambda () (insert "x")))

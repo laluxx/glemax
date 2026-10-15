@@ -1,0 +1,658 @@
+;; Profiler commands and interactive call-tree reports.
+
+(define profiler-sampling-interval 1000000)
+(define profiler--cpu-log '())
+(define profiler--memory-log '())
+(define profiler-current-profile f)
+(define profiler--profiles '())
+(define profiler--next-profile-id 1)
+(define profiler--active-type f)
+(define profiler--session-dirty nil)
+(define profiler-save-on-exit t)
+(define profiler-save-file "glemax-profile.mon")
+(define profiler-report-buffer-name "*Profiler Report*")
+(define profiler-report-order 'descending)
+
+(defface 'profiler-heading
+  '((t (:weight bold)))
+  "Face used for headings in profiler reports.")
+
+(defface 'profiler-sample
+  '((t (:foreground "gray")))
+  "Face used for sample weights in profiler reports.")
+
+(define profiler-report-mode-map (make-sparse-keymap))
+(define startup-profile-report-mode-map (make-sparse-keymap))
+(define profiler-report--type 'cpu)
+(define profiler-report-reversed nil)
+(define profiler-report--expanded '())
+(define profiler-report--tree '())
+
+(define-derived-mode profiler-report-mode special-mode "Profiler-Report"
+  "Major mode for navigating CPU and memory call-tree profiles."
+  (use-local-map profiler-report-mode-map)
+  (setq profiler-report--expanded '()))
+
+(define-derived-mode startup-profile-report-mode special-mode
+  "Startup-Profile"
+  "Major mode for reading early-startup `--profile' trace reports."
+  (use-local-map startup-profile-report-mode-map))
+
+(define (profiler-startup-report filename)
+  "Visit the process-startup trace report from `--profile=FILENAME'."
+  (interactive "fRead startup profile report: ")
+  (let* ([old-buffer (current-buffer)]
+         [buffer (find-file-noselect filename)])
+    (set-buffer buffer)
+    (startup-profile-report-mode)
+    (goto-char (point-min))
+    (set-buffer old-buffer)
+    (display-buffer buffer)
+    buffer))
+
+(define (profiler-cpu-running-p)
+  "Return non-nil when CPU sampling is active."
+  (profiler-native-cpu-running-p))
+
+(define (profiler-memory-running-p)
+  "Return non-nil when Monad arena allocation accounting is active."
+  (profiler-native-memory-running-p))
+
+(define (profiler-cpu-profile)
+  "Return the current CPU profile log."
+  (profiler-native-cpu-log))
+
+(define (profiler-memory-profile)
+  "Return the current allocation profile log."
+  (profiler-native-memory-log))
+
+(define (profiler-cpu-start sampling-interval)
+  "Start CPU sampling at SAMPLING-INTERVAL nanoseconds."
+  (profiler-native-cpu-start sampling-interval))
+
+(define (profiler-cpu-stop)
+  "Stop CPU sampling without clearing its log."
+  (profiler-native-cpu-stop))
+
+(define (profiler-memory-start)
+  "Start arena-allocation profiling."
+  (profiler-native-memory-start))
+
+(define (profiler-memory-stop)
+  "Stop arena-allocation profiling without clearing its log."
+  (profiler-native-memory-stop))
+
+(define (profiler-running-p)
+  "Return non-nil when either profiler is active."
+  (or (profiler-cpu-running-p) (profiler-memory-running-p)))
+
+(define (profiler-start . type-argument)
+  "Start CPU, memory, or combined profiling.
+MODE is `cpu', `mem', or `cpu+mem'; the default is `cpu'."
+  (interactive "sProfiler (cpu, mem, cpu+mem): ")
+  (let ([type (if (nil? type-argument) 'cpu
+                (let ([value (car type-argument)])
+                  (if (String? value) (string->symbol value) value)))])
+    (unless (or (eq? type 'cpu) (eq? type 'mem) (eq? type 'cpu+mem))
+      (error "Profiler mode must be cpu, mem, or cpu+mem"))
+    (profiler-cpu-stop)
+    (profiler-memory-stop)
+    (profiler-native-reset)
+    (setq profiler--cpu-log '())
+    (setq profiler--memory-log '())
+    (setq profiler--active-type type)
+    (setq profiler--session-dirty t)
+    (when (or (eq? type 'cpu) (eq? type 'cpu+mem))
+      (profiler-cpu-start profiler-sampling-interval))
+    (when (or (eq? type 'mem) (eq? type 'cpu+mem))
+      (profiler-memory-start))
+    (message (string-append "Started " (symbol->string type) " profiling"))))
+
+(define (profiler--make-profile type cpu-log memory-log)
+  (let ([name (string-append "profile-"
+                             (number-to-string profiler--next-profile-id))]
+        [timestamp (monotonic-time)])
+    (setq profiler--next-profile-id (+ profiler--next-profile-id 1))
+    (list 'profiler-profile 1 name type timestamp cpu-log memory-log)))
+
+(define (profiler-stop)
+  "Stop active profiling and preserve the collected CPU and memory logs."
+  (interactive "")
+  (profiler-cpu-stop)
+  (profiler-memory-stop)
+  (setq profiler--cpu-log (profiler-cpu-profile))
+  (setq profiler--memory-log (profiler-memory-profile))
+  (setq profiler-current-profile
+        (profiler--make-profile
+         (if (nil? profiler--active-type)
+             'cpu
+           profiler--active-type)
+         profiler--cpu-log profiler--memory-log))
+  (setq profiler--active-type f)
+  (setq profiler--profiles (cons profiler-current-profile profiler--profiles))
+  (message (string-append "Stopped profiling; profile "
+                          (list-ref profiler-current-profile 2)))
+  profiler-current-profile)
+
+(define (profiler-reset)
+  "Discard CPU and memory samples without changing sampler state."
+  (interactive "")
+  (profiler-native-reset)
+  (setq profiler--cpu-log '())
+  (setq profiler--memory-log '())
+  (setq profiler-current-profile f)
+  (message "Profiler data reset"))
+
+(define (profiler--profile-field profile index)
+  (if (and (pair? profile) (>= (length profile) (+ index 1)))
+      (list-ref profile index)
+    '()))
+
+(define (profiler--profile-valid-p profile)
+  (and (pair? profile)
+       (eq? (car profile) 'profiler-profile)
+       (= (profiler--profile-field profile 1) 1)
+       (String? (profiler--profile-field profile 2))))
+
+(define (profiler-write-profile profile filename . confirm-argument)
+  "Write PROFILE to FILENAME in a readable Monad data format."
+  (interactive "")
+  (let ([profile (if (nil? profile) profiler-current-profile profile)])
+    (unless (profiler--profile-valid-p profile)
+      (error "No valid profiler profile to write"))
+    (with-output-to-file filename
+      (lambda ()
+        (write (list 'glemax-profiler-profile 1 profile))
+        (newline)))
+    filename))
+
+(define (profiler-read-profile filename)
+  "Read a saved profile from FILENAME and add it to the profile history."
+  (interactive "fRead profiler profile: ")
+  (let* ([port (open-input-file filename)]
+         [envelope (read port)])
+    (close-input-port port)
+    (unless (and (pair? envelope)
+                 (eq? (car envelope) 'glemax-profiler-profile)
+                 (= (cadr envelope) 1)
+                 (profiler--profile-valid-p (caddr envelope)))
+      (error "Invalid Glemax profiler profile: %s" filename))
+    (let ([profile (caddr envelope)])
+      (setq profiler--profiles (cons profile profiler--profiles))
+      (setq profiler-current-profile profile)
+      profile)))
+
+(define (profiler--log-value log stack)
+  (if (nil? log)
+      '()
+    (let ([entry (car log)])
+      (if (equal? (car entry) stack)
+          entry
+        (profiler--log-value (cdr log) stack)))))
+
+(define (profiler--entry-weight entry)
+  (let ([tail (cdr entry)])
+    (if (Number? tail) tail (caddr entry))))
+
+(define (profiler--log-add log stack weight)
+  (if (nil? log)
+      (list (cons stack weight))
+    (let ([entry (car log)])
+      (if (equal? (car entry) stack)
+          (cons (cons stack (+ (profiler--entry-weight entry) weight))
+                (cdr log))
+        (cons entry (profiler--log-add (cdr log) stack weight))))))
+
+(define (profiler--log-difference-add-left entries right result)
+  (if (nil? entries)
+      result
+    (let* ([entry (car entries)]
+           [stack (car entry)]
+           [matching (profiler--log-value right stack)]
+           [weight (- (profiler--entry-weight entry)
+                      (if (nil? matching)
+                          0
+                        (profiler--entry-weight matching)))])
+      (profiler--log-difference-add-left
+       (cdr entries) right (profiler--log-add result stack weight)))))
+
+(define (profiler--log-difference-add-right entries left result)
+  (if (nil? entries)
+      result
+    (let* ([entry (car entries)]
+           [stack (car entry)])
+      (if (not (nil? (profiler--log-value left stack)))
+          (profiler--log-difference-add-right (cdr entries) left result)
+        (profiler--log-difference-add-right
+         (cdr entries) left
+         (profiler--log-add
+          result stack (- 0 (profiler--entry-weight entry))))))))
+
+(define (profiler--log-difference left right)
+  (profiler--log-difference-add-right
+   right left (profiler--log-difference-add-left left right '())))
+
+(define (profiler--profile-name profile)
+  (profiler--profile-field profile 2))
+
+(define (profiler--find-profile name profiles)
+  (if (nil? profiles)
+      '()
+    (let ([profile (car profiles)])
+      (if (string=? name (profiler--profile-name profile))
+          profile
+        (profiler--find-profile name (cdr profiles))))))
+
+(define (profiler-compare-profiles left right)
+  "Compare two profiles and store LEFT minus RIGHT as the current profile."
+  (interactive "sProfile A name: \nsProfile B name: ")
+  (let* ([first (if (String? left)
+                    (profiler--find-profile left profiler--profiles)
+                  left)]
+         [second (if (nil? right)
+                     (if (pair? profiler--profiles)
+                         (car profiler--profiles)
+                       '())
+                   (if (String? right)
+                       (profiler--find-profile right profiler--profiles)
+                     right))])
+    (unless (and (profiler--profile-valid-p first)
+                 (profiler--profile-valid-p second))
+      (error "Two saved profiles are required for comparison"))
+    (let* ([cpu (profiler--log-difference
+                 (profiler--profile-field first 5)
+                 (profiler--profile-field second 5))]
+           [memory (profiler--log-difference
+                    (profiler--profile-field first 6)
+                    (profiler--profile-field second 6))]
+           [profile (profiler--make-profile 'diff cpu memory)])
+      (setq profiler-current-profile profile)
+      (setq profiler--profiles (cons profile profiler--profiles))
+      profile)))
+
+(define (profiler--tree-add tree stack weight)
+  (letrec ([insert
+            (lambda (nodes remaining)
+              (if (nil? remaining)
+                  nodes
+                (let ([name (car remaining)]
+                      [rest (cdr remaining)])
+                  (if (nil? nodes)
+                      (list (list name weight (insert '() rest)))
+                    (let ([node (car nodes)])
+                      (if (equal? name (car node))
+                          (cons (list (car node)
+                                      (+ (cadr node) weight)
+                                      (insert (caddr node) rest))
+                                (cdr nodes))
+                        (cons node (insert (cdr nodes) remaining))))))))])
+    (insert tree stack)))
+
+(define (profiler--reverse-list-loop items result)
+  (if (nil? items)
+      result
+    (profiler--reverse-list-loop (cdr items) (cons (car items) result))))
+
+(define (profiler--reverse-list items)
+  (profiler--reverse-list-loop items '()))
+
+(define (profiler--tree-from-log-loop entries tree reverse?)
+  (if (nil? entries)
+      tree
+    (let* ([entry (car entries)]
+           [stack (car entry)]
+           [path (if reverse? (profiler--reverse-list stack) stack)])
+      (profiler--tree-from-log-loop
+       (cdr entries)
+       (profiler--tree-add tree path (profiler--entry-weight entry))
+       reverse?))))
+
+(define (profiler--tree-from-log log reverse?)
+  (profiler--tree-from-log-loop log '() reverse?))
+
+(define (profiler--node-insert-sorted nodes node)
+  (if (nil? nodes)
+      (list node)
+    (let* ([first (car nodes)]
+           [weight (cadr node)]
+           [first-weight (cadr first)]
+           [before? (if (eq? profiler-report-order 'ascending)
+                        (< weight first-weight)
+                      (> weight first-weight))])
+      (if before?
+          (cons node nodes)
+        (cons first (profiler--node-insert-sorted (cdr nodes) node))))))
+
+(define (profiler--sort-tree nodes)
+  (if (nil? nodes)
+      '()
+    (profiler--node-insert-sorted
+     (profiler--sort-tree (cdr nodes))
+     (let ([node (car nodes)])
+       (list (car node) (cadr node)
+             (profiler--sort-tree (caddr node)))))))
+
+(define (profiler--path-member? path paths)
+  (if (nil? paths)
+      f
+    (or (equal? path (car paths))
+        (profiler--path-member? path (cdr paths)))))
+
+(define (profiler--path-remove path paths)
+  (if (nil? paths)
+      '()
+    (if (equal? path (car paths))
+        (cdr paths)
+      (cons (car paths) (profiler--path-remove path (cdr paths))))))
+
+(define (profiler-report-find-entry . position-argument)
+  "Visit the source of the function at point."
+  (interactive "")
+  (let* ([position (if (nil? position-argument) (point)
+                     (car position-argument))]
+         [name (get-text-property position 'profiler-function-name)])
+    (if (nil? name)
+        (message "No function entry at point")
+      (find-function (string->symbol name)))))
+
+(define (profiler--format-percent weight total)
+  (let* ([negative? (< weight 0)]
+         [magnitude (if negative? (- 0 weight) weight)]
+         [tenths (if (= total 0)
+                     0
+                   (quotient (+ (* magnitude 1000)
+                                (quotient total 2))
+                             total))])
+    (string-append
+     (if negative? "-" "")
+     (number-to-string (quotient tenths 10))
+     "."
+     (number-to-string (remainder tenths 10))
+     "%")))
+
+(define (profiler--render-nodes nodes parent-path depth total)
+  (unless (nil? nodes)
+    (let* ([node (car nodes)]
+           [name (car node)]
+           [weight (cadr node)]
+           [children (caddr node)]
+           [path (append parent-path (list name))]
+           [expanded? (profiler--path-member?
+                       path profiler-report--expanded)]
+           [start (point)]
+           [indent (make-string (* depth 2) (Char 32))]
+           [indicator (if (nil? children) " "
+                        (if expanded? "- " "+ "))]
+           [weight-text (profiler--format-percent weight total)])
+      (insert (string-append indent indicator name "  " weight-text "\n"))
+      (make-text-button
+       (+ start (string-length indent) (string-length indicator))
+       (+ start (string-length indent) (string-length indicator)
+          (string-length name))
+       'face 'font-lock-function-name-face
+       'action profiler-report-find-entry
+       'profiler-function-name name)
+      (put-text-property start (point) 'profiler-node-path path)
+      (put-text-property
+       (+ start (string-length indent) (string-length indicator)
+          (string-length name))
+       (- (point) 1)
+       'face (face-id-from-name "profiler-sample"))
+      (when (and expanded? (not (nil? children)))
+        (profiler--render-nodes children path (+ depth 1) total))
+      (profiler--render-nodes (cdr nodes) parent-path depth total)))
+  '())
+
+(define (profiler-report-refresh)
+  "Rebuild the current Profiler-Report buffer from its saved log."
+  (let* ([buffer (current-buffer)]
+         [type profiler-report--type]
+         [profile profiler-current-profile]
+         [log (if (eq? type 'mem)
+                  (profiler--profile-field profile 6)
+                (profiler--profile-field profile 5))]
+         [reverse? profiler-report-reversed]
+         [tree (profiler--sort-tree
+                (profiler--tree-from-log log reverse?))]
+         [total
+          (letrec ([sum
+                    (lambda (nodes result)
+                      (if (nil? nodes)
+                          result
+                        (sum (cdr nodes) (+ result (cadr (car nodes))))))])
+            (sum tree 0))])
+    (set! profiler-report--tree tree)
+    (set-buffer buffer)
+    (read-only-mode -1)
+    (%buffer-set-read-only f)
+    (delete-region (point-min) (point-max))
+    (insert (string-append
+             (if reverse? "Profiler Report — Reverse Call Tree\n"
+               "Profiler Report — Forward Call Tree\n")
+             "====================================\n\n"
+             (if (eq? type 'mem) "Monad arena allocation bytes\n\n"
+               "CPU sample percentage\n\n")))
+    (put-text-property 0 37 'face (face-id-from-name "profiler-heading"))
+    (if (nil? tree)
+        (begin
+          (insert "No profile data is available.\n")
+          '())
+      (begin
+        (profiler--render-nodes tree '() 0 total)
+        '()))
+    (goto-char (point-min))
+    (%buffer-set-read-only t)
+    (read-only-mode 1)))
+
+(define (profiler--report type)
+  (unless (profiler--profile-valid-p profiler-current-profile)
+    (if (or (profiler-cpu-running-p) (profiler-memory-running-p))
+        (profiler-stop)
+      (error "No profiler data is available; run `profiler-start' first")))
+  (let* ([type (if (eq? type 'auto)
+                   (if (eq? (profiler--profile-field
+                             profiler-current-profile 3)
+                            'mem)
+                       'mem
+                     'cpu)
+                 type)]
+         [old-buffer (current-buffer)]
+         [buffer (get-buffer-create profiler-report-buffer-name)])
+    (set-buffer buffer)
+    (setq profiler-report--type type)
+    (setq profiler-report-reversed nil)
+    (setq profiler-report--expanded '())
+    (profiler-report-mode)
+    (profiler-report-refresh)
+    (set-buffer old-buffer)
+    (display-buffer buffer)))
+
+(define (profiler-report)
+  "Report profiling results."
+  (interactive "")
+  (profiler--report 'auto))
+
+(define (profiler-report-cpu)
+  "Display the sampled CPU profile as an expandable call tree."
+  (interactive "")
+  (profiler--report 'cpu))
+
+(define (profiler-report-memory)
+  "Display Monad arena allocation bytes as an expandable call tree."
+  (interactive "")
+  (profiler--report 'mem))
+
+(define (profiler-report-profile profile)
+  "Display PROFILE in the call-tree report."
+  (interactive "")
+  (unless (profiler--profile-valid-p profile)
+    (error "No valid profiler profile to report"))
+  (setq profiler-current-profile profile)
+  (profiler--report (profiler--profile-field profile 3)))
+
+(define (profiler--path-prefix? prefix path)
+  (if (nil? prefix)
+      t
+    (and (pair? path)
+         (equal? (car prefix) (car path))
+         (profiler--path-prefix? (cdr prefix) (cdr path)))))
+
+(define (profiler--expand-paths nodes parent-path selected-path expanded)
+  (if (nil? nodes)
+      expanded
+    (let* ([node (car nodes)]
+           [path (append parent-path (list (car node)))]
+           [children (caddr node)]
+           [with-children
+            (profiler--expand-paths
+             children path selected-path
+             (if (profiler--path-prefix? selected-path path)
+                 (cons path expanded)
+               expanded))])
+      (profiler--expand-paths
+       (cdr nodes) parent-path selected-path with-children))))
+
+(define (profiler-report-toggle-entry . argument)
+  "Expand or collapse the call-tree node at point."
+  (interactive "P")
+  (let ([path (get-text-property (point) 'profiler-node-path)]
+        [expand-all? (and (pair? argument)
+                          (not (nil? (car argument))))])
+    (if (nil? path)
+        (begin
+          (message "No call-tree entry at point")
+          '())
+      (let ([expanded
+             (if (profiler--path-member? path profiler-report--expanded)
+                 (profiler--path-remove path profiler-report--expanded)
+               (if (not expand-all?)
+                   (cons path profiler-report--expanded)
+                 (profiler--expand-paths profiler-report--tree '() path
+                                          profiler-report--expanded)))])
+        (setq profiler-report--expanded expanded)
+        (profiler-report-refresh)
+        '()))))
+
+(define (profiler-report-next-entry)
+  "Move to the next profiler report row."
+  (interactive "")
+  (next-line 1))
+
+(define (profiler-report-previous-entry)
+  "Move to the previous profiler report row."
+  (interactive "")
+  (previous-line 1))
+
+(define (profiler-report-render-calltree)
+  "Show the forward call tree."
+  (interactive "")
+  (setq profiler-report-reversed nil)
+  (profiler-report-refresh))
+
+(define (profiler-report-render-reversed-calltree)
+  "Show the reverse call tree."
+  (interactive "")
+  (setq profiler-report-reversed t)
+  (profiler-report-refresh))
+
+(define (profiler-report-ascending-sort)
+  "Sort profiler entries by increasing weight."
+  (interactive "")
+  (setq profiler-report-order 'ascending)
+  (profiler-report-refresh))
+
+(define (profiler-report-descending-sort)
+  "Sort profiler entries by decreasing weight."
+  (interactive "")
+  (setq profiler-report-order 'descending)
+  (profiler-report-refresh))
+
+(define (profiler-report-describe-entry)
+  "Describe the function represented by the report row at point."
+  (interactive "")
+  (let ([name (get-text-property (point) 'profiler-function-name)])
+    (if (nil? name)
+        (message "No function entry at point")
+      (%describe-function-by-name name))))
+
+(define (profiler-report-save-profile)
+  "Save the profile currently shown in the report."
+  (interactive "")
+  (unless (profiler--profile-valid-p profiler-current-profile)
+    (error "No profiler profile to save"))
+  (let ([filename (read-file-name "Write profiler profile to: ")])
+    (profiler-write-profile profiler-current-profile filename)
+    (message "Wrote profiler profile to %s" filename)))
+
+(define (profiler-report-load-profile)
+  "Read and display a saved profiler profile."
+  (interactive "")
+  (let ([profile (profiler-read-profile
+                  (read-file-name "Read profiler profile: "))])
+    (profiler-report-profile profile)))
+
+(define (profiler-save-on-exit-function)
+  "Stop active profiling and save this session's latest profile on exit."
+  (when (and profiler-save-on-exit profiler--session-dirty)
+    (when (profiler-running-p)
+      (profiler-stop))
+    (when (profiler--profile-valid-p profiler-current-profile)
+      (profiler-write-profile profiler-current-profile profiler-save-file)
+      (setq profiler--session-dirty nil))))
+
+(define (profiler-report-quit)
+  "Close the Profiler-Report buffer."
+  (interactive "")
+  (kill-buffer-and-window))
+
+(define-key profiler-report-mode-map "n" profiler-report-next-entry)
+(define-key profiler-report-mode-map "p" profiler-report-previous-entry)
+(define-key profiler-report-mode-map "TAB" profiler-report-toggle-entry)
+(define-key profiler-report-mode-map "RET" profiler-report-toggle-entry)
+(define-key profiler-report-mode-map "f" profiler-report-find-entry)
+(define-key profiler-report-mode-map "C" profiler-report-render-calltree)
+(define-key profiler-report-mode-map "B" profiler-report-render-reversed-calltree)
+(define-key profiler-report-mode-map "A" profiler-report-ascending-sort)
+(define-key profiler-report-mode-map "D" profiler-report-descending-sort)
+(define-key profiler-report-mode-map "s" profiler-report-save-profile)
+(define-key profiler-report-mode-map "l" profiler-report-load-profile)
+(define-key profiler-report-mode-map "d" profiler-report-describe-entry)
+(define-key profiler-report-mode-map "h" describe-mode)
+(define-key profiler-report-mode-map "?" describe-mode)
+(define-key profiler-report-mode-map "q" profiler-report-quit)
+(define-key startup-profile-report-mode-map "n" next-line)
+(define-key startup-profile-report-mode-map "p" previous-line)
+(define-key startup-profile-report-mode-map "q" kill-buffer-and-window)
+
+(for-each (lambda (command)
+            (set-procedure-property! command 'interactive-spec ""))
+          (list profiler-stop profiler-reset profiler-report
+                profiler-report-cpu profiler-report-memory
+                profiler-startup-report
+                profiler-report-toggle-entry profiler-report-find-entry
+                profiler-report-describe-entry
+                profiler-report-next-entry profiler-report-previous-entry
+                profiler-report-render-calltree
+                profiler-report-render-reversed-calltree
+                profiler-report-ascending-sort
+                profiler-report-descending-sort
+                profiler-report-quit))
+(set-procedure-property! profiler-start 'interactive-spec
+                         "sProfiler (cpu, mem, cpu+mem): ")
+(set-procedure-property! profiler-cpu-start 'interactive-spec "nSampling interval in ns: ")
+(set-procedure-property! profiler-memory-start 'interactive-spec "")
+(set-procedure-property! profiler-cpu-stop 'interactive-spec "")
+(set-procedure-property! profiler-memory-stop 'interactive-spec "")
+(set-procedure-property! profiler-compare-profiles 'interactive-spec
+                         "sProfile A name: \nsProfile B name: ")
+(set-procedure-property! profiler-report-toggle-entry 'interactive-spec "P")
+(set-procedure-property! profiler-report-save-profile 'interactive-spec "")
+(set-procedure-property! profiler-report-load-profile 'interactive-spec "")
+(set-procedure-property! profiler-startup-report 'interactive-spec
+                         "fRead startup profile report: ")
+(set-procedure-property! profiler-read-profile 'interactive-spec
+                         "fRead profiler profile: ")
+
+(add-hook 'kill-glemax-hook profiler-save-on-exit-function)
+
+(provide 'profiler)

@@ -1,0 +1,17 @@
+;; Dense non-face metadata plus fragmented faces. Exercises property lookup
+;; without relying on a single synthetic property kind.
+(define render-bench-i 0)
+(while (< render-bench-i 650)
+  (insert "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda\n")
+  (setq render-bench-i (+ render-bench-i 1)))
+(define render-bench-pos 0)
+(define render-bench-cycle 0)
+(define render-bench-limit (buffer-size-current))
+(while (< render-bench-pos render-bench-limit)
+  (put-text-property render-bench-pos (+ render-bench-pos 1) 'render-bench-tag render-bench-pos)
+  (when (= render-bench-cycle 0)
+    (put-text-property render-bench-pos (+ render-bench-pos 1) 'face 'font-lock-function-name-face))
+  (setq render-bench-cycle (+ render-bench-cycle 1))
+  (when (= render-bench-cycle 3) (setq render-bench-cycle 0))
+  (setq render-bench-pos (+ render-bench-pos 1)))
+(goto-char 0)

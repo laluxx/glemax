@@ -1,0 +1,328 @@
+
+(defvar rainbow-html-colors t
+  "Whether common HTML/CSS color names are colorized.")
+
+(defvar rainbow-x-colors t
+  "Whether X-style color names are colorized.")
+
+(defvar rainbow-mode--enabled f
+  "Whether rainbow-mode is enabled in the current buffer.")
+
+(defface 'rainbow-black
+  '((t (:foreground "#000000")))
+  "Black foreground used for light rainbow-mode backgrounds.")
+
+(defface 'rainbow-white
+  '((t (:foreground "#ffffff")))
+  "White foreground used for dark rainbow-mode backgrounds.")
+
+(defvar rainbow-mode--faces-initialized f
+  "Whether Rainbow Mode has installed its fallback face defaults.")
+
+(make-variable-buffer-local 'rainbow-mode--enabled)
+
+(define (rainbow-mode--enabled-p)
+  (if (eq? (buffer-local-value 'rainbow-mode--enabled (current-buffer)) t)
+      t
+      f))
+
+(defun rainbow-mode--hex-digit-flag (ch)
+  (if (and (not (= ch (Char 0)))
+           (string-contains? "0123456789abcdefABCDEF" (String ch)))
+      t
+      f))
+
+(defun rainbow-mode--word-char-flag (ch)
+  (if (and (not (= ch (Char 0)))
+           (or (string-contains?
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                (String ch))
+               (eq? ch (Char 95))
+               (eq? ch (Char 45))))
+      t
+      f))
+
+(define (rainbow-mode--char-at [source : String] [pos : Int] -> Char)
+  (if (and (>= pos 0)
+           (< pos (string-length source)))
+      (string-ref source pos)
+      (Char 0)))
+
+(define (rainbow-mode--hex-end [source : String] [pos : Int] [limit : Int] -state.writee-> Int)
+  (if (and (< pos limit)
+           (eq? (rainbow-mode--char-at source pos) (Char 35)))
+      (let ([at (+ pos 1)] [count 0])
+        (while (and (< at limit)
+                    (rainbow-mode--hex-digit-flag
+                     (rainbow-mode--char-at source at)))
+          (set! at (+ at 1))
+          (set! count (+ count 1)))
+        (if (and (memv count (list 3 6 8 9 12))
+                 (not (rainbow-mode--hex-digit-flag
+                       (rainbow-mode--char-at source at)))
+                 (or (= pos 0)
+                     (not (rainbow-mode--word-char-flag
+                           (rainbow-mode--char-at source (- pos 1))))))
+            at
+            -1))
+      -1))
+
+(define (rainbow-mode--next-hash [source : String] [pos : Int] [limit : Int] -state.writee-> Int)
+  (while (and (< pos limit)
+              (not (eq? (string-ref source pos) (Char 35))))
+    (set! pos (+ pos 1)))
+  (if (< pos limit) pos -1))
+
+(define (rainbow-mode--named-color-end [pos : Int] [limit : Int] -> Int)
+  -1)
+
+(define (rainbow-mode--named-color-value [pos : Int] [limit : Int] -> String)
+  "")
+
+(defun rainbow-mode--hex-digit-value (character)
+  "Return the numeric value of hexadecimal CHARACTER."
+  (cond
+   [(and (>= character 48) (<= character 57))
+    (- character 48)]
+   [(and (>= character 65) (<= character 70))
+    (+ 10 (- character 65))]
+   [(and (>= character 97) (<= character 102))
+    (+ 10 (- character 97))]
+   [t 0]))
+
+(defun rainbow-mode--hex-width (color)
+  "Return the number of hex digits in one RGB channel of COLOR."
+  (let ((digits (- (string-length color) 1)))
+    (cond [(or (= digits 3) (= digits 4)) 1]
+          [(or (= digits 6) (= digits 8)) 2]
+          [(= digits 9) 3]
+          [(= digits 12) 4]
+          [t 0])))
+
+(defun rainbow-mode--hex-byte-accumulate (color position end value)
+  (if (< position end)
+      (rainbow-mode--hex-byte-accumulate
+       color (+ position 1) end
+       (+ (* value 16)
+          (rainbow-mode--hex-digit-value (string-ref color position))))
+    value))
+
+(defun rainbow-mode--hex-byte (color start)
+  "Decode one RGB channel from COLOR, beginning at START."
+  (let* ((width (rainbow-mode--hex-width color))
+         (maximum (cond [(= width 1) 15]
+                        [(= width 2) 255]
+                        [(= width 3) 4095]
+                        [(= width 4) 65535]
+                        [t 1]))
+         (value (rainbow-mode--hex-byte-accumulate
+                 color start (+ start width) 0)))
+    (quotient (* value 255) maximum)))
+
+(defun rainbow-mode--linear-channel (channel)
+  "Return the linear-light sRGB intensity for 8-bit CHANNEL."
+  (let ((srgb (/ channel 255.0)))
+    ;; This cubic closely approximates sRGB's piecewise 2.4-power transfer
+    ;; curve without requiring a floating-point exponent primitive.
+    (* srgb
+       (+ (* srgb (+ (* srgb 0.305306011) 0.682171111))
+          0.012522878))))
+
+(defun rainbow-mode--relative-luminance (color)
+  "Return the WCAG relative luminance of hexadecimal COLOR."
+  (let* ((width (rainbow-mode--hex-width color))
+         (green (+ 1 width))
+         (blue (+ 1 (* 2 width))))
+    (+ (* 0.2126 (rainbow-mode--linear-channel
+                  (rainbow-mode--hex-byte color 1)))
+       (* 0.7152 (rainbow-mode--linear-channel
+                  (rainbow-mode--hex-byte color green)))
+       (* 0.0722 (rainbow-mode--linear-channel
+                  (rainbow-mode--hex-byte color blue))))))
+
+(defun rainbow-mode--light-color-flag (color)
+  "Return non-nil when COLOR is lighter than the black/white contrast crossover."
+  ;; Around relative luminance 0.179, black and white have equal WCAG
+  ;; contrast.  Choosing the stronger side avoids hard-coding white text.
+  (>= (rainbow-mode--relative-luminance color) 0.179))
+
+(defun rainbow-mode--initialize-faces ()
+  "Install black and white defaults when the face has no custom foreground."
+  (unless rainbow-mode--faces-initialized
+    (when (equal? (face-attribute 'rainbow-black :foreground) "#e6e6e8")
+      (set-face-attribute 'rainbow-black f :foreground "#000000"))
+    (when (equal? (face-attribute 'rainbow-white :foreground) "#e6e6e8")
+      (set-face-attribute 'rainbow-white f :foreground "#ffffff"))
+    (setq rainbow-mode--faces-initialized t)))
+
+(defun rainbow-mode--face-symbol (color)
+  (let* ((key (string-downcase color))
+         (name (string-append
+                (string-append "rainbow-color-"
+                               (substring key 1 (string-length key)))
+                "-face"))
+         (face (string->symbol name)))
+    (set-face-attribute
+     face f
+     :inherit (if (rainbow-mode--light-color-flag color)
+                  'rainbow-black
+                'rainbow-white)
+     :background color)
+    face))
+
+(defun rainbow-mode--rainbow-face-flag (value)
+  (if (and (symbol? value)
+           (string-prefix? "rainbow-color-" (symbol->string value))) t f))
+
+(defun rainbow-mode--remove-face (value)
+  (cond
+   [(rainbow-mode--rainbow-face-flag value) f]
+   [(pair? value)
+    (letrec ([clean (lambda (node)
+      (cond
+       [(nil? node) f]
+       [(pair? node)
+        (let ([left (rainbow-mode--remove-face (car node))]
+              [right (clean (cdr node))])
+          (cond [(not left) right]
+                [(not right) left]
+                [else (cons left right)]))]
+       [else (rainbow-mode--remove-face node)]))]) (clean value))]
+   [else value]))
+
+(defun rainbow-mode--show-paren-face-flag (value)
+  (if (and (symbol? value)
+           (memq value '(show-paren-match
+                         show-paren-match-expression
+                         show-paren-mismatch))) t f))
+
+(defun rainbow-mode--put (pos face)
+  (let ([old (rainbow-mode--remove-face (get-text-property pos 'face))])
+    (put-text-property
+     pos (+ pos 1) 'face
+     (cond [(not old) face]
+           [(rainbow-mode--show-paren-face-flag old) (list old face)]
+           [(and (pair? old)
+                 (rainbow-mode--show-paren-face-flag (car old)))
+            (cons (car old) (cons face (cdr old)))]
+           [(pair? old) (cons face old)]
+           [else (list face old)]))))
+
+(defun rainbow-mode--put-range (start end face)
+  "Apply FACE to every character in the half-open range START..END."
+  (let ([pos start])
+    (while (< pos end)
+      (rainbow-mode--put pos face)
+      (set! pos (+ pos 1)))))
+
+(define (rainbow-mode--clear-range start end)
+  (let ([pos start] [limit end])
+    (while (< pos limit)
+      (let* ([old (get-text-property pos 'face)]
+             [next (next-single-property-change 'face pos)]
+             [finish (if (> next limit) limit next)]
+             [new (rainbow-mode--remove-face old)])
+        (unless (equal? old new)
+          (put-text-property pos finish 'face new))
+        (set! pos (if (> finish pos) finish (+ pos 1)))))))
+
+(defun rainbow-mode--clear ()
+  (rainbow-mode--clear-range 0 (buffer-size-current)))
+
+(defun rainbow-mode--owned-face-at (position buffer-limit)
+  (if (and (>= position 0) (< position buffer-limit))
+      (let ([face (get-text-property position 'face)])
+        (not (equal? (rainbow-mode--remove-face face) face)))
+    f))
+
+(defun rainbow-mode--edit-touches-owned-face-p (edit-start edit-end
+                                                               buffer-limit)
+  (or (rainbow-mode--owned-face-at (- edit-start 1) buffer-limit)
+      (rainbow-mode--owned-face-at edit-start buffer-limit)
+      (rainbow-mode--owned-face-at (- edit-end 1) buffer-limit)
+      (rainbow-mode--owned-face-at edit-end buffer-limit)))
+
+(defun rainbow-mode--refresh-region (edit-start edit-end incremental-only)
+  "Refresh Rainbow Mode faces around the edit range EDIT-START..EDIT-END."
+  (when (rainbow-mode--enabled-p)
+    (let* ([buffer-limit (buffer-size-current)]
+           [bounded-start (if (< edit-start 0)
+                              0
+                            (if (> edit-start buffer-limit)
+                                buffer-limit
+                              edit-start))]
+           [bounded-end (if (< edit-end 0)
+                            0
+                          (if (> edit-end buffer-limit)
+                              buffer-limit
+                            edit-end))]
+           [start (if (> bounded-start 14)
+                      (- bounded-start 14)
+                    0)]
+           [finish (if (> (+ bounded-end 14) buffer-limit)
+                       buffer-limit
+                     (+ bounded-end 14))])
+      ;; Valid color tokens are at most 13 ASCII characters ('#' plus
+      ;; 12 hex digits).  Re-scan that bounded neighborhood and one prefix
+      ;; character, while preserving the entire changed range for pasted text.
+      (let* ([source (buffer-substring start finish)]
+             [limit (string-length source)])
+        (when (or (not incremental-only)
+                  (not (nil? (string-position source "#")))
+                  (rainbow-mode--edit-touches-owned-face-p
+                   edit-start edit-end buffer-limit))
+          (rainbow-mode--clear-range start finish)
+          (let ([pos 0])
+            (while (< pos limit)
+              (let ([hash-pos (rainbow-mode--next-hash source pos limit)])
+                (if (< hash-pos 0)
+                  (set! pos limit)
+                  (let ([hex-end (rainbow-mode--hex-end source hash-pos limit)])
+                    (if (>= hex-end 0)
+                        (begin
+                          (rainbow-mode--put-range
+                           (+ start hash-pos) (+ start hex-end)
+                           (rainbow-mode--face-symbol
+                            (substring source hash-pos hex-end)))
+                          (set! pos hex-end))
+                      (set! pos (+ hash-pos 1)))))))))))))
+
+(defun rainbow-mode--refresh ()
+  "Refresh Rainbow Mode faces throughout the current buffer."
+  (rainbow-mode--refresh-region 0 (buffer-size-current) f))
+
+(defun rainbow-mode--after-change (edit-start edit-end deleted-length)
+  "Refresh only color tokens affected by the edit at EDIT-START..EDIT-END."
+  (rainbow-mode--refresh-region edit-start edit-end t))
+
+(add-hook 'after-change-functions 'rainbow-mode--after-change)
+
+(define rainbow-mode
+  (lambda (. args)
+    "Colorize strings that represent colors."
+    (make-local-variable 'rainbow-mode--enabled)
+    (setq rainbow-mode--enabled
+          (if (or (nil? args) (nil? (car args)))
+              (not (rainbow-mode--enabled-p))
+              (let ([requested (Int (car args))])
+                (> requested 0))))
+    (if (rainbow-mode--enabled-p)
+        (begin
+          (rainbow-mode--initialize-faces)
+          (rainbow-mode--refresh))
+      (rainbow-mode--clear))
+    t))
+
+(define (rainbow-turn-on)
+  "Turn on `rainbow-mode' in the current buffer."
+  (rainbow-mode 1))
+
+(define (rainbow-turn-off)
+  "Turn off `rainbow-mode' in the current buffer."
+  (rainbow-mode 0))
+
+(set-procedure-property! rainbow-mode
+                         'interactive-arguments-as-list t)
+(set-procedure-property! rainbow-mode 'interactive-spec "")
+
+(provide 'rainbow-mode)

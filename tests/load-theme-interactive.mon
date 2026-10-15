@@ -1,0 +1,8 @@
+(primitive-load "init.mon")
+(disable-theme 'kaolin-galaxy)
+(call-interactively load-theme)
+
+(unless (member 'kaolin-galaxy (custom-enabled-themes))
+  (error "interactive load-theme did not enable the selected theme"))
+
+(display "ok: load-theme prompts and loads without an explicit argument\n")

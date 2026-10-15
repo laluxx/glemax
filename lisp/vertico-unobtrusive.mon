@@ -1,0 +1,30 @@
+(define vertico-unobtrusive-mode--enabled f
+  "Non-nil shows only the first Vertico candidate.")
+(define vertico-unobtrusive--saved-count f)
+
+(define (vertico-unobtrusive--count)
+  (let ([variable (module-variable (current-module) 'vertico-count)])
+    (if variable (variable-ref variable) 10)))
+
+(define (vertico-unobtrusive-mode . arguments)
+  "Toggle the single-candidate Vertico display."
+  (let* ([arg (if (nil? arguments) 'toggle (car arguments))]
+         [enabled
+          (cond
+           [(eq? arg 'toggle) (not vertico-unobtrusive-mode--enabled)]
+           [(Number? arg) (> arg 0)]
+           [else (not (nil? arg))])])
+    (cond
+     [(and enabled (not vertico-unobtrusive-mode--enabled))
+      (setq vertico-unobtrusive--saved-count
+            (vertico-unobtrusive--count))
+      (setq-impl 'vertico-count 1)
+      (setq vertico-unobtrusive-mode--enabled t)]
+     [(and (not enabled) vertico-unobtrusive-mode--enabled)
+      (setq-impl 'vertico-count vertico-unobtrusive--saved-count)
+      (setq vertico-unobtrusive-mode--enabled f)])
+    vertico-unobtrusive-mode--enabled))
+
+(set-procedure-property! vertico-unobtrusive-mode 'interactive-spec "")
+
+(provide 'vertico-unobtrusive)

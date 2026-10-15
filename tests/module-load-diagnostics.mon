@@ -1,0 +1,9 @@
+(primitive-load "tests/fixtures/module-load-failure.mon")
+(set-buffer (get-buffer "*Messages*"))
+(let ([text (buffer-substring 0 (buffer-size-current))])
+  (if (and (string-contains text
+                           "tests/fixtures/module-load-failure.mon")
+           (string-contains text "missing-module-load-binding")
+           (eq? (get-text-property 0 'face) 'error))
+      (display "module-load-message-present-with-diagnostic")
+      (display "module-load-message-missing")))

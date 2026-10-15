@@ -1,0 +1,16 @@
+
+(define probed
+  '("delete-region" "insert" "forward-char" "kill-line"
+    "yank" "set-mark" "line-beginning-position" "char-after"
+    "buffer-size" "beginning-of-line" "kill-region"))
+
+(define (seed!)
+  (reset!)
+  (insert "abcdef")
+  (goto-char 0))
+
+(for-each
+ (lambda (name)
+   (seed!)
+   (report-test (string-append "maxargs-" name) (arity-of name)))
+ probed)

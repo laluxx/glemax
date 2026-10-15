@@ -1,0 +1,641 @@
+(primitive-load "init.mon")
+
+(define library-path (find-library-name "files"))
+(unless (string-contains library-path "lisp/files.mon")
+  (error "find-library did not resolve a load-path module"))
+
+(define library-candidates (find-library--completion-candidates load-path))
+(unless (member "files" library-candidates)
+  (error "find-library completion omitted a Monad source module"))
+(unless (not (member "files.mon" library-candidates))
+  (error "find-library completion exposed the source suffix"))
+(unless (member ".mon" (find-library-suffixes))
+  (error "find-library-suffixes omitted the Monad source extension"))
+(define find-library-default-location
+  (find-function-noselect 'find-library))
+(set-buffer (car find-library-default-location))
+(goto-char (+ (cdr find-library-default-location) 10))
+(unless (string=? (find-library--default-name library-candidates)
+                  "find-library")
+  (error "read-library-name did not default to a library symbol at point"))
+(unless (and (member 'find-library (%find-function-completion-candidates))
+             (not (member 'find-library-source-path
+                          (%find-function-completion-candidates)))
+             (member 'find-library-source-path
+                     (%find-variable-completion-candidates))
+             (member 'vertico-count
+                     (%find-variable-completion-candidates))
+             (not (member 'find-library
+                          (%find-variable-completion-candidates)))
+             (not (member (string->symbol "!=")
+                          (%find-variable-completion-candidates)))
+             (not (member (string->symbol "%")
+                          (%find-variable-completion-candidates))))
+  (error "variable completion omitted image variables or mixed in functions"))
+(unless (and (member 'rainbow-black (face-names))
+             (not (member 'find-library-source-path (face-names))))
+  (error "find-face-definition did not use the registered face names"))
+(setq find-library-source-path (list "./lisp"))
+(unless (string-contains (find-library-name "files") "lisp/files.mon")
+  (error "find-library-source-path did not override load-path"))
+(setq find-library-source-path nil)
+
+(setq find-library-source-path (list "tests"))
+(setq find-library-include-other-files t)
+(define find-library-test-candidates
+  (find-library--completion-candidates
+   (find-library--directories)))
+(unless (and (member "find-library" find-library-test-candidates)
+             (member "README.md" find-library-test-candidates))
+  (error "find-library completion omitted source or optional non-source files"))
+(setq find-library-include-other-files f)
+(setq find-library-test-candidates
+      (find-library--completion-candidates
+       (find-library--directories)))
+(unless (and (member "find-library" find-library-test-candidates)
+             (not (member "README.md" find-library-test-candidates)))
+  (error "find-library-include-other-files did not filter non-source files"))
+(unless (string-contains (find-library-name "find-library")
+                         "tests/find-library.mon")
+  (error "find-library could not resolve a library from its custom source path"))
+(setq find-library-source-path nil)
+(setq find-library-include-other-files t)
+
+(define find-library-hook-ran f)
+(add-hook 'find-function-after-hook
+          (lambda () (setq find-library-hook-ran t)))
+(find-library "files")
+(unless (string-contains (buffer-file-name) "lisp/files.mon")
+  (error "find-library did not visit the resolved source file"))
+(unless find-library-hook-ran
+  (error "find-function-after-hook did not run after visiting a library"))
+(find-library-other-window "files")
+(unless (string-contains (buffer-file-name) "lisp/files.mon")
+  (error "find-library-other-window did not select the library source"))
+(define find-library-selected-buffer (current-buffer))
+(find-library "glemax-find-func-no-such-library")
+(unless (eq? (current-buffer) find-library-selected-buffer)
+  (error "a missing library changed the selected buffer"))
+(primitive-load "tests/fixtures/find-feature-alias.mon")
+(define find-library-feature-source
+  (find-library-name "glemax-find-feature-alias"))
+(unless (string-contains find-library-feature-source
+                         "tests/fixtures/find-feature-alias.mon")
+  (error "find-library-name did not resolve a provided feature to its source"))
+(define find-library-loaded-module-source
+  (find-library-name "find-feature-alias"))
+(unless (string-contains find-library-loaded-module-source
+                         "tests/fixtures/find-feature-alias.mon")
+  (error "find-library-name did not resolve a loaded module by its source basename"))
+(unless (string-contains (find-library-name "find-feature-alias.mon")
+                         "tests/fixtures/find-feature-alias.mon")
+  (error "find-library-name did not resolve a loaded module with its suffix"))
+(primitive-load "tests/fixtures/find-feature-parent.mon")
+(unless (and (string-contains (find-library-name "glemax-find-feature-child")
+                               "tests/fixtures/find-feature-child.mon")
+             (string-contains (find-library-name "glemax-find-feature-parent")
+                              "tests/fixtures/find-feature-parent.mon"))
+  (error "nested module loads associated a provided feature with the wrong source"))
+
+(define find-library-origin-buffer (current-buffer))
+(define find-library-origin-point (point))
+(define find-library-origin-window-buffer
+  (window-buffer (selected-window)))
+(define find-library-definition (find-function-noselect 'set-auto-mode))
+(unless (and find-library-definition
+             (string-contains
+              (buffer-file-name (car find-library-definition))
+              "lisp/files.mon")
+             (eq? (current-buffer) find-library-origin-buffer)
+             (= (point) find-library-origin-point)
+             (eq? (window-buffer (selected-window))
+                  find-library-origin-window-buffer))
+  (error "find-function-noselect changed the selected buffer or lost its source"))
+(define find-function-native-origin-buffer (current-buffer))
+(define find-function-native-origin-point (point))
+(define find-function-native-location (find-function-noselect 'forward-char))
+(unless (and find-function-native-location
+             (string-contains
+              (buffer-file-name (car find-function-native-location))
+              "src/lisp.c")
+             (> (cdr find-function-native-location) 0))
+  (error "find-function-noselect did not expose a native command's C registration"))
+(unless (string-contains (cdr (find-function-library 'forward-char))
+                         "src/lisp.c")
+  (error "find-function-library did not identify a native command's C source"))
+(define find-function-c-source-search
+  (find-function-search-for-symbol 'forward-char nil "src/lisp.c"))
+(unless (and find-function-c-source-search
+             (string-contains
+              (buffer-file-name (car find-function-c-source-search))
+              "src/lisp.c")
+             (let ((saved-buffer (current-buffer))
+                   (saved-point (point)))
+               (set-buffer (car find-function-c-source-search))
+               (goto-char (cdr find-function-c-source-search))
+               (let ((body
+                      (buffer-substring (point) (line-end-position))))
+                 (set-buffer saved-buffer)
+                 (goto-char saved-point)
+                 (string-contains body "lisp_forward_char"))))
+  (error "find-function-search-for-symbol did not dispatch native C source lookup"))
+(set-buffer (car find-function-native-location))
+(goto-char (cdr find-function-native-location))
+(define find-function-native-source-line
+  (buffer-substring (point) (line-end-position)))
+(set-buffer find-function-native-origin-buffer)
+(goto-char find-function-native-origin-point)
+(unless (string-contains find-function-native-source-line
+                         "lisp_forward_char")
+  (error "find-function-noselect returned the wrong native C source line"))
+(find-function-do-it 'forward-char)
+(unless (and (string-contains (buffer-file-name) "src/lisp.c")
+             (string-contains
+              (buffer-substring (point) (line-end-position))
+              "lisp_forward_char"))
+  (error "find-function did not navigate to the native C implementation body"))
+(set-buffer find-function-native-origin-buffer)
+(goto-char find-function-native-origin-point)
+(define find-function-facility-location
+  (find-function-noselect 'face-id-from-name))
+(unless (and find-function-facility-location
+             (string-contains
+              (buffer-file-name (car find-function-facility-location))
+              "src/faces.c")
+             (let ((saved-buffer (current-buffer))
+                   (saved-point (point)))
+               (set-buffer (car find-function-facility-location))
+               (goto-char (cdr find-function-facility-location))
+               (let ((body
+                      (buffer-substring (point) (line-end-position))))
+                 (set-buffer saved-buffer)
+                 (goto-char saved-point)
+                 (string-contains body "lisp_face_id_from_name"))))
+  (error "native source metadata did not cover another C translation unit"))
+(set-buffer (car find-library-definition))
+(goto-char (+ (cdr find-library-definition) 10))
+(unless (and (eq? (symbol-at-point) 'set-auto-mode)
+             (eq? (function-called-at-point) 'set-auto-mode))
+  (error "find-function did not identify a callable symbol at point"))
+(find-function-at-point)
+(unless (string-contains (buffer-file-name) "lisp/files.mon")
+  (error "find-function-at-point did not visit the source in another window"))
+(define find-library-variable-definition
+  (find-variable-noselect 'find-library-source-path))
+(unless (and find-library-variable-definition
+             (string-contains
+              (buffer-file-name (car find-library-variable-definition))
+              "lisp/find-func.mon"))
+  (error "find-variable-noselect did not return the variable source"))
+(unless (string-contains
+         (cdr (find-function-library 'find-library-source-path))
+         "lisp/find-func.mon")
+  (error "find-function-library did not report the source file"))
+(unless (find-definition-noselect 'find-library-source-path 'defvar)
+  (error "find-definition-noselect did not dispatch variable definitions"))
+(define find-library-search-result
+  (find-function-search-for-symbol
+   'set-auto-mode nil (find-library-name "files")))
+(unless (and find-library-search-result
+             (string-contains
+              (buffer-file-name (car find-library-search-result))
+              "lisp/files.mon"))
+  (error "find-function-search-for-symbol missed a loaded definition"))
+
+(define find-function-mode-test-ran f)
+(define find-function-mode-test-command
+  (lambda () (setq find-function-mode-test-ran t)))
+(set-procedure-property! find-function-mode-test-command
+                         'interactive-spec "")
+(keymap-global-set "C-x F" find-function-mode-test-command)
+(find-function-mode)
+(unless (commandp (keymap-binding-command (current-global-map) "C-x F"))
+  (error "find-function-mode did not install its global key bindings"))
+(find-function-mode)
+(call-interactively (keymap-binding-command (current-global-map) "C-x F"))
+(unless find-function-mode-test-ran
+  (error "find-function-mode did not restore the previous global binding"))
+(find-function-mode 1)
+(unless find-function-mode--enabled
+  (error "find-function-mode with a positive argument did not enable the mode"))
+(find-function-mode 1)
+(unless find-function-mode--enabled
+  (error "find-function-mode with a positive argument toggled an enabled mode off"))
+(find-function-mode -1)
+(when find-function-mode--enabled
+  (error "find-function-mode with a negative argument did not disable the mode"))
+(call-interactively find-function-mode)
+(unless find-function-mode--enabled
+  (error "interactive find-function-mode did not toggle the mode on"))
+(call-interactively find-function-mode)
+(when find-function-mode--enabled
+  (error "interactive find-function-mode did not toggle the mode off"))
+(setq find-function-mode-test-ran f)
+(setq find-function-mode-lower-precedence t)
+(keymap-global-set "C-x F" find-function-mode-test-command)
+(find-function-mode)
+(call-interactively (keymap-binding-command (current-global-map) "C-x F"))
+(unless find-function-mode-test-ran
+  (error "find-function-mode-lower-precedence replaced an existing binding"))
+(find-function-mode)
+(keymap-global-unset "C-x F")
+(setq find-function-mode-lower-precedence f)
+(find-function-setup-keys)
+(unless find-function-mode--enabled
+  (error "find-function-setup-keys did not enable source navigation"))
+(find-function-mode -1)
+(unless (and (commandp (keymap-binding-command (current-global-map) "C-h M-f"))
+             (commandp (keymap-binding-command (current-global-map) "C-h M-v")))
+  (error "find-at-point help bindings are not interactive"))
+
+(find-function-do-it 'set-auto-mode)
+(unless (and (string-contains (buffer-file-name) "lisp/files.mon")
+             (string-contains
+              (buffer-substring (point) (line-end-position))
+              "set-auto-mode"))
+  (error "find-function did not position point at the definition"))
+
+(find-function-do-it 'find-library-source-path)
+(unless (and (string-contains (buffer-file-name) "lisp/find-func.mon")
+             (string-contains
+              (buffer-substring (point) (line-end-position))
+              "find-library-source-path"))
+  (error "find-function did not visit a Monad variable definition"))
+
+(find-function-on-key "C-h C-l")
+(unless (string-contains (buffer-file-name) "lisp/find-func.mon")
+  (error "find-function-on-key did not follow the active global binding"))
+(define-key hl-todo-mode-map "C-c C-z" find-library)
+(hl-todo-mode 1)
+(find-function-on-key "C-c C-z")
+(unless (string-contains (buffer-file-name) "lisp/find-func.mon")
+  (error "find-function-on-key ignored the active minor-mode keymap"))
+(define-key hl-todo-mode-map "C-c C-y" find-function-library)
+(find-function-on-key "C-c C-y")
+(unless (and (string-contains (buffer-file-name) "lisp/find-func.mon")
+             (string-contains
+              (buffer-substring (point) (line-end-position))
+              "(defun find-function-library"))
+  (error "find-function-on-key ignored a non-command function binding"))
+(hl-todo-mode 0)
+(define find-function-overriding-map (make-sparse-keymap))
+(define-key find-function-overriding-map "C-c C-y" find-function)
+(define-key hl-todo-mode-map "C-c C-z" find-library)
+(hl-todo-mode 1)
+(define find-function-overriding-origin-buffer (current-buffer))
+(define find-function-overriding-origin-point (point))
+(keymap-set-overriding find-function-overriding-map)
+(find-function-on-key "C-c C-y")
+(unless (and (string-contains (buffer-file-name) "lisp/find-func.mon")
+             (string-contains
+              (buffer-substring (point) (line-end-position))
+              "(defun find-function ("))
+  (error "find-function-on-key did not honor the overriding map"))
+(set-buffer find-function-overriding-origin-buffer)
+(goto-char find-function-overriding-origin-point)
+(find-function-on-key "C-c C-z")
+(unless (and (string-contains (buffer-file-name) "lisp/find-func.mon")
+             (string-contains
+              (buffer-substring (point) (line-end-position))
+              "(defun find-library ("))
+  (error "overriding map masked an unbound minor-mode key"))
+(set-buffer find-function-overriding-origin-buffer)
+(goto-char find-function-overriding-origin-point)
+(keymap-clear-overriding)
+(hl-todo-mode 0)
+
+(define find-library-search-origin-buffer (current-buffer))
+(define find-library-search-test-buffer
+  (get-buffer-create "*find-func-regexp-test*"))
+(set-buffer find-library-search-test-buffer)
+(insert "λ\n(define (regexp-search-test value) value)\n")
+(define find-library-search-test-regexp
+  "^[[:blank:]]*[(]define[[:space:]]+[(][[:space:]]*%s")
+(define find-library-search-test-result
+  (%buffer-search-regexp find-library-search-test-buffer
+                         'regexp-search-test
+                         find-library-search-test-regexp))
+(unless (and (eq? (car find-library-search-test-result)
+                  find-library-search-test-buffer)
+             (= (cdr find-library-search-test-result) 2))
+  (error "%buffer-search-regexp returned an incorrect UTF-8 source position"))
+(define find-library-search-emacs-regexp-result
+  (%buffer-search-regexp
+   find-library-search-test-buffer
+   'regexp-search-test
+   "^[[:blank:]]*[(]define\\s-+[(][[:space:]]*%s"))
+(unless (and (eq? (car find-library-search-emacs-regexp-result)
+                  find-library-search-test-buffer)
+             (= (cdr find-library-search-emacs-regexp-result) 2))
+  (error "%buffer-search-regexp did not translate Emacs syntax classes"))
+(define find-library-search-emacs-group-result
+  (%buffer-search-regexp
+   find-library-search-test-buffer
+   'regexp-search-test
+   "^[[:blank:]]*[(]\\(define\\|defun\\)\\s-+[(]?%s"))
+(unless (and (eq? (car find-library-search-emacs-group-result)
+                  find-library-search-test-buffer)
+             (= (cdr find-library-search-emacs-group-result) 2))
+  (error "%buffer-search-regexp did not translate Emacs grouping syntax"))
+(define find-library-file-search-emacs-regexp-result
+  (%file-search-regexp
+   "tests/fixtures/find-func-regexp.mon"
+   'regexp-fixture-function
+   "^[[:blank:]]*[(]\\(define\\|defun\\)\\s-+[(]?%s"))
+(unless (and (eq? (car find-library-file-search-emacs-regexp-result)
+                  "tests/fixtures/find-func-regexp.mon")
+             (> (cdr find-library-file-search-emacs-regexp-result) 0))
+  (error "%file-search-regexp did not translate Emacs regexp syntax"))
+(define find-library-search-missing-result
+  (%buffer-search-regexp find-library-search-test-buffer
+                         'regexp-search-test
+                         "not-a-definition%s"))
+(unless (and (eq? (car find-library-search-missing-result)
+                  find-library-search-test-buffer)
+             (nil? (cdr find-library-search-missing-result)))
+  (error "%buffer-search-regexp did not represent a no-match result"))
+(set-buffer find-library-search-origin-buffer)
+(kill-buffer find-library-search-test-buffer)
+
+(setq find-library-source-path (list "tests/fixtures"))
+(define find-function-fixture-library "find-func-regexp")
+(define find-function-fixture-result
+  (find-function-search-for-symbol
+   'regexp-fixture-function nil find-function-fixture-library))
+(unless (and (string-contains
+              (buffer-file-name (car find-function-fixture-result))
+              "tests/fixtures/find-func-regexp.mon")
+             (> (cdr find-function-fixture-result) 0))
+  (error "find-function regexp search missed an unloaded function declaration"))
+(define find-function-derived-symbol
+  (string->symbol "regexp-fixture-derived-definition"))
+(set-object-property! find-function-derived-symbol
+                      'definition-name 'regexp-fixture-function)
+(define find-function-derived-result
+  (find-function-search-for-symbol
+   find-function-derived-symbol nil find-function-fixture-library))
+(unless (and find-function-derived-result
+             (> (cdr find-function-derived-result) 0))
+  (error "find-function ignored a symbol's definition-name property"))
+(define find-function-symbol-regexp-template
+  "^[[:blank:]]*[(]define[[:space:]]+[(][[:space:]]*%s")
+(find-function-update-type-alist
+ 'regexp-fixture-function nil
+ 'find-function-symbol-regexp-template)
+(unless (String? (find-function--type-regexp
+                  'regexp-fixture-function nil))
+  (error "find-function did not resolve a regexp variable value"))
+(define find-function-symbol-regexp-result
+  (find-function-search-for-symbol
+   'regexp-fixture-function nil find-function-fixture-library))
+(unless (and find-function-symbol-regexp-result
+             (> (cdr find-function-symbol-regexp-result) 0))
+  (error "find-function did not resolve a regexp variable in the type alist"))
+(set! find-function-regexp-alist
+      (find-function--alist-set
+       find-function-regexp-alist nil 'find-function-symbol-regexp-template))
+(define find-function-global-regexp-result
+  (find-function-search-for-symbol
+   'regexp-fixture-function nil find-function-fixture-library))
+(unless (and find-function-global-regexp-result
+             (> (cdr find-function-global-regexp-result) 0))
+  (error "find-function did not resolve a global regexp variable value"))
+(set! find-function-regexp-alist
+      (find-function--alist-set
+       find-function-regexp-alist 'find-function-test-type
+       'find-function-symbol-regexp-template))
+(define find-function-global-type-result
+  (find-function-search-for-symbol
+   'regexp-fixture-function 'find-function-test-type
+   find-function-fixture-library))
+(unless (and find-function-global-type-result
+             (> (cdr find-function-global-type-result) 0))
+  (error "find-function did not resolve a global typed regexp variable"))
+(define find-function-loaded-alias-symbol
+  (string->symbol "find-function-loaded-alias"))
+(set-object-property! find-function-loaded-alias-symbol
+                      'definition-name 'set-auto-mode)
+(unless (string-contains
+         (buffer-file-name
+          (car (find-function-noselect find-function-loaded-alias-symbol)))
+         "lisp/files.mon")
+  (error "find-function-noselect ignored a definition-name property"))
+(unless (eq? (car (find-function-library find-function-loaded-alias-symbol))
+             'set-auto-mode)
+  (error "find-function-library ignored a definition-name property"))
+(define (find-function-defalias-target value)
+  (+ value 1))
+(defalias 'find-function-defalias-test find-function-defalias-target)
+(define find-function-defalias-documentation
+  (%help-function-documentation 'defalias))
+(unless (and (String? find-function-defalias-documentation)
+             (string-contains find-function-defalias-documentation
+                              "definition-name"))
+  (error "defalias documentation omitted its source-tracing behavior"))
+(define find-function-defalias-location
+  (find-function-noselect 'find-function-defalias-test))
+(unless (and find-function-defalias-location
+             (string-contains
+              (buffer-file-name (car find-function-defalias-location))
+              "tests/find-library.mon"))
+  (error "find-function-noselect did not follow a live defalias"))
+(unless (and (= (funcall (variable-ref 'find-function-defalias-test) 41) 42)
+             (eq? (object-property 'find-function-defalias-test
+                                   'definition-name)
+                  'find-function-defalias-target)
+             (eq? (find-function--definition-name
+                   'find-function-defalias-test)
+                  'find-function-defalias-target))
+  (error "defalias did not bind a callable target and retain its source name"))
+(define find-function-defalias-source
+  (find-function-search-for-symbol
+   'find-function-defalias-test nil "tests/find-library.mon"))
+(unless (and find-function-defalias-source
+             (> (cdr find-function-defalias-source) 0))
+  (error "find-function source search did not follow a live defalias"))
+(define find-function-alias-hop-one
+  (string->symbol "find-function-alias-hop-one"))
+(define find-function-alias-hop-two
+  (string->symbol "find-function-alias-hop-two"))
+(set-object-property! find-function-alias-hop-one
+                     'definition-name find-function-alias-hop-two)
+(set-object-property! find-function-alias-hop-two
+                     'definition-name 'set-auto-mode)
+(unless (and (eq? (find-function--definition-name
+                   find-function-alias-hop-one)
+                  'set-auto-mode)
+             (eq? (car (find-function-library
+                        find-function-alias-hop-one))
+                  'set-auto-mode))
+  (error "find-function did not follow a multi-hop definition-name chain"))
+(define find-function-alias-cycle-a
+  (string->symbol "find-function-alias-cycle-a"))
+(define find-function-alias-cycle-b
+  (string->symbol "find-function-alias-cycle-b"))
+(set-object-property! find-function-alias-cycle-a
+                     'definition-name find-function-alias-cycle-b)
+(set-object-property! find-function-alias-cycle-b
+                     'definition-name find-function-alias-cycle-a)
+(unless (eq? (find-function--definition-name
+              find-function-alias-cycle-a)
+             find-function-alias-cycle-a)
+  (error "find-function did not reject a cyclic definition-name chain"))
+
+(define find-function-fixture-origin-buffer (current-buffer))
+(define find-function-fixture-origin-point (point))
+(set-buffer (car find-function-fixture-result))
+(goto-char (cdr find-function-fixture-result))
+(define find-function-fixture-source-line
+  (buffer-substring (point) (line-end-position)))
+(set-buffer find-function-fixture-origin-buffer)
+(goto-char find-function-fixture-origin-point)
+(unless (string-contains find-function-fixture-source-line
+                         "(define (regexp-fixture-function")
+  (error "file regexp search returned a byte offset instead of a character position"))
+(define find-function-regexp-quoted-result
+  (find-function-search-for-symbol
+   'regexp-fixture+function nil find-function-fixture-library))
+(unless (> (cdr find-function-regexp-quoted-result) 0)
+  (error "find-function regexp search did not quote symbol metacharacters"))
+(define find-function-generic-form-result
+  (find-function-search-for-symbol
+   'regexp-fixture-macro nil find-function-fixture-library))
+(unless (cdr find-function-generic-form-result)
+  (error "find-function generic form fallback missed a macro-defined symbol"))
+(set-buffer (car find-function-generic-form-result))
+(goto-char (cdr find-function-generic-form-result))
+(define find-function-generic-form-line
+  (buffer-substring (point) (line-end-position)))
+(define find-function-generic-form-has-symbol
+  (string-contains
+   (buffer-substring (point) (+ (point) 200))
+   "'regexp-fixture-macro"))
+(set-buffer find-function-fixture-origin-buffer)
+(goto-char find-function-fixture-origin-point)
+(unless (and (string-contains find-function-generic-form-line
+                              "(define-generated")
+             find-function-generic-form-has-symbol)
+  (error "find-function generic form fallback returned a different call site"))
+(define find-function-alias-result
+  (find-function-search-for-symbol
+   'regexp-fixture-alias 'defalias find-function-fixture-library))
+(unless (cdr find-function-alias-result)
+  (error "find-function alias regexp missed a defalias declaration"))
+(define find-function-feature-result
+  (find-function-search-for-symbol
+   'find-func-regexp 'feature find-function-fixture-library))
+(unless (cdr find-function-feature-result)
+  (error "find-function feature regexp missed a provide declaration"))
+(define find-variable-fixture-result
+  (find-function-search-for-symbol
+   'regexp-fixture-variable 'defvar find-function-fixture-library))
+(unless (and (string-contains
+              (buffer-file-name (car find-variable-fixture-result))
+              "tests/fixtures/find-func-regexp.mon")
+             (> (cdr find-variable-fixture-result) 0))
+  (error "find-function regexp search missed an unloaded variable declaration"))
+(define find-face-fixture-result
+  (find-function-search-for-symbol
+   'regexp-fixture-face 'defface find-function-fixture-library))
+(unless (and (string-contains
+              (buffer-file-name (car find-face-fixture-result))
+              "tests/fixtures/find-func-regexp.mon")
+             (> (cdr find-face-fixture-result) 0))
+  (error "find-function regexp search missed an unloaded face declaration"))
+(define find-function-custom-face-matcher
+  (lambda (symbol)
+    (let ((match
+           (%buffer-search-regexp
+            (current-buffer) symbol
+            "^[[:blank:]]*[(]defface[[:space:]]+'?%s")))
+      (if (cdr match)
+          (begin
+            (goto-char (cdr match))
+            t)
+          f))))
+(find-function-update-type-alist
+ 'regexp-fixture-face 'defface find-function-custom-face-matcher)
+(define find-function-custom-face-location
+  (find-face-noselect 'regexp-fixture-face))
+(unless (and find-function-custom-face-location
+             (string-contains
+              (buffer-file-name (car find-function-custom-face-location))
+              "tests/fixtures/find-func-regexp.mon"))
+  (error "find-face-noselect did not honor a function-valued defface matcher"))
+(find-function-update-type-alist
+ 'regexp-fixture-variable
+ 'custom-variable
+ "^[[:blank:]]*[(]define[[:space:]]+%s([[:space:]]|[)])")
+(define find-function-custom-type-result
+  (find-function-search-for-symbol
+   'regexp-fixture-variable 'custom-variable find-function-fixture-library))
+(unless (> (cdr find-function-custom-type-result) 0)
+  (error "find-function-update-type-alist regexp did not locate the variable"))
+(define find-function-custom-matcher
+  (lambda (symbol)
+    (let ((match
+           (%buffer-search-regexp
+            (current-buffer) symbol
+            "^[[:blank:]]*[(]define[[:space:]]+[(][[:space:]]*%s")))
+      (if (cdr match)
+          (begin
+            (goto-char (cdr match))
+            t)
+          f))))
+(find-function-update-type-alist
+ 'regexp-fixture-function nil find-function-custom-matcher)
+(define find-function-custom-matcher-origin-buffer (current-buffer))
+(define find-function-custom-matcher-origin-point (point))
+(define find-function-custom-matcher-result
+  (find-function-search-for-symbol
+   'regexp-fixture-function nil find-function-fixture-library))
+(unless (and find-function-custom-matcher-result
+             (> (cdr find-function-custom-matcher-result) 0)
+             (eq? (current-buffer)
+                  find-function-custom-matcher-origin-buffer)
+             (= (point) find-function-custom-matcher-origin-point))
+  (error "function-valued find-function regexp matcher was not invoked"))
+(define find-function-saved-regexp-alist find-function-regexp-alist)
+(setq find-function-regexp-alist
+      (find-function--alist-set
+       find-function-regexp-alist nil find-function-custom-matcher))
+(define find-function-global-custom-matcher-result
+  (find-function-search-for-symbol
+   'regexp-fixture+function nil find-function-fixture-library))
+(setq find-function-regexp-alist find-function-saved-regexp-alist)
+(unless (and find-function-global-custom-matcher-result
+             (> (cdr find-function-global-custom-matcher-result) 0))
+  (error "global function-valued regexp matcher was not used"))
+(unless (string=? (find-function--type-regexp
+                   'regexp-fixture-variable 'custom-variable)
+                  "^[[:blank:]]*[(]define[[:space:]]+%s([[:space:]]|[)])")
+  (error "find-function-update-type-alist did not retain the regexp override"))
+(unless (string=? (assq-ref
+                   (object-property 'regexp-fixture-variable
+                                    'find-function-type-alist)
+                   'custom-variable)
+                  "^[[:blank:]]*[(]define[[:space:]]+%s([[:space:]]|[)])")
+  (error "find-function-update-type-alist did not set the symbol property"))
+(setq find-library-source-path nil)
+(define find-face-fixture-location (find-face-noselect 'rainbow-black))
+(unless (and find-face-fixture-location
+             (string-contains
+              (buffer-file-name (car find-face-fixture-location))
+              "lisp/rainbow-mode.mon")
+             (eq? (current-buffer) find-library-search-origin-buffer))
+  (error "find-face-noselect did not find a face source without switching buffers"))
+(define find-definition-face-location
+  (find-definition-noselect 'rainbow-black 'defface))
+(unless (and find-definition-face-location
+             (string-contains
+              (buffer-file-name (car find-definition-face-location))
+              "lisp/rainbow-mode.mon"))
+  (error "find-definition-noselect did not dispatch face definitions"))
+(find-face-definition 'rainbow-black)
+(unless (and (string-contains (buffer-file-name) "lisp/rainbow-mode.mon")
+             (string-contains
+              (buffer-substring (point) (line-end-position))
+              "(defface 'rainbow-black"))
+  (error "find-face-definition did not visit and select the face declaration"))
+
+(display "ok: find-library completion and definition source navigation\n")

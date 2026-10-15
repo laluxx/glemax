@@ -1,0 +1,43 @@
+;; Exercise every non-interactive global binding through the public key
+;; dispatcher.  Commands which deliberately enter a minibuffer, recursive
+;; edit, or change the frame/session are covered by their focused fixtures.
+
+(define (global-key-smoke-skipped? key)
+  (or (string=? key "M-x")
+      (string=? key "M-:")
+      (string=? key "C-h c")
+      (string=? key "C-h C-f")
+      (string=? key "C-h v")
+      (string=? key "C-x C-f")
+      (string=? key "C-x k")
+      (string=? key "C-x b")
+      (string=? key "C-x 5 b")
+      (string=? key "C-x 5 f")
+      (string=? key "C-x 5 d")
+      (string=? key "C-x 5 r")
+      (string=? key "C-x 5 C-o")
+      (string=? key "C-u")
+      (string=? key "C--")
+      (string=? key "C-0")
+      (string=? key "C-1")
+      (string=? key "C-2")
+      (string=? key "C-3")
+      (string=? key "C-4")
+      (string=? key "C-5")
+      (string=? key "C-6")
+      (string=? key "C-7")
+      (string=? key "C-8")
+      (string=? key "C-9")))
+
+(define (run-global-key-smoke entries)
+  (if (null? entries)
+      True
+      (let* ([entry (car entries)]
+             [key (car entry)])
+        (if (global-key-smoke-skipped? key)
+            (run-global-key-smoke (cdr entries))
+            (begin
+              (keychord-process-key key)
+              (run-global-key-smoke (cdr entries)))))))
+
+(run-global-key-smoke (keychord-bindings))

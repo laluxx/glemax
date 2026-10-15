@@ -1,0 +1,14 @@
+
+(reset!)
+(report-test "point-min-empty" (point-min))
+(report-test "point-max-empty" (point-max))
+(report-test "point-empty" (point))
+
+(insert "hello")
+(report-test "point-min-one-char" (point-min))
+(report-test "point-max-one-char" (point-max))
+(report-test "point-one-char" (point))
+
+(goto-char (point-min))
+(report-test "bobp-at-point-min" (bob?))
+(report-test "point-equals-point-min" (= (point) (point-min)))
