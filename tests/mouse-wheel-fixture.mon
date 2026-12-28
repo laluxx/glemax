@@ -42,10 +42,10 @@
 
 (define mouse-wheel-report-phase 0)
 
-;; GUI automation presses F12 after each physical wheel event and checks the
+;; GUI automation presses C-c w after each physical wheel event and checks the
 ;; viewport start printed by the same API used in the Monad batch regression.
 (keymap-global-set
- "F12"
+ "C-c w"
  (lambda ()
    (interactive)
    (begin

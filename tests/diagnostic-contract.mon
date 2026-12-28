@@ -9,7 +9,7 @@
   (error "syntax error lost compiler phase"))
 (backtrace-details)
 (set-buffer (get-buffer "*Compiler Output*"))
-(unless (string-contains (buffer-substring 0 (buffer-size)) "error:")
+(unless (string-contains (buffer-substring 0 (buffer-size)) "error[MON-")
   (error "compiler output was discarded"))
 (backtrace-quit)
 (unless (nil? (get-buffer "*Compiler Output*"))

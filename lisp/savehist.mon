@@ -6,7 +6,6 @@
 ;; Persistence uses the editor's shared output ports and the single Monad
 ;; image loader.  The Boolean state has its own name because Scheme's one
 ;; namespace must keep the public savehist-mode procedure callable.
-(define (current-time) (monotonic-time))
 (define (pretty-print value) (write value))
 
 (define savehist-file

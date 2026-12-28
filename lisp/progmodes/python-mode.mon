@@ -169,5 +169,7 @@
   "Major mode for editing Python code."
   (use-local-map python-mode-map)
   (setq tab-width 2)
+  (setq comment-start "# ")
+  (setq comment-end "")
   (python-mode-setup-treesitter)
   (run-hooks 'prog-mode-hook))

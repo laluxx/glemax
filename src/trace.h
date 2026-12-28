@@ -42,14 +42,9 @@
   X(SCROLL, "update_window_scroll")                                            \
   X(MOUSE_WHEEL, "mouse_wheel_callback")                                       \
   X(SCROLL_COMMAND, "scroll_command")                                          \
-  X(SCROLL_CURSOR_SCAN, "scroll_cursor_scan")                                  \
-  X(SCROLL_TOTAL_SCAN, "scroll_total_scan")                                    \
   X(SCROLL_TOP_SCAN, "scroll_top_scan")                                        \
   X(SCROLL_INDEX, "scroll_cached_metrics")                                     \
   X(WRAP_CACHE, "wrap_cache_ensure")                                           \
-  X(SCROLL_FONT, "scroll_buffer_font_lookup")                                  \
-  X(SCROLL_MODELINE, "scroll_modeline_visibility")                             \
-  X(SCROLL_CONFIG, "scroll_context_configuration")                             \
   X(SCROLL_POINT, "scroll_point_adjustment")                                   \
   X(SNAPSHOT, "window_snapshot")                                               \
   X(LEAF_COLLECT, "collect_leaf_windows")                                      \

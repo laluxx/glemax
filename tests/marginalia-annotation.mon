@@ -22,7 +22,7 @@
       [documentation-face (face-id-from-name "marginalia-documentation")]
       [file-name-face (face-id-from-name "marginalia-file-name")])
   (set-buffer buffer)
-  (vertico--insert-candidate "files" 0 0 'library)
+  (vertico--insert-candidate "files" 0 1 'library)
   (unless (and (= (get-text-property 40 'face) success-face)
                (= (get-text-property 50 'face) documentation-face)
                (= (get-text-property 90 'face) file-name-face))
@@ -52,7 +52,7 @@
       [documentation-face (face-id-from-name "marginalia-documentation")]
       [file-name-face (face-id-from-name "marginalia-file-name")])
   (set-buffer buffer)
-  (vertico--insert-candidate "find-feature-child" 0 0 'library)
+  (vertico--insert-candidate "find-feature-child" 0 1 'library)
   (unless (and (= (get-text-property 40 'face) shadow-face)
                (= (get-text-property 50 'face) documentation-face)
                (= (get-text-property 90 'face) file-name-face))
@@ -86,7 +86,7 @@
       [documentation-face (face-id-from-name "marginalia-documentation")]
       [file-name-face (face-id-from-name "marginalia-file-name")])
   (set-buffer buffer)
-  (vertico--insert-candidate "kaolin-galaxy" 0 0 'theme)
+  (vertico--insert-candidate "kaolin-galaxy" 0 1 'theme)
   (unless (and (= (get-text-property 40 'face) success-face)
                (= (get-text-property 50 'face) documentation-face)
                (= (get-text-property 90 'face) file-name-face))

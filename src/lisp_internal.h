@@ -51,6 +51,19 @@ extern Lisp lisp_throw_data;       /* owned by the throw state */
 /* Consume the current throw: returns a malloc'd message and clears state. */
 char *lisp_take_error(void);
 
+/* What to call for FUNCTION, a procedure or the name of one; owned. */
+Lisp lisp_called_function(const char *caller, Lisp function);
+
+void lisp_format_float(double value, char text[40]);
+void init_fns(void);
+
+/* Keymaps */
+Lisp keymap_p(Lisp obj);
+Lisp lisp_make_sparse_keymap(void);
+Lisp lisp_use_local_map(Lisp keymap_lisp);
+Lisp lisp_define_key(Lisp keymap_lisp, Lisp key_lisp, Lisp def_lisp);
+Lisp lisp_keymap_global_set(Lisp notation_lisp, Lisp action_lisp);
+
 /* ── Growable C vector of owned Lisp references ────────────────────────── */
 
 typedef struct LispVec {
@@ -107,6 +120,7 @@ Lisp lisp_wrap_port(LispPort *port);
 LispPort *lisp_port_from_lisp(Lisp v);
 void lisp_port_write(LispPort *port, const char *bytes, size_t n);
 LispPort *lisp_current_output_port(void);
+bool lisp_output_redirected(void); /* to a file or string, not stdout */
 void lisp_set_current_output_port(LispPort *port);
 LispPort *lisp_current_input_port(void);
 void lisp_set_current_input_port(LispPort *port);
@@ -120,6 +134,11 @@ bool lisp_input_port_p(Lisp value);
 Lisp lisp_read_char_from_port(Lisp value, bool *eof);
 Lisp lisp_read_datum_from_port(Lisp value, bool *eof);
 Lisp lisp_read_line_from_port(Lisp value, bool *eof);
+
+/* Whether NAME is a function defined in C. */
+bool lisp_is_host_primitive(const char *name);
+/* The procedure registered as NAME from C, owned, or NULL. */
+Lisp lisp_host_primitive(const char *name);
 
 /* ── Reader ────────────────────────────────────────────────────────────── */
 

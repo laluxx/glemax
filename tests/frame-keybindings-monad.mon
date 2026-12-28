@@ -9,12 +9,14 @@
 
 (unless (keychord-process-key "C-x 5 2")
   (error "C-x 5 2 did not create a frame"))
+(unless (string-contains (format-mode-line mode-line-format) " F2  ")
+  (error "modeline is missing the per-frame number field"))
 (unless (keychord-process-key "C-x 5 o")
   (error "C-x 5 o did not dispatch"))
 (unless (= (length (frame-list)) 2)
   (error "C-x 5 2/o did not create and cycle two frames"))
-(unless (string-contains (module-ref (current-module) 'mode-line-format) "%F")
-  (error "modeline is missing the per-frame number field"))
+(unless (string-contains (format-mode-line mode-line-format) " F1  ")
+  (error "C-x 5 o did not return to the first frame"))
 (unless (eq? (module-ref (current-module) 'mode-line-show-frame-number) t)
   (error "frame indicator option should default to showing multiple frames"))
 

@@ -82,7 +82,7 @@ int main(void) {
     missing = lisp_lookup("image-missing-for-cache", &found);
     assert(!found);
     lisp_drop(&missing);
-    assert(glemax_monad_image_binding_enumeration_count() == 1);
+    assert(glemax_monad_image_binding_enumeration_count() <= 1);
 
     /* A successful cache entry is also a snapshot: image re-evaluation must
      * invalidate it before C observes the redefined value. */

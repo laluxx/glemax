@@ -51,14 +51,14 @@ xdotool windowfocus --sync "$primary"
 xdotool mousemove --window "$primary" "$((WIDTH / 2))" "$((HEIGHT / 2))"
 
 xdotool click 4
-xdotool key --window "$primary" F12
+xdotool key ctrl+c w
 for _ in $(seq 1 50); do
     [ -f "$report.up" ] && break
     sleep 0.1
 done
 
 xdotool click 5
-xdotool key --window "$primary" F12
+xdotool key ctrl+c w
 for _ in $(seq 1 50); do
     [ -f "$report.down" ] && break
     sleep 0.1
@@ -67,7 +67,7 @@ done
 xdotool keydown ctrl
 xdotool click 4
 xdotool keyup ctrl
-xdotool key --window "$primary" F12
+xdotool key ctrl+c w
 for _ in $(seq 1 50); do
     [ -f "$report.control" ] && break
     sleep 0.1
@@ -78,7 +78,7 @@ xdotool keydown alt
 xdotool click 4
 xdotool keyup alt
 xdotool keyup ctrl
-xdotool key --window "$primary" F12
+xdotool key ctrl+c w
 for _ in $(seq 1 50); do
     [ -f "$report.control-meta" ] && break
     sleep 0.1

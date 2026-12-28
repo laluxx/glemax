@@ -3,6 +3,7 @@
 #include "glemax.h"
 #include "lisp.h"
 #include "minibuf.h"
+#include "theme.h"
 #include "trace.h"
 #include "wm.h"
 #include "x11_colors.h"
@@ -749,6 +750,162 @@ static Face *create_face(int id) {
   return face;
 }
 
+void face_clear_attributes(Face *face) {
+  face->fg_set = face->bg_set = false;
+  face->bold = face->italic = false;
+  face->underline = face->strike_through = face->box = false;
+  face->extend = false;
+  face->inherit_from = -1;
+  face->shader_id = face->shader_on_insert = face->shader_on_delete = 0;
+  face->shader_set = false;
+  face->shader_on_insert_set = face->shader_on_delete_set = false;
+  face->shader_target = OBS_FACE_SHADER_TARGET_FOREGROUND;
+  face->shader_target_set = false;
+  memset(face->shader_params, 0, sizeof(face->shader_params));
+  face->shader_params_set = false;
+  face->font = NULL; // resolved lazily by get_face_font()
+}
+
+void face_record_definition(Face *face) {
+  if (!face->definition && !(face->definition = malloc(sizeof(Face))))
+    return;
+  Face *definition = face->definition;
+  *definition = *face;
+}
+
+void face_restore_definition(Face *face) {
+  if (!face->definition)
+    return;
+  Face kept = *face;
+  *face = *kept.definition;
+  face->definition = kept.definition;
+  face->description = kept.description;
+  face->family = kept.family;
+  face->height = kept.height;
+  face->next = kept.next;
+  face->font = NULL; // resolved lazily by get_face_font()
+}
+
+/* Faces for text that several faces apply to, made on demand.  Their ids
+ * follow those of the named faces, far enough away never to meet them. */
+enum { MERGED_FACE_BASE = 1 << 20, MERGED_FACE_PARTS = 8 };
+
+typedef struct MergedFace {
+  int parts[MERGED_FACE_PARTS];
+  int count;
+  Face face;
+} MergedFace;
+
+static struct {
+  MergedFace **items;
+  int count, capacity;
+} merged_faces;
+
+/* Fill what FACE leaves unspecified from PART and the faces it inherits. */
+static void merge_face(Face *face, Face *part) {
+  bool extend = false;
+  for (int depth = 0; part && part->id != FACE_DEFAULT && depth < 10; depth++) {
+    extend = extend || part->extend;
+    if (!face->fg_set && part->fg_set) {
+      face->fg = part->fg;
+      face->fg_set = true;
+    }
+    if (!face->bg_set && part->bg_set) {
+      face->bg = part->bg;
+      face->bg_set = true;
+      face->extend = extend;
+    }
+    if (!face->underline && part->underline) {
+      face->underline = true;
+      face->underline_color = part->underline_color;
+    }
+    if (!face->strike_through && part->strike_through) {
+      face->strike_through = true;
+      face->strike_through_color = part->strike_through_color;
+    }
+    if (!face->box && part->box) {
+      face->box = true;
+      face->box_color = part->box_color;
+    }
+    face->bold = face->bold || part->bold;
+    face->italic = face->italic || part->italic;
+    if (!face->family)
+      face->family = part->family;
+    if (!face->height)
+      face->height = part->height;
+#define MERGE_SHADER(field)                                                    \
+  if (!face->field##_set && part->field##_set) {                               \
+    face->field = part->field;                                                 \
+    face->field##_set = true;                                                  \
+  }
+    if (!face->shader_set && part->shader_set) {
+      face->shader_id = part->shader_id;
+      face->shader_set = true;
+    }
+    MERGE_SHADER(shader_on_insert)
+    MERGE_SHADER(shader_on_delete)
+    MERGE_SHADER(shader_target)
+#undef MERGE_SHADER
+    if (!face->shader_params_set && part->shader_params_set) {
+      memcpy(face->shader_params, part->shader_params,
+             sizeof(face->shader_params));
+      face->shader_params_set = true;
+    }
+    part = part->inherit_from >= 0 ? get_face(part->inherit_from) : NULL;
+  }
+}
+
+static void resolve_merged_face(MergedFace *merged) {
+  const Face *base = get_face(FACE_DEFAULT);
+  Face *face = &merged->face;
+  int id = face->id;
+  *face = (Face){.id = id, .inherit_from = -1, .fg = base->fg, .bg = base->bg};
+  for (int i = 0; i < merged->count; i++)
+    merge_face(face, get_face(merged->parts[i]));
+  if (!face->shader_set)
+    face->shader_id = base->shader_id;
+  if (!face->shader_on_insert_set)
+    face->shader_on_insert = base->shader_on_insert;
+  if (!face->shader_on_delete_set)
+    face->shader_on_delete = base->shader_on_delete;
+  if (!face->shader_target_set)
+    face->shader_target = base->shader_target;
+  if (!face->shader_params_set)
+    memcpy(face->shader_params, base->shader_params,
+           sizeof(face->shader_params));
+}
+
+int merged_face_id(const int *ids, int count) {
+  if (count == 1)
+    return ids[0];
+  if (count > MERGED_FACE_PARTS)
+    count = MERGED_FACE_PARTS;
+  for (int i = 0; i < merged_faces.count; i++) {
+    MergedFace *merged = merged_faces.items[i];
+    if (merged->count == count &&
+        memcmp(merged->parts, ids, (size_t)count * sizeof(*ids)) == 0)
+      return merged->face.id;
+  }
+  if (merged_faces.count == merged_faces.capacity) {
+    int capacity = merged_faces.capacity ? merged_faces.capacity * 2 : 32;
+    MergedFace **items = realloc(merged_faces.items,
+                                 (size_t)capacity * sizeof(*items));
+    if (!items)
+      return ids[0];
+    merged_faces.items = items;
+    merged_faces.capacity = capacity;
+  }
+  MergedFace *merged = calloc(1, sizeof(*merged));
+  if (!merged)
+    return ids[0];
+  memcpy(merged->parts, ids, (size_t)count * sizeof(*ids));
+  merged->count = count;
+  merged->face.id = MERGED_FACE_BASE + merged_faces.count;
+  resolve_merged_face(merged);
+  merged_faces.items[merged_faces.count++] = merged;
+  return merged->face.id;
+}
+
 void resolve_face_inheritance(void) {
   if (!face_cache)
     return;
@@ -872,6 +1029,8 @@ void resolve_face_inheritance(void) {
                sizeof(face->shader_params));
     }
   }
+  for (int i = 0; i < merged_faces.count; i++)
+    resolve_merged_face(merged_faces.items[i]);
   if (++g_face_render_generation == 0)
     g_face_render_generation = 1;
 }
@@ -1193,6 +1352,7 @@ void init_faces(void) {
       break;
     }
 
+    face_record_definition(face);
     face_cache->faces[i] = face;
     face_cache->count++;
   }
@@ -1207,12 +1367,17 @@ void free_faces(void) {
     if (face_cache->faces[i]) {
       free(face_cache->faces[i]->family);
       free(face_cache->faces[i]->description);
+      free(face_cache->faces[i]->definition);
       free(face_cache->faces[i]);
     }
   }
   free(face_cache->faces);
   free(face_cache);
   face_cache = NULL;
+  for (int i = 0; i < merged_faces.count; i++)
+    free(merged_faces.items[i]);
+  free(merged_faces.items);
+  memset(&merged_faces, 0, sizeof(merged_faces));
 
   free(g_default_family);
   g_default_family = NULL;
@@ -1225,6 +1390,8 @@ void free_faces(void) {
 /// Accessors
 
 Face *get_face(int id) {
+  if (id >= MERGED_FACE_BASE && id - MERGED_FACE_BASE < merged_faces.count)
+    return &merged_faces.items[id - MERGED_FACE_BASE]->face;
   if (!face_cache || id < 0 || id >= face_cache->count)
     return face_cache ? face_cache->faces[FACE_DEFAULT] : NULL;
   return face_cache->faces[id];
@@ -1325,6 +1492,7 @@ int register_dynamic_face(const char *name, int inherit_from) {
     return -1;
   }
 
+  face_record_definition(face);
   resolve_face_inheritance();
   return id;
 }
@@ -1907,6 +2075,7 @@ static Lisp lisp_defface_impl(Lisp name, Lisp spec, Lisp docstring) {
   int inherit_from = -1;
   bool has_fg = false, has_bg = false;
   bool bold = false, italic = false, underline = false, strike_through = false;
+  bool extend = false;
   uint32_t shader_id = 0;
   bool has_shader = false, has_shader_params = false;
   uint32_t shader_on_insert = 0, shader_on_delete = 0, shader_target = 0;
@@ -1957,6 +2126,8 @@ static Lisp lisp_defface_impl(Lisp name, Lisp spec, Lisp docstring) {
       underline = lisp_is_true(val);
     } else if (strcmp(k, "strike-through") == 0) {
       strike_through = lisp_is_true(val);
+    } else if (strcmp(k, "extend") == 0) {
+      extend = lisp_is_true(val);
     } else if (strcmp(k, "shader") == 0) {
       has_shader = face_shader_id_from_lisp(val, &shader_id);
     } else if (strcmp(k, "shader-on-insert") == 0) {
@@ -1997,6 +2168,8 @@ static Lisp lisp_defface_impl(Lisp name, Lisp spec, Lisp docstring) {
       if (strike_through) {
         face->strike_through = true;
       }
+      if (extend)
+        face->extend = true;
       if (has_shader) {
         face->shader_id = shader_id;
         face->shader_set = true;
@@ -2021,6 +2194,8 @@ static Lisp lisp_defface_impl(Lisp name, Lisp spec, Lisp docstring) {
         free(face->description);
         face->description = lisp_to_locale_string(docstring);
       }
+      face_record_definition(face);
+      apply_themes_to_face(face_name);
       resolve_face_inheritance();
     }
   }

@@ -27,9 +27,16 @@ typedef struct {
   TSQueryCursor *hl_cursor;
   TSQuery *delimiter_query;
   TSQueryCursor *delimiter_cursor;
-  struct TSDelimiterFace *delimiter_faces;
-  size_t delimiter_face_count;
-  size_t delimiter_face_capacity;
+  /* All delimiters before the byte `delimiters_end', and the closing ones
+   * that the open ones of them wait for. */
+  struct TSDelimiter *delimiters;
+  size_t delimiter_count;
+  size_t delimiter_capacity;
+  size_t delimiters_end;
+  size_t delimiters_end_char;
+  char *delimiter_stack;
+  size_t delimiter_depth;
+  size_t delimiter_stack_capacity;
 
   // Incremental edit tracking
   size_t last_edit_pos;
@@ -37,6 +44,8 @@ typedef struct {
   size_t last_edit_new_end;
   uint32_t pending_edit_start;
   uint32_t pending_edit_end;
+  TSRange *changed_ranges; // What the last parse changed after an edit
+  uint32_t changed_range_count;
   bool needs_reparse;
   bool pending_highlight;
   bool defer_reparse;
@@ -45,10 +54,13 @@ typedef struct {
   TSPointCache point_cache;
 } TreeSitterState;
 
-typedef struct TSDelimiterFace {
+typedef struct TSDelimiter {
   size_t char_pos;
-  int face_id;
-} TSDelimiterFace;
+  size_t byte_pos;
+  uint32_t depth; // 0 if it has no partner
+  uint32_t open;  // How many are open after it
+  char closing;   // What closes it, or 0
+} TSDelimiter;
 
 typedef struct {
   char *capture_name;
@@ -95,12 +107,12 @@ void treesit_rebase_point_cache(Buffer *buf, size_t char_pos, TSPoint point);
 bool treesit_set_highlight_query(TreeSitterState *state,
                                  const char *query_string);
 void treesit_apply_highlights(Buffer *buf); // Full file highlight
-void treesit_update_delimiter_faces(Buffer *buf);
+/* The syntax from BYTE_POS on may have changed. */
+void treesit_forget_delimiters(TreeSitterState *state, size_t byte_pos);
 int treesit_delimiter_face_at(Buffer *buf, size_t char_pos);
 size_t treesit_next_delimiter_face(Buffer *buf, size_t char_pos);
 
 // Incremental: uses ts_tree_get_changed_ranges, highlights only what changed
-void treesit_apply_highlights_after_edit(Buffer *buf, TSTree *old_tree);
 
 // Viewport-only for fast find_file
 void treesit_apply_highlights_viewport(Buffer *buf, size_t visible_bytes);

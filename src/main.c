@@ -8,6 +8,7 @@
 #include "glemax.h"
 #include "input.h"
 #include "lisp.h"
+#include "lisp_internal.h"
 #include "minibuf.h"
 #include "modeline.h"
 #include "modeline_drag.h"
@@ -21,15 +22,124 @@
 #include "util.h"
 #include "window.h"
 #include "wm.h"
+#include <errno.h>
 #include <inttypes.h>
 #include <locale.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #define ROPE_IMPLEMENTATION
 #include "rope.h"
+
+static bool ensure_cache_directory(const char *path) {
+  if (mkdir(path, 0700) == 0)
+    return true;
+  if (errno != EEXIST)
+    return false;
+  struct stat info;
+  return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
+}
+
+static bool project_root_from_executable(char *root, size_t capacity) {
+#if defined(__linux__)
+  char executable[4096];
+  ssize_t length =
+      readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+  if (length <= 0 || (size_t)length >= sizeof(executable) - 1)
+    return false;
+  executable[length] = '\0';
+  char *separator = strrchr(executable, '/');
+  if (!separator)
+    return false;
+  *separator = '\0';
+
+  for (int depth = 0; depth < 5; depth++) {
+    char marker[4096];
+    int written =
+        snprintf(marker, sizeof(marker), "%s/lisp/subr.mon", executable);
+    struct stat info;
+    if (written > 0 && (size_t)written < sizeof(marker) &&
+        stat(marker, &info) == 0 && S_ISREG(info.st_mode)) {
+      written = snprintf(root, capacity, "%s", executable);
+      return written > 0 && (size_t)written < capacity;
+    }
+    separator = strrchr(executable, '/');
+    if (!separator || separator == executable)
+      break;
+    *separator = '\0';
+  }
+#else
+  (void)root;
+  (void)capacity;
+#endif
+  return false;
+}
+
+static void configure_project_monad_cache(void) {
+  char project_root[4096];
+  bool have_project_root =
+      project_root_from_executable(project_root, sizeof(project_root));
+  if (have_project_root)
+    setenv("GLEMAX_PROJECT_ROOT", project_root, 1);
+
+  const char *repl_cache = getenv("MONAD_REPL_CACHE_DIR");
+  const char *core_cache = getenv("MONAD_CORE_CACHE");
+  const char *monad_core = getenv("MONAD_CORE");
+  bool need_repl_cache = !repl_cache || !repl_cache[0];
+  bool need_core_cache = !core_cache || !core_cache[0];
+  bool need_monad_core = !monad_core || !monad_core[0];
+  if (!need_monad_core) {
+    struct stat info;
+    if (stat(monad_core, &info) != 0 || !S_ISDIR(info.st_mode))
+      setenv("GLEMAX_DISABLE_MONAD_CORE", "1", 1);
+  }
+  if (!need_repl_cache && !need_core_cache && !need_monad_core)
+    return;
+
+  if (!have_project_root)
+    return;
+
+  if (need_monad_core) {
+    char core_candidate[4096];
+    char core_path[4096];
+    struct stat info;
+    int written = snprintf(core_candidate, sizeof(core_candidate),
+                           "%s/../monadc/core", project_root);
+    if (written > 0 && (size_t)written < sizeof(core_candidate) &&
+        realpath(core_candidate, core_path) && stat(core_path, &info) == 0 &&
+        S_ISDIR(info.st_mode))
+      setenv("MONAD_CORE", core_path, 0);
+  }
+  if (!need_repl_cache && !need_core_cache)
+    return;
+
+  char cache_root[4096];
+  char project_cache[4096];
+  int written =
+      snprintf(cache_root, sizeof(cache_root), "%s/.cache", project_root);
+  if (written <= 0 || (size_t)written >= sizeof(cache_root) ||
+      !ensure_cache_directory(cache_root))
+    return;
+  written =
+      snprintf(project_cache, sizeof(project_cache), "%s/glemax", cache_root);
+  if (written <= 0 || (size_t)written >= sizeof(project_cache) ||
+      !ensure_cache_directory(project_cache))
+    return;
+
+  if (need_repl_cache)
+    setenv("MONAD_REPL_CACHE_DIR", project_cache, 0);
+  if (need_core_cache) {
+    char core_cache_path[4096];
+    written = snprintf(core_cache_path, sizeof(core_cache_path), "%s/core",
+                       project_cache);
+    if (written > 0 && (size_t)written < sizeof(core_cache_path))
+      setenv("MONAD_CORE_CACHE", core_cache_path, 0);
+  }
+}
 
 // The frame whose OS window produced the current input event, if any.
 static Frame *event_frame(void) {
@@ -87,7 +197,6 @@ static void key_hotpath_profile_start(void) {
   undo_reset_hotpath_profile();
   lisp_reset_hook_hotpath_profile();
   lisp_reset_interactive_hotpath_profile();
-  editor_reset_prefix_arg_profile();
   glemax_monad_image_reset_binding_enumeration_count();
 }
 
@@ -205,6 +314,20 @@ static const char *binding_command_name(const KeyChordBinding *binding,
   return *owned;
 }
 
+/* The key that ended the sequence NOTATION. */
+static const char *final_key(const char *notation) {
+  const char *space = notation ? strrchr(notation, ' ') : NULL;
+  return space && space[1] ? space + 1 : notation;
+}
+
+static void define_event(LispBindingCache *binding, const char *variable,
+                         const char *key) {
+  bool character = key && key[0] && !key[1];
+  lisp_c_define_cached(binding, variable,
+                       character ? lisp_from_char(key[0])
+                                 : lisp_from_locale_string(key ? key : ""));
+}
+
 static void before_keychord_hook(const char *notation,
                                  KeyChordBinding *binding) {
   uint64_t profile_start =
@@ -217,6 +340,7 @@ static void before_keychord_hook(const char *notation,
   KeyCommandSnapshot *snapshot = key_command_snapshot_push(binding);
   if (key_hotpath_profile.enabled && snapshot)
     snapshot->event_start_ns = profile_start;
+  prefix_arg_begin_command(key_command_snapshot_name(snapshot));
   Lisp this_command = snapshot ? snapshot->command : LISP_NIL;
   lisp_c_define_cached(&this_command_binding, "this-command",
                        lisp_own(this_command));
@@ -224,20 +348,9 @@ static void before_keychord_hook(const char *notation,
   if (key_hotpath_profile.enabled)
     key_hotpath_profile.before_state_ns += phase - profile_start;
 
-  Lisp this_command_event;
-  if (notation && strlen(notation) == 1)
-    this_command_event = lisp_from_char(notation[0]);
-  else
-    this_command_event = lisp_from_locale_string(notation);
-  lisp_c_define_cached(&this_command_event_binding, "this-command-event",
-                       this_command_event);
-  Lisp current_last_command_event;
-  if (notation && strlen(notation) == 1)
-    current_last_command_event = lisp_from_char(notation[0]);
-  else
-    current_last_command_event = lisp_from_locale_string(notation);
-  lisp_c_define_cached(&last_command_event_binding, "last-command-event",
-                       current_last_command_event);
+  notation = final_key(notation);
+  define_event(&this_command_event_binding, "this-command-event", notation);
+  define_event(&last_command_event_binding, "last-command-event", notation);
   if (key_hotpath_profile.enabled) {
     uint64_t now = key_hotpath_now_ns();
     key_hotpath_profile.before_event_ns += now - phase;
@@ -311,7 +424,6 @@ static void after_keychord_hook(const char *notation,
     key_hotpath_profile.after_scroll_ns = phase - view_phase;
     key_hotpath_profile.after_view_ns += phase - profile_start;
   }
-  int arg = get_prefix_arg();
   /* Convert the live Monad procedure once for this command.  Repeatedly
    * wrapping the same image closure for every prefix/undo/motion check was
    * a measurable source of typing latency. */
@@ -333,79 +445,6 @@ static void after_keychord_hook(const char *notation,
       !command_name_is(command_name, "move-to-window-line-top-bottom"))
     recenter_positions = 0;
 
-  // Handle digit argument
-  if (command_name_is(command_name, "digit-argument")) {
-    argument_manually_set = true;
-    bool was_negative = false;
-
-    // Remember current sign
-    was_negative = (arg < 0);
-
-    // If the last command was negative_argument and arg is still -1 or 1,
-    // reset to 0 but preserve the sign (we're starting fresh)
-    if (last_command && lisp_is_proc_named(last_command, "negative-argument") &&
-        (arg == -1 || arg == 1)) {
-      arg = 0;
-      set_prefix_arg(arg);
-    }
-
-    // If the last command wasn't a digit or negative argument, reset completely
-    else if (!(last_command &&
-               lisp_is_proc_named(last_command, "digit-argument")) &&
-             !(last_command &&
-               lisp_is_proc_named(last_command, "negative-argument"))) {
-      arg = 0;
-      set_prefix_arg(arg);
-      was_negative = false;
-    }
-
-    if (was_negative)
-      arg = -arg; // Make it positive temporarily
-    set_prefix_arg(arg);
-
-    // Extract the digit from notation (e.g., "C-5" -> 5)
-    const char *p = notation;
-    while (*p) {
-      if (*p >= '0' && *p <= '9') {
-        int digit = *p - '0';
-
-        // Check if multiplying by 10 would overflow
-        if (arg <= INT_MAX / 10) {
-          int new_arg = arg * 10;
-          // Check if adding the digit would overflow
-          if (new_arg <= INT_MAX - digit) {
-            arg = new_arg + digit;
-            set_prefix_arg(arg);
-          }
-          // else: silently ignore the digit (overflow would occur)
-        }
-        // else: silently ignore the digit (overflow would occur)
-        break;
-      }
-      p++;
-    }
-
-    // Restore the sign
-    if (was_negative)
-      arg = -arg;
-    set_prefix_arg(arg);
-
-    // Display the current arg value
-    char msg[32];
-    snprintf(msg, sizeof(msg), "C-u %d", arg);
-    message("%s", msg);
-
-    set_raw_prefix_arg(false);
-  } else if (!command_name_is(command_name, "universal-argument") &&
-             !command_name_is(command_name, "negative-argument") &&
-             !command_name_is(command_name, "digit-argument")) {
-    /* `prefix-arg' describes the *next* command.  Once a real command
-     * has run it must become nil again; get_prefix_arg() still maps nil
-     * to the numeric default 1 for C command implementations. */
-    clear_prefix_arg();
-    argument_manually_set = false;
-    set_raw_prefix_arg(false);
-  }
   if (key_hotpath_profile.enabled) {
     uint64_t now = key_hotpath_now_ns();
     key_hotpath_profile.after_prefix_ns += now - phase;
@@ -428,13 +467,8 @@ static void after_keychord_hook(const char *notation,
   lisp_c_define_cached(&last_command_binding, "last-command",
                        lisp_own(last_command));
 
-  Lisp last_command_event;
-  if (notation && strlen(notation) == 1)
-    last_command_event = lisp_from_char(notation[0]);
-  else
-    last_command_event = lisp_from_locale_string(notation);
-  lisp_c_define_cached(&last_command_event_binding, "last-command-event",
-                       last_command_event);
+  define_event(&last_command_event_binding, "last-command-event",
+               final_key(notation));
   if (key_hotpath_profile.enabled) {
     uint64_t now = key_hotpath_now_ns();
     key_hotpath_profile.after_state_ns += now - phase;
@@ -447,6 +481,7 @@ static void after_keychord_hook(const char *notation,
 
   // Run post-command-hook
   run_scheme_hook("post-command-hook");
+  prefix_arg_end_command();
   // This event is limited to key-dispatched commands.  UI pointer events also
   // use post-command-hook for renderer refreshes and must not replay command
   // documentation from the previous key.
@@ -488,6 +523,13 @@ static void after_keychord_hook(const char *notation,
   key_command_snapshot_pop();
 }
 
+/* What happens around the commands that keys run, with or without a window. */
+static void register_command_loop(void) {
+  keychord_set_prefix_capture_enabled(false); // Commands read C-u
+  register_before_keychord_hook(before_keychord_hook);
+  register_after_keychord_hook(after_keychord_hook);
+}
+
 static GLFWcursor *arrow_cursor = NULL;
 static GLFWcursor *hresize_cursor = NULL;
 static GLFWcursor *vresize_cursor = NULL;
@@ -498,6 +540,122 @@ static void init_cursors() {
   hresize_cursor = createStandardCursor(HRESIZE_CURSOR);
   vresize_cursor = createStandardCursor(VRESIZE_CURSOR);
   current_cursor = arrow_cursor; // Set initial cursor
+}
+
+static bool is_descendant_of(Window *node, Window *target);
+
+static const char *mouse_button_name(int button) {
+  return button == MOUSE_BUTTON_LEFT     ? "mouse-1"
+         : button == MOUSE_BUTTON_MIDDLE ? "mouse-2"
+         : button == MOUSE_BUTTON_RIGHT  ? "mouse-3"
+                                         : NULL;
+}
+
+/* The window whose mode line is at X, Y, or NULL. */
+static Window *mode_line_window_at(float x, float y) {
+  Window *window = window_at_pos(x, y);
+  if (!window || window->is_minibuffer ||
+      !modeline_format_visible(window->buffer))
+    return NULL;
+  Font *font = get_face_font(get_face(FACE_DEFAULT));
+  return y >= window->y && y < window->y + font->ascent + font->descent
+             ? window
+             : NULL;
+}
+
+static void select_clicked_window(Window *window) {
+  WindowManager *wm = &selected_frame->wm;
+  if (window == wm->selected)
+    return;
+  wm->selected->point = current_buffer->pt;
+  wm->selected->is_selected = false;
+  window->is_selected = true;
+  wm->selected = window;
+  current_buffer = window->buffer;
+  current_buffer->pt = window->point;
+}
+
+/* Do what a click of BUTTON on WINDOW's mode line at X does.  A command bound
+ * to the text there runs with the window temporarily selected. */
+static void click_mode_line(Window *window, float x, int button) {
+  Window *previous = selected_frame->wm.selected;
+  const char *command =
+      mode_line_span_command(mode_line_span_at(window, x),
+                             mouse_button_name(button));
+  bool temporary = command != NULL;
+  if (!command)
+    command = button == MOUSE_BUTTON_MIDDLE  ? "delete-other-windows"
+              : button == MOUSE_BUTTON_RIGHT ? "delete-window"
+                                             : NULL;
+  char *name = command ? strdup(command) : NULL;
+  select_clicked_window(window);
+  if (name) {
+    Lisp volatile function = lisp_lookup(name, NULL);
+    if (lisp_is_procedure(function))
+      LISP_PROTECT(
+          frame, { call_interactively(function); },
+          {
+            char *error = lisp_take_error();
+            message("%s", error ? error : "Error");
+            free(error);
+          });
+    Lisp called = function;
+    lisp_drop(&called);
+    free(name);
+    if (temporary && selected_frame->wm.selected == window &&
+        is_descendant_of(selected_frame->wm.root, previous))
+      select_clicked_window(previous);
+  }
+  selected_frame->mode_line_hover = NULL;
+  lisp_note_activity();
+  run_scheme_hook("post-command-hook");
+}
+
+/* Highlight the mode line text under the pointer and explain it. */
+static void hover_mode_line(float x, float y) {
+  Window *window = mode_line_window_at(x, y);
+  ModeLineSpan *span = window ? mode_line_span_at(window, x) : NULL;
+  if (span && span->mouse_face_id < 0 && !span->help_echo)
+    span = NULL;
+  Frame *frame = selected_frame;
+  Window *hovered = span ? window : NULL;
+  if (hovered == frame->mode_line_hover &&
+      (!span || span->start == frame->mode_line_hover_start))
+    return;
+  bool explained = frame->mode_line_hover != NULL;
+  frame->mode_line_hover = hovered;
+  frame->mode_line_hover_start = span ? span->start : 0;
+  if (frame->wm.minibuffer_active)
+    return;
+
+  Lisp help = span && span->help_echo ? lisp_own(span->help_echo) : NULL;
+  if (help && lisp_is_symbol(help)) { // A function computing the text
+    Buffer *saved = current_buffer;
+    size_t point = window->buffer->pt;
+    current_buffer = window->buffer;
+    Lisp function = lisp_lookup(lisp_symbol_name(help), NULL), text = NULL;
+    if (lisp_is_procedure(function))
+      free(lisp_call_protected(function, 0, NULL, &text));
+    current_buffer = saved;
+    window->buffer->pt = point;
+    lisp_drop(&function);
+    lisp_drop(&help);
+    help = text;
+  }
+  if (help && lisp_is_string(help)) {
+    char line[1024]; // The echo area shows the lines as one, like Emacs
+    size_t length = 0;
+    for (const char *c = lisp_c_string(help); *c && length + 3 < sizeof(line);
+         c++) {
+      if (*c == '\n')
+        line[length++] = ',';
+      line[length++] = *c == '\n' ? ' ' : *c;
+    }
+    line[length] = '\0';
+    message("%s", line);
+  } else if (explained)
+    message("");
+  lisp_drop(&help);
 }
 
 // Returns true if the position is on a window divider
@@ -768,6 +926,22 @@ static bool restore_divider_positions() {
 
 static void mouse_button_callback(int button, int action, int mods) {
   (void)mods;
+  if ((button == MOUSE_BUTTON_MIDDLE || button == MOUSE_BUTTON_RIGHT) &&
+      action == RELEASE) {
+    Frame *frame = event_frame();
+    if (!frame)
+      return;
+    double pointer_x, pointer_y;
+    getCursorPos(obs_window_glfw(obs_current_event_window()), &pointer_x,
+                 &pointer_y);
+    if (frame != selected_frame)
+      select_frame(frame);
+    Window *window = mode_line_window_at(
+        (float)pointer_x, (float)frame->height - (float)pointer_y);
+    if (window)
+      click_mode_line(window, (float)pointer_x, button);
+    return;
+  }
   if (button == MOUSE_BUTTON_LEFT) {
     GLFWwindow *ew = obs_window_glfw(obs_current_event_window());
     Frame *ef = event_frame();
@@ -856,24 +1030,8 @@ static void mouse_button_callback(int button, int action, int mods) {
                                    y >= modeline_y &&
                                    y < modeline_y + modeline_height;
 
-        // Handle non-draggable modeline click - just switch window, don't move
-        // cursor
-        if (clicked_on_modeline) {
-          // Save point in current window if switching
-          if (clicked_window != selected_frame->wm.selected) {
-            selected_frame->wm.selected->point = current_buffer->pt;
-
-            // Deselect old window
-            selected_frame->wm.selected->is_selected = false;
-
-            // Select new window
-            clicked_window->is_selected = true;
-            selected_frame->wm.selected = clicked_window;
-
-            // Update global buffer pointer and restore point
-            current_buffer = clicked_window->buffer;
-            current_buffer->pt = clicked_window->point;
-          }
+        if (clicked_on_modeline && modeline_format_visible(clicked_window->buffer)) {
+          click_mode_line(clicked_window, x, button);
           return;
         }
 
@@ -1022,23 +1180,8 @@ static void mouse_button_callback(int button, int action, int mods) {
           // Find window at release position
           Window *released_window = window_at_pos(x, y);
 
-          // If we released on the same window we started on, select it
-          if (released_window == dragging_modeline_window) {
-            if (released_window != selected_frame->wm.selected) {
-              selected_frame->wm.selected->point = current_buffer->pt;
-
-              // Deselect old window
-              selected_frame->wm.selected->is_selected = false;
-
-              // Select new window
-              released_window->is_selected = true;
-              selected_frame->wm.selected = released_window;
-
-              // Update global buffer pointer and restore point
-              current_buffer = released_window->buffer;
-              current_buffer->pt = released_window->point;
-            }
-          }
+          if (released_window == dragging_modeline_window)
+            click_mode_line(released_window, x, button);
         }
       }
 
@@ -1125,12 +1268,8 @@ static void scroll_callback(double xoffset, double yoffset) {
 
   // One GLFW wheel unit scrolls two lines; fractional touchpad events are
   // accumulated independently per window by mouse_wheel_take_lines.
-  bool saved_manually_set = argument_manually_set;
-  bool saved_prefix_set = prefix_arg_is_set();
-  int saved_arg = get_prefix_arg();
-
-  argument_manually_set = true;
-  set_prefix_arg(lines_to_scroll < 0 ? -lines_to_scroll : lines_to_scroll);
+  PrefixArg saved = prefix_arg();
+  set_prefix_arg(abs(lines_to_scroll));
 
   // Scroll based on direction
   if (lines_to_scroll > 0) {
@@ -1141,12 +1280,7 @@ static void scroll_callback(double xoffset, double yoffset) {
     scroll_up_command();
   }
 
-  // Restore prefix argument state
-  argument_manually_set = saved_manually_set;
-  if (saved_prefix_set)
-    set_prefix_arg(saved_arg);
-  else
-    clear_prefix_arg();
+  prefix_arg_set(saved);
 
   // Restore original selection if it was different
   if (scroll_window != original_selected) {
@@ -1248,6 +1382,9 @@ static void cursor_pos_callback(double xpos, double ypos) {
     selection_drag_hover_total_ms += (now - drag_phase_start) * 1000.0;
     drag_phase_start = now;
   }
+
+  if (!is_dragging_selection && !is_dragging_modeline && !is_dragging_divider)
+    hover_mode_line(x, y);
 
   // A normal left-button drag extends the region from the press anchor to
   // the character under the pointer.  Keep this separate from divider and
@@ -1570,6 +1707,8 @@ static void add_op(OpKind kind, const char *arg) {
 }
 
 static bool opt_batch = false;
+static bool opt_dump_image = false;
+static const char *opt_dump_image_file = NULL;
 static bool opt_no_init_file = false;
 static bool opt_profile = false;
 static const char *opt_profile_file = NULL;
@@ -1599,6 +1738,11 @@ static void print_usage(const char *prog) {
   printf("  -L, --directory DIR    prepend DIR to the load path\n");
   printf("      --kill             stop processing options and exit\n");
   printf("      --batch            run the batch pipeline and exit\n");
+  printf("      --dump-image[=FILE]\n");
+  printf("                         bake the Lisp libraries and the init file "
+         "into the\n");
+  printf("                         startup image (default: beside the "
+         "executable)\n");
   printf("      --profile[=FILE]   profile the whole process; write on exit "
          "(default: glemax-profile.trace)\n");
   printf("      --script FILE      like --batch; run FILE and pass the "
@@ -1638,6 +1782,11 @@ static int parse_command_line(int argc, char **argv, char **out) {
       add_op(OP_EVAL, arg + 7);
     } else if (!strcmp(arg, "--batch")) {
       opt_batch = true;
+    } else if (!strcmp(arg, "--dump-image")) {
+      opt_batch = opt_dump_image = true;
+    } else if (!strncmp(arg, "--dump-image=", 13)) {
+      opt_batch = opt_dump_image = true;
+      opt_dump_image_file = arg + 13;
     } else if (!strcmp(arg, "--profile")) {
       opt_profile = true;
     } else if (!strncmp(arg, "--profile=", 10)) {
@@ -1683,13 +1832,10 @@ static int parse_command_line(int argc, char **argv, char **out) {
     } else if (!strcmp(arg, "--version")) {
       printf("glemax 0.1\n");
       exit(0);
-    } else if (opt_batch) {
-      if (arg[0] == '-')
-        add_op(OP_UNKNOWN, arg);
-      else
-        add_op(OP_VISIT, arg);
+    } else if (arg[0] == '-') {
+      add_op(OP_UNKNOWN, arg);
     } else {
-      out[n++] = argv[i]; // GUI: Monad keeps its historical behavior
+      add_op(OP_VISIT, arg);
     }
   }
 
@@ -1769,7 +1915,11 @@ static Lisp batch_ops_body(void *data) {
         if (lisp_is_false(path))
           path = lisp_from_locale_string(op->arg); // let `load' report it
       }
+      size_t failures = lisp_failed_load_count();
       lisp_call_1(lisp_variable_ref(lisp_c_lookup("load")), path);
+      // An editor starts regardless; a batch job must report the failure.
+      if (opt_batch && lisp_failed_load_count() != failures)
+        lisp_misc_error("load", "Loading failed", LISP_NIL);
       break;
     }
     case OP_FUNCALL: {
@@ -1885,15 +2035,19 @@ static int batch_main(void) {
   init_draw_cache();
   profile_draw_config_hotpath();
 
-  /* Keep a headless way to exercise the exact physical-key lifecycle for
-   * profiling.  Normal batch evaluation intentionally omits these hooks;
-   * the opt-in environment makes hot-path measurements representative
-   * without changing batch semantics or adding a branch to every key. */
+  register_command_loop();
   if (getenv("GLEMAX_PROFILE_KEY_HOTPATH")) {
     key_hotpath_profile_start();
     keychord_reset_lookup_profile();
-    register_after_keychord_hook(after_keychord_hook);
-    register_before_keychord_hook(before_keychord_hook);
+  }
+
+  if (opt_dump_image) {
+    bool written =
+        glemax_monad_image_write(lisp_monad_image(), opt_dump_image_file);
+    fflush(NULL);
+    /* This session exists for its image.  Hooks and history files belong to
+     * the sessions that will use it. */
+    _exit(written ? 0 : 1);
   }
 
   // Emacs batch variables.
@@ -1948,8 +2102,6 @@ static int batch_main(void) {
             show_paren_fast_skips());
     fprintf(stderr, "key-hotpath goal_cache_fast_updates=%" PRIu64 "\n",
             edit_goal_cache_fast_updates());
-    fprintf(stderr, "key-hotpath prefix_cache_fast_reads=%" PRIu64 "\n",
-            editor_prefix_arg_fast_reads());
     fprintf(stderr, "key-hotpath newline_cache_fast_updates=%" PRIu64 "\n",
             newline_cache_fast_updates());
     fprintf(stderr, "key-hotpath post_self_insert_fast_skips=%" PRIu64 "\n",
@@ -2129,8 +2281,7 @@ static void inner_main(void *data, int argc, char **argv) {
   registerWindowFocusCallback(window_focus_callback);
   registerWindowPosCallback(window_pos_callback);
   registerScrollCallback(scroll_callback);
-  register_after_keychord_hook(after_keychord_hook);
-  register_before_keychord_hook(before_keychord_hook);
+  register_command_loop();
 
   register_raw_key_interceptor(quoted_insert_interceptor);
   register_raw_key_interceptor(describe_key_interceptor);
@@ -2146,7 +2297,7 @@ static void inner_main(void *data, int argc, char **argv) {
 
   // Create the one and only frame (for now)
   init_faces();
-  selected_frame = create_frame(0, 0, 800, 600);
+  selected_frame = create_frame(0, 0, (int)sw, (int)sh);
   selected_frame->oswin = context.primary;
   wm_init(&selected_frame->wm, scratch_buffer, minibuf, 0, 0, sw, sh,
           selected_frame->line_height);
@@ -2255,8 +2406,11 @@ int main(int argc, char **argv) {
 
   batch_mode = opt_batch;
   lisp_set_no_init_file(opt_no_init_file);
+  if (opt_dump_image)
+    lisp_core_record_image();
   g_argc = argc;
   g_argv = argv;
+  configure_project_monad_cache();
 
   if (batch_mode) {
     // Hermeticity: Monad must not write bytecode caches (or print compile

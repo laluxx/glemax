@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -437,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         environment.setdefault("MONAD_CORE", str(checkout_core))
     core_cache = tempfile.TemporaryDirectory(prefix="glemax-ert-core-")
     environment.setdefault("MONAD_CORE_CACHE", core_cache.name)
-    for test_file, test_name in test_cases:
+    def run_case(test_file: TestFile, test_name: str) -> subprocess.CompletedProcess[str]:
         command = [
             str(binary),
             "--batch",
@@ -451,23 +452,31 @@ def main(argv: list[str] | None = None) -> int:
             f'(unless (ert-run-tests-batch (quote {test_name})) '
             '(error "ERT tests failed"))',
         ]
+        return subprocess.run(
+            command,
+            cwd=core_cache.name,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=environment,
+        )
+
+    # Each test has an editor of its own; results are reported in order.
+    jobs = int(os.environ.get("GLEMAX_ERT_JOBS", min(4, os.cpu_count() or 1)))
+    pool = ThreadPoolExecutor(max_workers=max(1, jobs))
+    started = {
+        test_name: pool.submit(run_case, test_file, test_name)
+        for test_file, test_name in test_cases
+    }
+    for test_file, test_name in test_cases:
         saw_pass = False
         child_failure = False
         try:
-            process = subprocess.Popen(
-                command,
-                cwd=core_cache.name,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=environment,
-            )
-            assert process.stdout is not None
-            for raw in process.stdout:
+            process = started[test_name].result()
+            for raw in process.stdout.splitlines():
                 line = raw.rstrip("\r\n")
                 result = RESULT_RE.fullmatch(line)
                 summary = SUMMARY_RE.fullmatch(line)
@@ -493,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
                         re.search(r"\b(error|failed|exception)\b", line, re.IGNORECASE)
                     )
                     runtime_failure |= (
-                        "Monad module load failed" in line
+                        "module load failed" in line
                         or "severity: error" in line
                         or bool(re.search(r":\d+:\d+: error:", line))
                         or "callback recursion exceeded" in line
@@ -501,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     child_failure |= runtime_failure
                     console.detail(line, error=is_error)
-            code = process.wait()
+            code = process.returncode
         except OSError as error:
             console.detail(f"could not start Glemax: {error}", error=True)
             code = 127
@@ -513,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
             if not saw_pass:
                 console.row(test_name, "did not report a pass", False)
         runtime_failure |= child_failure or code != 0
+    pool.shutdown()
     elapsed = time.perf_counter() - start
     succeeded = failed_count == 0 and not runtime_failure
     console.finish(

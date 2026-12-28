@@ -10,17 +10,36 @@
  (minor-mode-symbol "vertico-reverse-minibuffer-mode")
  (make-minor-mode-info "" vertico-reverse-mode-map f f f))
 
-(define (vertico-reverse--option name fallback)
-  (let ([variable (module-variable (current-module) name)])
-    (if variable (variable-ref variable) fallback)))
+(define (vertico-reverse--count -> Int)
+  (let ([variable (module-variable (current-module) 'vertico-count)])
+    (if variable (variable-ref variable) 10)))
+
+(define (vertico-reverse--scroll-margin -> Int)
+  (let ([variable (module-variable (current-module) 'vertico-scroll-margin)])
+    (if variable (variable-ref variable) 2)))
+
+(define (vertico-reverse--render-candidates
+         items first last selected-display)
+  (let* ([index 0]
+         [insert-candidate
+          (module-ref (current-module) 'vertico--insert-candidate)])
+    (while (and (pair? items) (< index first))
+      (set! items (cdr items))
+      (set! index (+ index 1)))
+    (while (and (pair? items) (< index last))
+      (when (> index first)
+        (insert "\n"))
+      (insert-candidate (car items) index selected-display nil)
+      (set! items (cdr items))
+      (set! index (+ index 1)))))
 
 (define (vertico-reverse--render state)
   "Render candidate STATE with the candidate order reversed."
   (let* ([candidates (cadr state)]
          [selected (caddr state)]
          [total (cadddr state)]
-         [count (vertico-reverse--option 'vertico-count 10)]
-         [margin (vertico-reverse--option 'vertico-scroll-margin 2)]
+         [count (vertico-reverse--count)]
+         [margin (vertico-reverse--scroll-margin)]
          [visible-count (if (> count 0) count 10)]
          [margin (if (> margin 0) (min-int margin (quotient visible-count 2)) 0)]
          [selected-display (if vertico-reverse-candidates
@@ -34,24 +53,11 @@
                              (- (+ selected-display margin 1) visible-count))
                     0)]
          [last (min-int total (+ first visible-count))]
-         [items '()]
-         [index 0]
-         [insert-candidate
-          (module-ref (current-module) 'vertico--insert-candidate)])
-    (if vertico-reverse-candidates
-        (while (pair? candidates)
-          (set! items (cons (car candidates) items))
-          (set! candidates (cdr candidates)))
-      (set! items candidates))
-    (while (and (pair? items) (< index first))
-      (set! items (cdr items))
-      (set! index (+ index 1)))
-    (while (and (pair? items) (< index last))
-      (when (> index first)
-        (insert "\n"))
-      (insert-candidate (car items) index selected-display nil)
-      (set! items (cdr items))
-      (set! index (+ index 1)))
+         [items (if vertico-reverse-candidates
+                    (reverse candidates)
+                    candidates)])
+    (vertico-reverse--render-candidates
+     items first last selected-display)
     f))
 
 (define (vertico-reverse--setup)
@@ -66,8 +72,9 @@
     (setq vertico-reverse-minibuffer-mode f)
     (disable-minor-mode 'vertico-reverse-minibuffer-mode (current-buffer))))
 
-(define (vertico-reverse-mode . arguments)
-  "Toggle reversed candidate ordering and minibuffer navigation."
+(define vertico-reverse-mode
+  (lambda (. arguments)
+    "Toggle reversed candidate ordering and minibuffer navigation."
   (let* ([arg (if (nil? arguments) 'toggle (car arguments))]
          [enabled
           (cond
@@ -79,13 +86,14 @@
      (if enabled
          vertico-reverse--render
          (module-ref (current-module) 'vertico--render)))
-    enabled))
+    enabled)))
 
 (define-key vertico-reverse-mode-map "<up>" minibuffer-next-completion)
 (define-key vertico-reverse-mode-map "<down>" minibuffer-previous-completion)
 (define-key vertico-reverse-mode-map "C-p" minibuffer-next-completion)
 (define-key vertico-reverse-mode-map "C-n" minibuffer-previous-completion)
 (set-procedure-property! vertico-reverse-mode 'interactive-spec "")
+(set-procedure-property! vertico-reverse-mode 'interactive-arguments-as-list t)
 (add-hook 'minibuffer-setup-hook vertico-reverse--setup)
 (add-hook 'minibuffer-exit-hook vertico-reverse--teardown)
 

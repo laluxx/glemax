@@ -45,10 +45,10 @@
 The result is `(START END)', using Glemax's zero-based buffer positions."
   (let* ([line (buffer-substring (line-beginning-position)
                                  (line-end-position))]
-         [match (string-match "^ *.*\\[([0-9]+)-([0-9]+)\\]:" line)])
+         [match (string-match "\\[\\([0-9]+\\)-\\([0-9]+\\)]:" line)])
     (and match
-         (list (string->number (match:substring match 1))
-               (string->number (match:substring match 2))))))
+         (list (string->number (match-string 1 line))
+               (string->number (match-string 2 line))))))
 
 (define (treesit-explorer--face-line)
   "Apply semantic faces to the current explorer line.

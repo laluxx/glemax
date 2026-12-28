@@ -228,16 +228,16 @@ static Lisp lisp_set_marker(Lisp obj, Lisp position, Lisp buffer_obj) {
   Marker *marker = lisp_to_marker(obj);
   if (lisp_is_false(position)) {
     marker_detach(marker);
-    return obj;
+    return lisp_own(obj);
   }
   if (lisp_is_marker(position)) {
     Marker *source = lisp_to_marker(position);
     if (!source->buffer) {
       marker_detach(marker);
-      return obj;
+      return lisp_own(obj);
     }
     marker_set(marker, source->buffer, source->position);
-    return obj;
+    return lisp_own(obj);
   }
   if (!lisp_is_integer(position))
     lisp_wrong_type_arg("set-marker", 2, position);
@@ -245,7 +245,7 @@ static Lisp lisp_set_marker(Lisp obj, Lisp position, Lisp buffer_obj) {
   if (!LISP_UNBOUND_P(buffer_obj)) {
     if (lisp_is_false(buffer_obj)) {
       marker_detach(marker);
-      return obj;
+      return lisp_own(obj);
     }
     buffer = buffer_from_lisp_checked(buffer_obj);
   }
@@ -255,7 +255,7 @@ static Lisp lisp_set_marker(Lisp obj, Lisp position, Lisp buffer_obj) {
     lisp_throw("args-out-of-range",
                lisp_list_2(position, lisp_from_size_t(limit)));
   marker_set(marker, buffer, pos);
-  return obj;
+  return lisp_own(obj);
 }
 
 static Lisp lisp_marker_insertion_type(Lisp obj) {
@@ -266,7 +266,7 @@ static Lisp lisp_marker_insertion_type(Lisp obj) {
 static Lisp lisp_set_marker_insertion_type(Lisp obj, Lisp type) {
   marker_reap_finalized();
   lisp_to_marker(obj)->insertion_type = lisp_is_true(type);
-  return type;
+  return lisp_own(type);
 }
 
 static Lisp lisp_copy_marker(Lisp source, Lisp insertion_type) {

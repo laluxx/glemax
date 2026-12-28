@@ -8,8 +8,8 @@ grep -q 'RenderScheduler render_scheduler' "$root/src/main.c"
 grep -q 'render_scheduler_frame_due' "$root/src/main.c"
 grep -q 'GLEMAX_MAX_FPS' "$root/src/render_scheduler.c"
 grep -q 'frame_interval <= 0.0' "$root/src/render_scheduler.c"
-grep -q 'void obs_wait_events_timeout' "$engine/window.h"
-grep -q 'glfwWaitEventsTimeout' "$engine/window.c"
+grep -q 'void obs_wait_events_timeout' "$engine/src/platform/window.h"
+grep -q 'glfwWaitEventsTimeout' "$engine/src/platform/window.c"
 
 # The default must be uncapped. A hidden 60-Hz ceiling previously made the
 # renderer appear to regress to roughly 50-60 FPS even when draw throughput

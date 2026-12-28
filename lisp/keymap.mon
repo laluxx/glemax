@@ -1,8 +1,6 @@
 (define (key-strip-modifiers k)
-  (let ([m (string-match "^(A-)?(C-)?(H-)?(M-)?(S-)?(s-)?(.*)$" k)])
-    (if m
-        (match:substring m 7)
-        k)))
+  (string-match "^\\(?:A-\\)?\\(?:C-\\)?\\(?:H-\\)?\\(?:M-\\)?\\(?:S-\\)?\\(?:s-\\)?" k)
+  (substring k (match-end 0)))
 
 (define (key-valid-single? k)
   (or

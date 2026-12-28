@@ -16,6 +16,17 @@ fi
 
 dired_output=$("$root/glemax" --batch \
   --eval '(primitive-load "init.mon")' \
+  --eval '(unless (and (string=? (string-join (list) "/") "")
+                       (string=? (string-join (list "one") "/") "one")
+                       (string=? (string-join
+                                  (list "first" "second" "third") "/")
+                                 "first/second/third")
+                       (string=? (Info--encode-info-node "First Node")
+                                 "First-Node")
+                       (string=? (Info--expand-search-whitespace
+                                  "first second")
+                                 "first\\s-+second"))
+            (error "string-join must preserve input order"))' \
   --eval '(dired ".")' \
   --eval '(unless (> (buffer-size) 0) (error "dired produced an empty listing"))' \
   --eval '(unless (String? (buffer-local-value '\''dired-directory (current-buffer)))

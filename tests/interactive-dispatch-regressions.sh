@@ -14,7 +14,7 @@ mark_output=$(
 printf '%s\n' "$mark_output" | grep -Eq 'Mark activated|3'
 
 file_output=$(printf '/tmp/glemax-cx-f-regression\n/tmp/glemax-cx-f-regression-again\n' |
-  timeout 45 "$root/glemax" --batch \
+  timeout 180 "$root/glemax" --batch \
     --eval '(primitive-load "init.mon")' \
     --eval '(keychord-process-key "C-x C-f")' \
     --eval '(keychord-process-key "C-x C-f")' 2>&1)

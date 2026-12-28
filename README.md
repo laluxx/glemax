@@ -544,6 +544,12 @@ configuration. The native editor boots the Monad host/image, establishes core la
 singletons and primitives, loads foundational `.mon` libraries, registers editor bindings,
 loads the larger module tree, then loads the user init file in GUI mode.
 
+Glemax loads Monad core modules and shipped `.mon` libraries by default. A missing or
+non-directory `MONAD_CORE` override automatically selects native-only fallback; evaluator
+initialization failures also retry without core. For a known-broken core directory, set
+`GLEMAX_DISABLE_MONAD_CORE=1`. Fallback skips core imports, shipped `.mon` libraries, and
+the user init file.
+
 ### Core library ordering
 
 - `lisp/subr.mon` is loaded first as foundational Lisp-shaped helpers and syntax.
@@ -571,6 +577,30 @@ Theme modules are preloaded from every configured load-path directory named
 `themes`, in load-path priority order. Relative load paths are resolved when
 the editor starts, so later working-directory changes do not break theme
 loading.
+
+### Project-local compiled-code cache
+
+On Linux, a checkout build stores Monad REPL/JIT MIMG object images under
+`./.cache/glemax/monad/repl/v3` and Monad core objects under
+`./.cache/glemax/core`. `.cache/` is ignored by Git. Each MIMG artifact stores
+a relocatable object and its source/build fingerprint, not a serialized
+process or live Lisp state: startup still rebuilds the evaluator environment
+and replays each module's top-level forms, while avoiding repeated LLVM
+optimization and machine-code generation. Host callback contexts are resolved
+through Monadc's stable MIMG slot symbols and rebound to the new evaluator,
+never restored from old process addresses.
+When `MONAD_CORE` is unset, a checkout build prefers the sibling
+`../monadc/core` tree over an unrelated installed core; set `MONAD_CORE`
+explicitly to select another library.
+
+Cache keys use SHA-256 over the Glemax executable, LLVM version and host target,
+the complete ordered source history (including source names and text), and the
+generated LLVM IR. The source-history fingerprint prevents reusing an object
+when a module was compiled against a different earlier startup environment.
+Invalid or unwritable cache entries are discarded or bypassed; startup
+continues through the normal compiler path.
+Set `MONAD_REPL_CACHE_DIR` or `MONAD_CORE_CACHE` to override either project
+default. The cache is an acceleration only, not a requirement for startup.
 
 ### Init file search order
 
@@ -687,8 +717,8 @@ movement and other non-scale input fall through normally and end the map.
 `C-x x t` toggles line truncation directly and ends the repeat map; it is not a
 text-scale command. `C-g` cancels the map explicitly. Entering the minibuffer
 also cancels it, so a literal `-` cannot be intercepted as a zoom command. The
-default mode line includes `%ts`, which displays the current buffer's nonzero
-`(+N)` scale.
+default mode line includes `%ts` in `mode-line-misc-info`, which displays the
+current buffer's nonzero `(+N)` scale.
 `text-scale-mode-step` controls the multiplicative step size.
 `C-M-+`, `C-M-=`, `C-M--`, and `C-M-0` adjust the global default-face height.
 Buffer-local relative face remapping accepts face-symbol specifications, and
@@ -715,6 +745,16 @@ are not implemented.
 
 (keymap-global-set "C-c b" insert-banner)
 ```
+
+The Emacs spellings work too, so an init file can say
+`(global-set-key (kbd "C-c b") 'insert-banner)`, `(local-set-key ...)` or
+`(define-key global-map (kbd "C-c b") #'insert-banner)`; `key-binding` and
+`lookup-key` answer what a key runs.
+
+`string-match`, `re-search-forward`, `query-replace-regexp` and the other
+functions that take a regular expression use Emacs syntax (`\\(...\\|...\\)`,
+`\\_<`, `*?`, `[[:alpha:]]`). `string-match` returns the index of the match;
+`match-string` and `match-beginning` tell about its groups.
 
 ## 15. Buffers and the rope
 
@@ -1078,7 +1118,7 @@ immediate.
 ## 22. Shipped Monad library
 
 The editor library is part of the architecture, not an afterthought. The current checkout
-contains 33 `.mon` modules under `lisp/`. Together they provide foundational syntax/helpers,
+contains 34 `.mon` modules under `lisp/`. Together they provide foundational syntax/helpers,
 timers, minor/major-mode infrastructure, Dired and Diredfl, comment-aware TODO highlighting,
 search, paren highlighting, rainbow modes, savehist, which-key, Tree-sitter exploration,
 frame wrappers, file-mode selection, and language modes.
@@ -1095,6 +1135,7 @@ frame wrappers, file-mode selection, and language modes.
 | `lisp/face-remap.mon`            | Buffer-local symbol/plist face remapping, relative-attribute ordering and cookies, buffer-face modes, and global text-height adjustment. |
 | `lisp/hl-todo.mon`               | Tree-sitter comment-only TODO highlighting, refresh-on-edit behavior, keyword navigation, and TODO occurrence listing.                 |
 | `lisp/files.mon`                 | Automatic mode selection and find-file hook plumbing.                                                                                 |
+| `lisp/info.mon`                  | Partial Info browser for plain and gzip-compressed manuals: cross-manual navigation, Emacs-style programmed completion for manual and node names, history, case-insensitive index search, node-scoped menu traversal, clones, hierarchical TOC/history reports, semantic faces, hidden note/menu targets, and `G` web navigation through `xdg-open`. This is not yet a full `info.el` port; mouse/toolbar/header-line behavior and several customization options remain unsupported. |
 | `lisp/find-func.mon`             | Load-path library lookup, configurable completion, noselect/selected definition navigation, optional global bindings with restoration, and post-visit hook. |
 | `lisp/frames.mon`                | Language-level wrappers around native frame operations.                                                                               |
 | `lisp/isearch.mon`               | Incremental search state machine, overlay state, wrapping state, and isearch keymap.                                                  |
@@ -1122,6 +1163,92 @@ The compatibility inventory in `docs/module-compatibility.md` is intentionally m
 conservative than this feature list: loading a module successfully does not prove every
 Emacs edge case implemented by the similarly named package. Use that document and the
 integration tests as the behavior ledger while extending a module.
+
+### Info reader (`lisp/info.mon`)
+
+`info` opens the Info directory for an empty manual name, or the `Top` node of the
+named manual. `Info-find-file` resolves manual files; `Info-find-node` selects a
+file/node pair. `Info-goto-node` accepts a current-manual node or a qualified
+`(manual)node` reference and reads the minibuffer with completion over manual and
+node names. `Info-menu` has completion over menu labels in the current node.
+It also accepts unique case-insensitive menu-label prefixes.
+Plain and gzip-compressed manuals are supported. `Info-url-for-node` expands
+`Info-url-alist`; `Info-goto-node-web` opens its URL with `xdg-open`.
+`Info-index` prefers a case-insensitive exact index entry before substring
+matches. `Info-search` searches case-insensitively from point across the current
+manual and wraps to the beginning; `Info-search-case-sensitively` performs the same
+point-aware, wrapping search case-sensitively. `Info-final-node` starts at `Top`,
+follows `Next` links, then descends through the last menu entries, avoiding cycles.
+`Info-search-backward` searches case-insensitively toward the beginning and wraps
+to the end. `Info-search-next` repeats the last query; an empty search reuses
+the last query from `Info-search-history`.
+Literal spaces in search regexps expand according to
+`Info-search-whitespace-regexp`, including whitespace spanning line breaks.
+
+| Info key | Command |
+| --- | --- |
+| `SPC`, `S-SPC`, `DEL` | `Info-scroll-up`, `Info-scroll-down`, `Info-scroll-down` |
+| `RET` | Follow the reference or menu item at point |
+| `f` | Choose a cross-reference in the current node with completion |
+| `TAB`, `M-TAB`, `S-TAB` | `Info-next-reference`, `Info-prev-reference`, `Info-prev-reference` |
+| `1`–`9` | Visit that numbered menu item |
+| `[` , `]` | `Info-backward-node`, `Info-forward-node` |
+| `<`, `>`, `t`, `T` | Top, final node, top, table of contents |
+| `b`, `.` , `e` | Beginning, beginning, end of the Info buffer |
+| `c`, `w` | Copy current qualified node name |
+| `d`, `g`, `G`, `h`, `H` | Directory, goto node, open web node, tutorial, mode help |
+| `i`, `I`, `,` | Index lookup, virtual index, next index match |
+| `l`, `r`, `L` | Back, forward, and displayed history |
+| `m`, `n`, `p`, `u`, `^` | Menu, next, previous, parent, parent |
+| `q` | Kill the Info buffer and its window |
+| `s`, `S` | Forward search, case-sensitive search |
+| `C-s`, `C-r` | Incremental search forward/backward; traverses nodes when `Info-isearch-search` is non-nil |
+| `?` | Info key summary |
+| `M-n` | Clone the current Info buffer |
+
+`C-h i` invokes `info`. `0` reports an undefined Info command.
+
+Public commands and helpers: `Info-next`, `Info-prev`, `Info-up`,
+`Info-forward-node`, `Info-backward-node`, `Info-history-back`,
+`Info-history-forward`, `Info-history`, `Info-top-node`, `Info-final-node`,
+`Info-scroll-up`, `Info-scroll-down`, `Info-next-reference`,
+`Info-prev-reference`, `Info-follow-nearest-node`, `Info-follow-reference`
+(completion by exact or unique prefix), `Info-menu`, `Info-nth-menu-item`,
+`Info-index`, `Info-index-next`,
+`Info-virtual-index`, `Info-toc`, `Info-clone-buffer`,
+`Info-copy-current-node-name`, `Info-search-backward`, `Info-search-next`,
+`Info-help`, and `Info-summary`.
+`Info-forward-node` follows menu-first reading order and climbs parent links to
+continue at the next sibling when the current node has no successor.
+The `Info-toc-mode`, `Info-history-mode`, and `Info-virtual-index-mode` report
+buffers have `RET` follow and `q` quit bindings.
+
+Info options and state:
+
+| Variable | Behavior |
+| --- | --- |
+| `Info-default-directory-list`, `Info-additional-directory-list`, `Info-directory-list` | Manual search paths; additional directories are searched after the active path. |
+| `Info-url-alist` | Manual-to-web URL templates used by `Info-goto-node-web`. |
+| `Info-fontify-visited-nodes`, `Info-fontify-maximum-menu-size` | Control visited-reference faces and the fontification size limit. |
+| `Info-hide-note-references` | `t` displays “see” and hides inline `*Note` and menu targets; `hide` also hides the note tag; other non-nil values replace the note tag only. External manual filenames remain visible. Multiline reference shaping is not implemented. |
+| `Info-search-whitespace-regexp` | Replaces literal spaces outside regexp character classes in Info searches; the default matches one or more whitespace characters. |
+| `Info-search-history`, `Info-search-case-fold` | Track search query history and the most recent case-fold setting for repeated searches. |
+| `Info-isearch-search` | When non-nil, case-insensitive incremental search updates the selected Info node across the manual and records one history transition on exit; when nil, matching is restricted to the current node. |
+| `Info-mode-hook`, `Info-selection-hook` | Run on Info mode entry and node selection. |
+| `Info-warn-on-index-alternatives-wrap` | Controls the wrap message from `Info-index-next`. |
+| `Info-history-skip-intermediate-nodes` | When non-nil, backward traversal that descends through a previous node's menu omits that intermediate parent from history. |
+| `Info-enable-active-nodes` | Active-node evaluation is intentionally disabled for safety. |
+| `Info-documentlanguage` | Recorded customization only; upstream also documents it as unused. |
+| `Info-use-header-line`, `Info-scroll-prefer-subnodes`, `Info-refill-paragraphs`, `Info-breadcrumbs-depth` | Declared but inactive; Glemax lacks the corresponding header-line, viewport, refill, or breadcrumb behavior. |
+
+Faces: `info-node`, `info-title-1` through `info-title-4`, `info-menu-header`,
+`info-menu-star`, `info-xref`, `info-xref-visited`, `info-header-xref`,
+`info-header-node`, `info-index-match`, and `Info-quoted`.
+
+This is a partial `info.el` port. Mouse events, toolbar/history menus, fixed
+header-line links, goto-line-relative remapping, GNU's regexp-aware isearch
+hooks, indirect subfile traversal, active nodes, and several presentation
+customizations still need additional runtime support or implementation.
 
 `find-library` searches `find-library-source-path` when non-nil and otherwise the
 editor's `load-path`; it resolves `.mon` source files, while
@@ -1425,6 +1552,7 @@ Emacs; it also builds miniz, Obsidian, and MonadC before building Glemax.
 
 - C compiler with C23 support (the Makefile currently uses GCC).
 - `pkg-config` and Freetype development files.
+- zlib development files, used for transparent `.gz` file reading.
 - X11 and Fontconfig development libraries.
 - Tree-sitter development library.
 - LLVM/Clang development libraries and `llvm-config`.
@@ -1567,6 +1695,7 @@ Emacs command-line contract.
 
 | Variable                             | Use                                                                                  |
 |--------------------------------------|--------------------------------------------------------------------------------------|
+| `GLEMAX_DISABLE_MONAD_CORE`           | Set to `1` to skip Monad core modules, shipped `.mon` libraries, and user init; default loads the full Lisp environment. |
 | `GLEMAX_BATCH_MODULES`               | Controls batch-module loading/materialization behavior in the Monad image loader.    |
 | `GLEMAX_MODULE_TIMINGS`              | Enables module-load timing diagnostics.                                              |
 | `GLEMAX_PROFILE_FRAME_CONFIG`        | Enables frame/config hot-path profiling/reflection evidence.                         |
@@ -2638,7 +2767,7 @@ which invariants are important enough not to trust to memory.
 - `tests/show-paren-dired-timer.sh` — Timer identity/deadline behavior. (9 lines)
 - `tests/show-paren.sh` — Shell integration/regression driver. (138 lines)
 - `tests/text-properties-kill.mon` — Monad source integration/regression program. (15 lines)
-- `tests/face-remap.mon` — Relative/base symbol and plist remaps, precedence, cookie removal, buffer-face modes, and global height adjustment. (183 lines)
+- `tests/face-remap.mon` — Relative/base symbol and plist remaps, precedence, cookie removal, buffer-face mode switching, and transient/global text-scale dispatch. (208 lines)
 - `tests/hl-todo-treesit.mon` — Tree-sitter comment-only TODO highlighting, insertion, navigation, occurrence results, and global-mode activation. (137 lines)
 - `tests/modeline-format-visible.mon` — Buffer-local mode-line visibility behavior. (13 lines)
 - `tests/text-scale-dispatch.mon` — Interactive text-scale repeat dispatch, minibuffer isolation, cancellation on movement and C-g, C-x x t fallthrough, and C-x C-0 reset. (143 lines)
@@ -2718,18 +2847,22 @@ included because this is currently a single-repository editor, not a frozen SDK.
 - **`enable_minor_mode`** — `void enable_minor_mode(Lisp mode_symbol, Buffer *buf);`
 - **`disable_minor_mode`** — `void disable_minor_mode(Lisp mode_symbol, Buffer *buf);`
 - **`minor_mode_active_p`** — `bool minor_mode_active_p(Lisp mode_symbol, Buffer *buf);`
-- **`universal_argument`** — `void universal_argument();`
-- **`digit_argument`** — `void digit_argument();`
-- **`negative_argument`** — `void negative_argument();`
-- **`get_prefix_arg`** — `int get_prefix_arg();`
-- **`prefix_arg_is_set`** — `bool prefix_arg_is_set();`
+- **`prefix_arg`** — `PrefixArg prefix_arg(void);`
+- **`prefix_arg_set`** — `void prefix_arg_set(PrefixArg argument);`
+- **`get_prefix_arg`** — `int get_prefix_arg(void);`
 - **`set_prefix_arg`** — `void set_prefix_arg(int value);`
-- **`clear_prefix_arg`** — `void clear_prefix_arg();`
-- **`get_raw_prefix_arg`** — `bool get_raw_prefix_arg();`
-- **`set_raw_prefix_arg`** — `void set_raw_prefix_arg(bool value);`
-- **`editor_prefix_arg_cache_update`** — `void editor_prefix_arg_cache_update(Lisp symbol, Lisp value);`
-- **`editor_reset_prefix_arg_profile`** — `void editor_reset_prefix_arg_profile(void);`
-- **`editor_prefix_arg_fast_reads`** — `uint64_t editor_prefix_arg_fast_reads(void);`
+- **`clear_prefix_arg`** — `void clear_prefix_arg(void);`
+- **`prefix_arg_is_set`** — `bool prefix_arg_is_set(void);`
+- **`prefix_arg_is_number`** — `bool prefix_arg_is_number(void);`
+- **`prefix_arg_to_lisp`** — `Lisp prefix_arg_to_lisp(PrefixArg argument);`
+- **`prefix_arg_from_lisp`** — `bool prefix_arg_from_lisp(Lisp value, PrefixArg *argument);`
+- **`prefix_arg_begin_command`** — `void prefix_arg_begin_command(const char *command);`
+- **`prefix_arg_end_command`** — `void prefix_arg_end_command(void);`
+- **`prefix_arg_variable_changed`** — `void prefix_arg_variable_changed(Lisp symbol, Lisp value);`
+- **`bind_command_in_map`** — `bool bind_command_in_map(KeyChordMap *map, const char *notation, const char *command);`
+- **`universal_argument`** — `void universal_argument(void);`
+- **`negative_argument`** — `void negative_argument(void);`
+- **`digit_argument`** — `void digit_argument(const char *notation);`
 - **`is_kill_command`** — `bool is_kill_command(Lisp proc);`
 - **`is_kill_command_name`** — `bool is_kill_command_name(const char *name);`
 - **`kill_word`** — `void kill_word();`

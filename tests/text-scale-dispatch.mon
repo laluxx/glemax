@@ -1,7 +1,9 @@
 (primitive-load "init.mon")
 
-(unless (string-contains? (module-ref (current-module) 'mode-line-format) "%ts")
+(text-scale-increase 1)
+(unless (string-contains (format-mode-line mode-line-format) "(+1)")
   (error "default mode-line-format is missing the text-scale indicator"))
+(text-scale-decrease 1)
 (unless (equal? (minor-mode-info-lighter
                  (get-minor-mode-info (string->symbol "text-scale-mode")))
                 "")

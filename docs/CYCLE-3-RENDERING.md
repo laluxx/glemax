@@ -81,7 +81,19 @@ The same integration run exposed two Dired test issues. Its fixture used
 by short buffer name even when the requested directory differed. The fixture
 now derives absolute paths with `expand-file-name`, and the Dired buffer picker
 uses a path-qualified name when a different directory collides. `dired-jump`
-now passes for both the home directory and a visited file.
+now uses the startup directory for an unnamed scratch buffer and passes for
+both the scratch buffer and a visited file. Its selected path is bound before
+calling `dired`; passing the conditional expression inline did not switch
+buffers. `string-join` now preserves input order instead of reversing each
+joined sequence. Dired uses that contract with `string-split` to quote
+apostrophes safely; the reversed join corrupted directory listings and
+filenames containing apostrophes. Info's URL and search builders now reverse
+their intentionally reverse-built lists at the callsites that need source
+order. Dired's copy/move destination helper also binds the directory, basename,
+and final path separately; its inline expression returned nil for a directory
+destination. Hide-details now toggles a buffer-local flag and applies/removes
+invisibility over existing listing rows without moving point; directory
+headings are excluded from row parsing.
 
 ## Measurements
 

@@ -19,6 +19,10 @@ typedef struct Frame {
     int column_width;
     // Canonical Y unit.  Height of a line, in pixels.
     int line_height;
+    // Where the pointer is over a mode line: the window, or NULL, and the
+    // offset of the highlighted span in its text.
+    Window *mode_line_hover;
+    size_t mode_line_hover_start;
     double message_expiry; // 0 means no expiry (used in message-for),
                            // each frame should have it's own.
 

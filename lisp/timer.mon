@@ -12,7 +12,7 @@
 (define timer-deadlines (make-hash-table))
 (define timer-next-id 0)
 
-(define (timer-current-time)
+(define (timer-current-time) -> Float
   "Return the current time in fractional seconds.
 
 `current-time' has one-second resolution in the host runtime, which is too coarse for
@@ -75,6 +75,9 @@ Returns the timer object."
   (let* ([interval (if (Number? repeat) repeat secs)]
          [repeat? (and repeat t)]
          [timer (make-timer function interval repeat? f)])
+    ;; The first run is after SECS; REPEAT only spaces the ones that follow.
+    (timer-set-next-run! timer (+ (timer-current-time)
+                                  (if (Number? secs) (+ 0.0 secs) 0.0)))
     (setq timer-list (cons timer timer-list))
     timer))
 
@@ -133,35 +136,34 @@ If REPEAT is non-nil, repeat each time Glemax is idle for SECS seconds."
               (find (cdr timers)))))])
       (find timer-list))))
 
+(define (timer-event-loop [timers : List] [now : Float] -> List)
+  (if (nil? timers)
+      timer-list
+      (let ([timer (car timers)])
+        (if (and (timer-active? timer)
+                 (>= now (timer-next-run timer))
+                 (or (not (timer-idle? timer))
+                     (>= now (+ (timer-last-activity-time)
+                                (timer-interval timer)))))
+            (begin
+              ;; Change scheduling state before invoking user code.  A
+              ;; callback may enter the event loop again; it must not see
+              ;; this repeating timer as due, and one-shot timers must
+              ;; already be absent from the live list.
+              (if (timer-repeat? timer)
+                  (timer-set-next-run! timer
+                                       (+ now (timer-interval timer)))
+                  (timer-remove timer))
+              (let ([callback (timer-function timer)])
+                (funcall callback))
+              (timer-event-loop (cdr timers) now))
+            (timer-event-loop (cdr timers) now)))))
+
 (define (timer-event-handler)
   "Process pending timers. Called periodically by the C event loop.
 Timers use fractional seconds, so callers should invoke this once per editor
 tick when subsecond timers are needed."
-  (let ([now (timer-current-time)]
-        [pending timer-list])
-    (letrec ([loop (lambda (timers)
-      (if (nil? timers)
-          timer-list
-          (let ([timer (car timers)])
-            (if (and (timer-active? timer)
-                     (>= now (timer-next-run timer))
-                     (or (not (timer-idle? timer))
-                         (>= now (+ (timer-last-activity-time)
-                                    (timer-interval timer)))))
-                (begin
-                  ;; Change scheduling state before invoking user code.  A
-                  ;; callback may enter the event loop again; it must not see
-                  ;; this repeating timer as due, and one-shot timers must
-                  ;; already be absent from the live list.
-                  (if (timer-repeat? timer)
-                      (timer-set-next-run! timer
-                                           (+ now (timer-interval timer)))
-                      (timer-remove timer))
-                  (let ([callback (timer-function timer)])
-                    (callback))
-                  (loop (cdr timers)))
-                (loop (cdr timers))))))])
-      (loop pending))))
+  (timer-event-loop timer-list (timer-current-time)))
 
 (define (list-timers)
   "Return a list of all active timers."
@@ -175,7 +177,7 @@ Stops the timer if FUNCTION returns f."
           (run-at-time interval interval
                        (lambda ()
                          (unless (let ([callback (timer-function timer)])
-                                   (callback))
+                                   (funcall callback))
                            (cancel-timer timer)))))))
 
 (define (run-at-time-with-delay secs delay repeat function)

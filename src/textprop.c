@@ -420,28 +420,48 @@ void textprop_adjust_delete(Buffer *buf, size_t pos, size_t end_pos) {
 
 /// Queries
 
-static int face_value_id(Lisp value) {
-  if (lisp_is_integer(value))
-    return lisp_to_int(value);
-  if (lisp_is_symbol(value) || lisp_is_string(value)) {
-    Lisp str = lisp_is_string(value) ? value : lisp_symbol_to_string(value);
-    char *name = lisp_to_locale_string(str);
-    int id = face_id_from_name(name);
-    free(name);
-    return id;
-  }
-  if (lisp_is_pair(value)) {
-    /* Face values are normally proper lists, but font-lock and overlay
-     * composition can also leave a dotted pair here.  Walk both halves;
-     * otherwise the cdr (notably show-paren's transient face) is
-     * invisible to the renderer and can remain after the next update. */
-    int id = face_value_id(lisp_car(value));
-    if (id >= 0)
-      return id;
-    return face_value_id(lisp_cdr(value));
-  }
-  return -1;
+enum { MAX_MERGED_FACES = 8 };
+
+typedef struct FaceList {
+  int ids[MAX_MERGED_FACES];
+  int count;
+} FaceList;
+
+static void face_list_add(FaceList *list, int id) {
+  if (id >= 0 && list->count < MAX_MERGED_FACES)
+    list->ids[list->count++] = id;
 }
+
+/* Collect the faces that VALUE names, the first taking precedence.  Font-lock
+ * and highlighting can leave a dotted pair, so both halves are walked. */
+static void face_list_collect(FaceList *list, Lisp value) {
+  for (; lisp_is_pair(value); value = lisp_cdr_borrowed(value))
+    face_list_collect(list, lisp_car_borrowed(value));
+  if (lisp_is_integer(value))
+    face_list_add(list, lisp_to_int(value));
+  else if (lisp_is_symbol(value))
+    face_list_add(list, face_id_from_name(lisp_symbol_name(value)));
+  else if (lisp_is_string(value)) {
+    char *name = lisp_to_locale_string(value);
+    face_list_add(list, face_id_from_name(name));
+    free(name);
+  }
+}
+
+/* The face showing a `face' property.  A lone face replaces the syntax face
+ * BASE, while a list was merged onto the text by highlighting it, and so the
+ * syntax shows through. */
+static int face_value_over(Lisp value, int base) {
+  FaceList list = {0};
+  face_list_collect(&list, value);
+  if (list.count && lisp_is_pair(value) && base > FACE_DEFAULT)
+    face_list_add(&list, base);
+  return list.count ? merged_face_id(list.ids, list.count) : -1;
+}
+
+static int face_value_id(Lisp value) { return face_value_over(value, -1); }
+
+int textprop_face_value_id(Lisp value) { return face_value_id(value); }
 
 Lisp textprop_face_remapping_value(Buffer *buf) {
   static Lisp remappings_symbol = 0;
@@ -515,7 +535,9 @@ int textprop_get_face(Buffer *buf, size_t pos) {
       static Lisp s_face = 0;
       Lisp fv =
           prop_get(s->spans[i].props, lisp_cached_symbol(&s_face, "face"));
-      int id = face_value_id(fv);
+      int syntax_face = treesit_delimiter_face_at(buf, pos);
+      int id = face_value_over(fv, syntax_face >= 0 ? syntax_face
+                                                    : s->spans[i].face_id);
       if (id >= 0)
         return textprop_remap_face(buf, id);
     }
@@ -561,6 +583,7 @@ int textprop_get_face_and_next_change_with_remappings(Buffer *buf, size_t pos,
 
   int result_face = FACE_DEFAULT;
   bool explicit_face = false;
+  int delimiter_face = treesit_delimiter_face_at(buf, pos);
 
   /* Find the span containing pos */
   size_t i = ub_start(s, pos);
@@ -581,7 +604,9 @@ int textprop_get_face_and_next_change_with_remappings(Buffer *buf, size_t pos,
     Lisp sf = s->spans[containing].props
                   ? prop_get(s->spans[containing].props, s_face)
                   : LISP_NIL;
-    int property_face = face_value_id(sf);
+    int property_face =
+        face_value_over(sf, delimiter_face >= 0 ? delimiter_face
+                                                : s->spans[containing].face_id);
     if (property_face >= 0) {
       result_face = property_face;
       explicit_face = true;
@@ -596,7 +621,6 @@ int textprop_get_face_and_next_change_with_remappings(Buffer *buf, size_t pos,
   if (i < s->count && s->spans[i].start < *next_change)
     *next_change = s->spans[i].start;
 
-  int delimiter_face = treesit_delimiter_face_at(buf, pos);
   if (delimiter_face >= 0 && !explicit_face)
     result_face = delimiter_face;
   size_t delimiter_pos = treesit_next_delimiter_face(buf, pos);
@@ -1102,6 +1126,14 @@ static Lisp face_value_prepend(Lisp value, Lisp face) {
   return lisp_list_2(face, value);
 }
 
+static Lisp face_value_append(Lisp value, Lisp face) {
+  if (lisp_is_false(value))
+    return face;
+  if (lisp_is_pair(value))
+    return lisp_cons(lisp_car(value), face_value_append(lisp_cdr(value), face));
+  return lisp_nil_p(value) ? lisp_list_1(face) : lisp_list_2(value, face);
+}
+
 static Lisp face_value_remove(Lisp value, Lisp face, bool *removed) {
   *removed = false;
   if (!lisp_is_pair(value)) {
@@ -1130,21 +1162,39 @@ static Lisp face_value_remove(Lisp value, Lisp face, bool *removed) {
   return lisp_cons(head, tail);
 }
 
-void textprop_add_face(Buffer *buf, size_t start, size_t end, Lisp face) {
+static void add_face(Buffer *buf, size_t start, size_t end, Lisp face,
+                     bool append) {
   if (!buf || start >= end)
     return;
   static Lisp s_face = 0;
   lisp_cached_symbol(&s_face, "face");
 
-  /* A paren highlight may cross syntax spans.  Apply one character at a
-   * time so every existing face survives and the new face is first in the
-   * face list, exactly like an overlay taking precedence over text faces. */
-  for (size_t pos = start; pos < end; pos++) {
+  /* Every face already there survives, including syntax spans that the range
+   * only partly covers. */
+  size_t next;
+  for (size_t pos = start; pos < end; pos = next) {
+    next = textprop_next_change(buf, pos);
+    if (next <= pos || next > end)
+      next = end;
     Lisp old = textprop_get(buf, pos, s_face);
     if (face_value_contains(old, face))
       continue;
-    textprop_put(buf, pos, pos + 1, s_face, face_value_prepend(old, face));
+    /* A list lets the syntax face beneath show through. */
+    Lisp value = append ? face_value_append(old, face)
+                        : face_value_prepend(old, face);
+    if (!append && !lisp_is_pair(value) &&
+        textprop_get_face(buf, pos) != FACE_DEFAULT)
+      value = lisp_list_1(face);
+    textprop_put(buf, pos, next, s_face, value);
   }
+}
+
+void textprop_add_face(Buffer *buf, size_t start, size_t end, Lisp face) {
+  add_face(buf, start, end, face, false);
+}
+
+void textprop_append_face(Buffer *buf, size_t start, size_t end, Lisp face) {
+  add_face(buf, start, end, face, true);
 }
 
 void textprop_remove_face(Buffer *buf, size_t start, size_t end, Lisp face) {
@@ -1716,6 +1766,26 @@ static Lisp lisp_text_property_hover(Lisp position) {
   return LISP_UNSPECIFIED;
 }
 
+static Lisp lisp_add_face_text_property(Lisp start, Lisp end, Lisp face,
+                                        Lisp append) {
+  if (!lisp_is_integer(start) || !lisp_is_integer(end))
+    lisp_errorf("add-face-text-property", "positions must be integers");
+  add_face(current_buffer, lisp_to_size_t(start), lisp_to_size_t(end), face,
+           !LISP_UNBOUND_P(append) && lisp_is_true(append));
+  return lisp_own(LISP_NIL);
+}
+
+static Lisp lisp_remove_face_text_property(Lisp start, Lisp end, Lisp property,
+                                           Lisp face) {
+  (void)property; // Always `face', as in the Emacs function's callers
+  if (!lisp_is_integer(start) || !lisp_is_integer(end))
+    lisp_errorf("font-lock--remove-face-from-text-property",
+                "positions must be integers");
+  textprop_remove_face(current_buffer, lisp_to_size_t(start),
+                       lisp_to_size_t(end), face);
+  return lisp_own(LISP_NIL);
+}
+
 static Lisp lisp_make_text_button(Lisp start, Lisp end, Lisp properties) {
   if (!lisp_is_integer(start) || !lisp_is_integer(end))
     lisp_errorf("make-text-button", "positions must be integers");
@@ -1801,6 +1871,10 @@ void init_textprop_bindings(void) {
   lisp_c_define_gsubr("make-text-button", 2, 0, 1, lisp_make_text_button);
   lisp_c_define_gsubr("button-get", 2, 0, 0, lisp_button_get);
   lisp_c_define_gsubr("push-button", 0, 1, 0, lisp_push_button);
+  lisp_c_define_gsubr("font-lock--remove-face-from-text-property", 4, 0, 0,
+                      lisp_remove_face_text_property);
+  lisp_c_define_gsubr("add-face-text-property", 3, 1, 0,
+                      lisp_add_face_text_property);
   lisp_c_define_gsubr("put-text-property", 4, 0, 0, lisp_put_text_property);
   lisp_c_define_gsubr("get-text-property", 2, 0, 0, lisp_get_text_property);
   lisp_c_define_gsubr("face-id-at-position", 1, 0, 0, lisp_face_id_at_position);

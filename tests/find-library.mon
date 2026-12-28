@@ -18,20 +18,24 @@
 (unless (string=? (find-library--default-name library-candidates)
                   "find-library")
   (error "read-library-name did not default to a library symbol at point"))
-(unless (and (member 'find-library (%find-function-completion-candidates))
-             (not (member 'find-library-source-path
-                          (%find-function-completion-candidates)))
-             (member 'find-library-source-path
-                     (%find-variable-completion-candidates))
-             (member 'vertico-count
-                     (%find-variable-completion-candidates))
-             (not (member 'find-library
-                          (%find-variable-completion-candidates)))
-             (not (member (string->symbol "!=")
-                          (%find-variable-completion-candidates)))
-             (not (member (string->symbol "%")
-                          (%find-variable-completion-candidates))))
-  (error "variable completion omitted image variables or mixed in functions"))
+(unless (member 'find-library (%find-function-completion-candidates))
+  (error "function completion omitted find-library"))
+(unless (not (member 'find-library-source-path
+                     (%find-function-completion-candidates)))
+  (error "function completion included find-library-source-path"))
+(unless (member 'find-library-source-path
+                (%find-variable-completion-candidates))
+  (error "variable completion omitted find-library-source-path"))
+(unless (member 'vertico-count (%find-variable-completion-candidates))
+  (error "variable completion omitted vertico-count"))
+(unless (not (member 'find-library (%find-variable-completion-candidates)))
+  (error "variable completion included find-library"))
+(unless (not (member (string->symbol "!=")
+                     (%find-variable-completion-candidates)))
+  (error "variable completion included operator !="))
+(unless (not (member (string->symbol "%")
+                     (%find-variable-completion-candidates)))
+  (error "variable completion included operator %"))
 (unless (and (member 'rainbow-black (face-names))
              (not (member 'find-library-source-path (face-names))))
   (error "find-face-definition did not use the registered face names"))
@@ -308,7 +312,7 @@
 (define find-library-search-test-buffer
   (get-buffer-create "*find-func-regexp-test*"))
 (set-buffer find-library-search-test-buffer)
-(insert "λ\n(define (regexp-search-test value) value)\n")
+(insert "λ\n(define (regexp-search-test value) value)\nα needle\nβ needle\n")
 (define find-library-search-test-regexp
   "^[[:blank:]]*[(]define[[:space:]]+[(][[:space:]]*%s")
 (define find-library-search-test-result
@@ -337,6 +341,20 @@
                   find-library-search-test-buffer)
              (= (cdr find-library-search-emacs-group-result) 2))
   (error "%buffer-search-regexp did not translate Emacs grouping syntax"))
+(define find-library-search-test-contents
+  (buffer-substring 0 (buffer-size-current)))
+(define find-library-search-second-start
+  (+ (string-position find-library-search-test-contents "β needle") 2))
+(define find-library-search-backward-result
+  (%buffer-search-regexp find-library-search-test-buffer "" "needle" nil
+                         (buffer-size-current) t t t))
+(unless (and (= (cdr find-library-search-backward-result)
+                find-library-search-second-start)
+             (equal
+              (buffer-substring (cdr find-library-search-backward-result)
+                                (+ (cdr find-library-search-backward-result) 6))
+              "needle"))
+  (error "%buffer-search-regexp did not return a UTF-8 backward match position"))
 (define find-library-file-search-emacs-regexp-result
   (%file-search-regexp
    "tests/fixtures/find-func-regexp.mon"

@@ -1,0 +1,54 @@
+;; After any edits, delimiters look as they do when the text is read afresh.
+(define delimiter-seed 12345)
+(define (delimiter-random limit)
+  (setq delimiter-seed (% (+ (* delimiter-seed 1103515) 12345) 1073741824))
+  (% (quotient delimiter-seed 64) limit))
+(define delimiter-pieces
+  (list "(" ")" "{" "}" "[" "]" "\"" "/* " " */" "int f(int a) { return g[a]; }\n"
+        "x" ";\n" "é" "// (\n"))
+(define delimiter-edited (get-buffer-create "*delimiter-edited*"))
+(define delimiter-fresh (get-buffer-create "*delimiter-fresh*"))
+
+;; The face of a delimiter, or 0 if it is not treated as one.
+(define delimiter-faces
+  (map face-id-from-name
+       (append (map (lambda (n) (string-append "rainbow-delimiters-depth-" (number->string n) "-face"))
+                    (list 1 2 3 4 5 6 7 8 9))
+               (list "rainbow-delimiters-unmatched-face"))))
+(define (delimiter-face buffer position)
+  (with-current-buffer buffer
+    (let ((face (face-id-at-position position)))
+      (if (member face delimiter-faces) face 0))))
+
+(define (delimiter-check)
+  (set-buffer delimiter-edited)
+  (let* ((text (buffer-substring 0 (buffer-size)))
+         (size (string-length text)))
+    (set-buffer delimiter-fresh)
+    (c-mode)
+    (delete-region 0 (buffer-size))
+    (insert text)
+    (treesit-parser-create "c")
+    (rainbow-delimiters-mode 1)
+    (dotimes (i size)
+      (when (string-contains "(){}[]" (substring text i (+ i 1)))
+        (let ((edited (delimiter-face delimiter-edited i))
+              (fresh (delimiter-face delimiter-fresh i)))
+          (unless (= edited fresh)
+            (error "delimiter at ~a has face ~a instead of ~a in ~s" i edited fresh text)))))))
+
+(set-buffer delimiter-edited)
+(c-mode)
+(dotimes (i 40) (insert "int f(int a) { return (g[a]); } // é (\n"))
+(treesit-apply-highlights)
+(rainbow-delimiters-mode 1)
+(delimiter-check)
+(dotimes (round 60)
+  (set-buffer delimiter-edited)
+  (let ((position (delimiter-random (buffer-size))))
+    (goto-char position)
+    (if (= (delimiter-random 3) 0)
+        (delete-region position (min-int (buffer-size) (+ position (delimiter-random 6))))
+      (insert (list-ref delimiter-pieces (delimiter-random 14)))))
+  (delimiter-check))
+(display "ok: delimiter faces after edits\n")

@@ -124,6 +124,9 @@ typedef struct Face {
   char *family; // heap-allocated, or NULL → use default family
   int height;   // in 1/10 pt (Emacs convention), 0 → use default
 
+  // What defface (or the built-in table) says, before any theme.
+  struct Face *definition;
+
   struct Face *next;
 } Face;
 
@@ -203,6 +206,15 @@ static inline Face *face_for_id(int id, Face *default_face) {
 }
 
 void resolve_face_inheritance(void);
+/* Face showing IDS merged, each filling what those before it leave open.  It
+ * stays valid, and follows changes to its parts. */
+int merged_face_id(const int *ids, int count);
+// Reset the attributes a face spec can set to "unspecified".
+void face_clear_attributes(Face *face);
+// Record the current attributes as the face's own definition, and go back to
+// it.  Family, height and documentation do not belong to a spec.
+void face_record_definition(Face *face);
+void face_restore_definition(Face *face);
 Face *get_named_face(const char *name);
 int face_id_from_name(const char *name);
 const char *face_description(const char *name);

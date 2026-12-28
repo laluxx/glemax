@@ -40,8 +40,9 @@
   (letrec ([find-mode-button
             (lambda ()
               (when (and (< (point) (point-max))
-                         (nil? (get-text-property
-                                (point) 'help-fns-mode-symbol)))
+                         (not (eq? (get-text-property
+                                    (point) 'help-fns-mode-symbol)
+                                   'scratch-mode)))
                 (goto-char (+ (point) 1))
                 (find-mode-button)))])
     (find-mode-button))

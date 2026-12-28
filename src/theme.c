@@ -3,6 +3,8 @@
 #include "lisp.h"
 #include "minibuf.h"
 #include "trace.h"
+#include <dirent.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -93,35 +95,6 @@ static bool theme_shader_target(Lisp value, uint32_t *out) {
   return true;
 }
 
-// Base theme face snapshot - saved at initialization
-typedef struct {
-  Color fg;
-  Color bg;
-  bool fg_set;
-  bool bg_set;
-  bool bold;
-  bool italic;
-  bool underline;
-  bool strike_through;
-  bool box;
-  Color underline_color;
-  Color strike_through_color;
-  Color box_color;
-  int inherit_from;
-  uint32_t shader_id;
-  bool shader_set;
-  uint32_t shader_on_insert;
-  bool shader_on_insert_set;
-  uint32_t shader_on_delete;
-  bool shader_on_delete_set;
-  uint32_t shader_target;
-  bool shader_target_set;
-  float shader_params[4];
-  bool shader_params_set;
-} BaseFace;
-
-static BaseFace *base_faces = NULL;
-
 void init_themes(void) {
   if (theme_cache)
     return;
@@ -129,40 +102,6 @@ void init_themes(void) {
   theme_cache = calloc(1, sizeof(ThemeCache));
   theme_cache->themes = NULL;
   theme_cache->enabled_themes = LISP_NIL;
-
-  // Save base theme snapshot
-  if (face_cache) {
-    base_faces = calloc(face_cache->count, sizeof(BaseFace));
-    for (int i = 0; i < face_cache->count; i++) {
-      Face *face = face_cache->faces[i];
-      if (face) {
-        base_faces[i].fg = face->fg;
-        base_faces[i].bg = face->bg;
-        base_faces[i].fg_set = face->fg_set;
-        base_faces[i].bg_set = face->bg_set;
-        base_faces[i].bold = face->bold;
-        base_faces[i].italic = face->italic;
-        base_faces[i].underline = face->underline;
-        base_faces[i].strike_through = face->strike_through;
-        base_faces[i].box = face->box;
-        base_faces[i].underline_color = face->underline_color;
-        base_faces[i].strike_through_color = face->strike_through_color;
-        base_faces[i].box_color = face->box_color;
-        base_faces[i].inherit_from = face->inherit_from;
-        base_faces[i].shader_id = face->shader_id;
-        base_faces[i].shader_set = face->shader_set;
-        base_faces[i].shader_on_insert = face->shader_on_insert;
-        base_faces[i].shader_on_insert_set = face->shader_on_insert_set;
-        base_faces[i].shader_on_delete = face->shader_on_delete;
-        base_faces[i].shader_on_delete_set = face->shader_on_delete_set;
-        base_faces[i].shader_target = face->shader_target;
-        base_faces[i].shader_target_set = face->shader_target_set;
-        memcpy(base_faces[i].shader_params, face->shader_params,
-               sizeof(base_faces[i].shader_params));
-        base_faces[i].shader_params_set = face->shader_params_set;
-      }
-    }
-  }
 
   // Initialize base colors from default face
   Face *default_face = get_face(FACE_DEFAULT);
@@ -207,11 +146,6 @@ void free_themes(void) {
 
   free(theme_cache);
   theme_cache = NULL;
-
-  if (base_faces) {
-    free(base_faces);
-    base_faces = NULL;
-  }
 }
 
 Theme *get_theme(const char *name) {
@@ -263,326 +197,241 @@ void register_theme(const char *name, const char *description) {
   theme_cache->themes = theme;
 }
 
-// Reset all faces to base theme, then apply all enabled themes in order
-static void reapply_all_themes(void) {
-  if (!theme_cache || !face_cache || !base_faces)
+// A theme spec fully redefines a face, so attributes it leaves out do not
+// show through from the face's own definition.
+static void apply_face_spec(Face *face, const FaceSpec *spec) {
+  face_clear_attributes(face);
+  if (spec->has_inherit)
+    face->inherit_from = spec->inherit_from;
+
+  if (spec->has_fg) {
+    face->fg = spec->fg;
+    face->fg_set = true;
+  }
+  if (spec->has_bg) {
+    face->bg = spec->bg;
+    face->bg_set = true;
+  }
+  if (spec->bold)
+    face->bold = true;
+  if (spec->italic)
+    face->italic = true;
+  if (spec->underline) {
+    face->underline = true;
+    if (spec->has_underline_color)
+      face->underline_color = spec->underline_color;
+  }
+  if (spec->strike_through) {
+    face->strike_through = true;
+    if (spec->has_strike_through_color)
+      face->strike_through_color = spec->strike_through_color;
+  }
+  if (spec->box) {
+    face->box = true;
+    if (spec->has_box_color)
+      face->box_color = spec->box_color;
+  }
+  if (spec->has_shader) {
+    face->shader_id = spec->shader_id;
+    face->shader_set = true;
+  }
+  if (spec->has_shader_on_insert) {
+    face->shader_on_insert = spec->shader_on_insert;
+    face->shader_on_insert_set = true;
+  }
+  if (spec->has_shader_on_delete) {
+    face->shader_on_delete = spec->shader_on_delete;
+    face->shader_on_delete_set = true;
+  }
+  if (spec->has_shader_target) {
+    face->shader_target = spec->shader_target;
+    face->shader_target_set = true;
+  }
+  if (spec->has_shader_params) {
+    memcpy(face->shader_params, spec->shader_params,
+           sizeof(face->shader_params));
+    face->shader_params_set = true;
+  }
+  if (spec->has_extend)
+    face->extend = spec->extend;
+}
+
+// Apply the enabled themes to one face, or to all faces when NAME is NULL.
+// `enabled_themes' lists the newest first; it must win, so it goes last.
+static void apply_enabled_themes(Lisp themes, const char *name) {
+  if (!lisp_is_pair(themes))
     return;
+  apply_enabled_themes(lisp_cdr(themes), name);
 
-  // Step 1: Reset all faces to base snapshot
-  for (int i = 0; i < face_cache->count; i++) {
-    Face *face = face_cache->faces[i];
-    if (!face)
+  char *theme_name =
+      lisp_to_locale_string(lisp_symbol_to_string(lisp_car(themes)));
+  Theme *theme = get_theme(theme_name);
+  free(theme_name);
+  for (FaceSpec *spec = theme ? theme->face_specs : NULL; spec;
+       spec = spec->next) {
+    if (name && strcmp(name, spec->face_name) != 0)
       continue;
-
-    if (i < FACE_BUILTIN_COUNT) {
-      face->fg = base_faces[i].fg;
-      face->bg = base_faces[i].bg;
-      face->fg_set = base_faces[i].fg_set;
-      face->bg_set = base_faces[i].bg_set;
-      face->bold = base_faces[i].bold;
-      face->italic = base_faces[i].italic;
-      face->underline = base_faces[i].underline;
-      face->strike_through = base_faces[i].strike_through;
-      face->box = base_faces[i].box;
-      face->underline_color = base_faces[i].underline_color;
-      face->strike_through_color = base_faces[i].strike_through_color;
-      face->box_color = base_faces[i].box_color;
-      face->inherit_from = base_faces[i].inherit_from;
-      face->shader_id = base_faces[i].shader_id;
-      face->shader_set = base_faces[i].shader_set;
-      face->shader_on_insert = base_faces[i].shader_on_insert;
-      face->shader_on_insert_set = base_faces[i].shader_on_insert_set;
-      face->shader_on_delete = base_faces[i].shader_on_delete;
-      face->shader_on_delete_set = base_faces[i].shader_on_delete_set;
-      face->shader_target = base_faces[i].shader_target;
-      face->shader_target_set = base_faces[i].shader_target_set;
-      memcpy(face->shader_params, base_faces[i].shader_params,
-             sizeof(face->shader_params));
-      face->shader_params_set = base_faces[i].shader_params_set;
-      face->extend = false;
-    } else {
-      face->fg_set = false;
-      face->bg_set = false;
-      face->bold = false;
-      face->italic = false;
-      face->underline = false;
-      face->strike_through = false;
-      face->box = false;
-      face->extend = false;
-      face->inherit_from = -1;
-      face->shader_id = 0;
-      face->shader_set = false;
-      face->shader_on_insert = 0;
-      face->shader_on_insert_set = false;
-      face->shader_on_delete = 0;
-      face->shader_on_delete_set = false;
-      face->shader_target = OBS_FACE_SHADER_TARGET_FOREGROUND;
-      face->shader_target_set = false;
-      memset(face->shader_params, 0, sizeof(face->shader_params));
-      face->shader_params_set = false;
-    }
-    /* face->font = get_font_variant(face->bold, face->italic); */
-    face->font = NULL; // resolved lazily by get_face_font() on next render
+    Face *face = get_named_face(spec->face_name);
+    if (face)
+      apply_face_spec(face, spec);
   }
+}
 
-  // Step 2: Reverse enabled_themes so we apply oldest first
-  Lisp reversed = LISP_NIL;
-  Lisp themes = theme_cache->enabled_themes;
-  while (!lisp_is_null(themes)) {
-    reversed = lisp_cons(lisp_car(themes), reversed);
-    themes = lisp_cdr(themes);
-  }
-
-  // Step 3: Apply each theme in order
-  while (!lisp_is_null(reversed)) {
-    char *theme_name =
-        lisp_to_locale_string(lisp_symbol_to_string(lisp_car(reversed)));
-
-    Theme *theme = get_theme(theme_name);
-    free(theme_name);
-
-    if (theme) {
-      FaceSpec *spec = theme->face_specs;
-      while (spec) {
-        Face *face = get_named_face(spec->face_name);
-        if (face) {
-          // A theme spec fully redefines the face —
-          // clear everything so unspecified attrs don't
-          // bleed through from the base snapshot
-          face->fg_set = false;
-          face->bg_set = false;
-          face->bold = false;
-          face->italic = false;
-          face->underline = false;
-          face->strike_through = false;
-          face->box = false;
-          face->extend = false;
-          face->inherit_from = -1;
-          face->shader_id = 0;
-          face->shader_set = false;
-          face->shader_on_insert = 0;
-          face->shader_on_insert_set = false;
-          face->shader_on_delete = 0;
-          face->shader_on_delete_set = false;
-          face->shader_target = OBS_FACE_SHADER_TARGET_FOREGROUND;
-          face->shader_target_set = false;
-          memset(face->shader_params, 0, sizeof(face->shader_params));
-          face->shader_params_set = false;
-
-          if (spec->has_inherit)
-            face->inherit_from = spec->inherit_from;
-
-          if (spec->has_fg) {
-            face->fg = spec->fg;
-            face->fg_set = true;
-          }
-          if (spec->has_bg) {
-            face->bg = spec->bg;
-            face->bg_set = true;
-          }
-          if (spec->bold)
-            face->bold = true;
-          if (spec->italic)
-            face->italic = true;
-          if (spec->underline) {
-            face->underline = true;
-            if (spec->has_underline_color)
-              face->underline_color = spec->underline_color;
-          }
-          if (spec->strike_through) {
-            face->strike_through = true;
-            if (spec->has_strike_through_color)
-              face->strike_through_color = spec->strike_through_color;
-          }
-          if (spec->box) {
-            face->box = true;
-            if (spec->has_box_color)
-              face->box_color = spec->box_color;
-          }
-          if (spec->has_shader) {
-            face->shader_id = spec->shader_id;
-            face->shader_set = true;
-          }
-          if (spec->has_shader_on_insert) {
-            face->shader_on_insert = spec->shader_on_insert;
-            face->shader_on_insert_set = true;
-          }
-          if (spec->has_shader_on_delete) {
-            face->shader_on_delete = spec->shader_on_delete;
-            face->shader_on_delete_set = true;
-          }
-          if (spec->has_shader_target) {
-            face->shader_target = spec->shader_target;
-            face->shader_target_set = true;
-          }
-          if (spec->has_shader_params) {
-            memcpy(face->shader_params, spec->shader_params,
-                   sizeof(face->shader_params));
-            face->shader_params_set = true;
-          }
-          if (spec->has_extend)
-            face->extend = spec->extend;
-
-          /* face->font = get_font_variant(face->bold, face->italic); */
-          face->font =
-              NULL; // resolved lazily by get_face_font() on next render
-        }
-        spec = spec->next;
-      }
-    }
-
-    reversed = lisp_cdr(reversed);
-  }
-
-  // Step 4: Resolve inheritance
+// Return every face to its own definition, then apply the enabled themes.
+static void reapply_all_themes(void) {
+  if (!theme_cache || !face_cache)
+    return;
+  for (int i = 0; i < face_cache->count; i++)
+    if (face_cache->faces[i])
+      face_restore_definition(face_cache->faces[i]);
+  apply_enabled_themes(theme_cache->enabled_themes, NULL);
   resolve_face_inheritance();
 }
 
-/* static void reapply_all_themes(void) { */
-/*     if (!theme_cache || !face_cache || !base_faces) return; */
-
-/*     // Step 1: Reset all faces to base theme */
-/*     for (int i = 0; i < face_cache->count; i++) { */
-/*         Face *face = face_cache->faces[i]; */
-/*         if (!face) continue; */
-
-/*         if (i < FACE_BUILTIN_COUNT) { */
-/*             // Builtin faces: restore from snapshot */
-/*             face->fg                   = base_faces[i].fg; */
-/*             face->bg                   = base_faces[i].bg; */
-/*             face->fg_set               = base_faces[i].fg_set; */
-/*             face->bg_set               = base_faces[i].bg_set; */
-/*             face->bold                 = base_faces[i].bold; */
-/*             face->italic               = base_faces[i].italic; */
-/*             face->underline            = base_faces[i].underline; */
-/*             face->strike_through       = base_faces[i].strike_through; */
-/*             face->box                  = base_faces[i].box; */
-/*             face->underline_color      = base_faces[i].underline_color; */
-/*             face->strike_through_color = base_faces[i].strike_through_color;
- */
-/*             face->box_color            = base_faces[i].box_color; */
-/*             face->inherit_from         = base_faces[i].inherit_from; */
-/*             face->font = get_font_variant(face->bold, face->italic); */
-/*         } else { */
-/*             // Dynamic faces: clear resolved state so inheritance re-resolves
- */
-/*             // cleanly. Preserve inherit_from/fg_set/bg_set since those are
- */
-/*             // the face's own definition set by defface. */
-/*             face->underline      = false; */
-/*             face->strike_through = false; */
-/*             face->box            = false; */
-/*             face->font = get_font_variant(face->bold, face->italic); */
-/*         } */
-/*     } */
-
-/*     // Step 2: Apply each enabled theme in order (from oldest to newest) */
-/*     // Reverse the list since it's stored newest-first */
-/*     Lisp reversed = LISP_NIL; */
-/*     Lisp themes = theme_cache->enabled_themes; */
-/*     while (!lisp_is_null(themes)) { */
-/*         reversed = lisp_cons(lisp_car(themes), reversed); */
-/*         themes = lisp_cdr(themes); */
-/*     } */
-
-/*     // Apply themes from oldest to newest */
-/*     while (!lisp_is_null(reversed)) { */
-/*         Lisp theme_name_lisp = lisp_car(reversed); */
-/*         Lisp theme_name_str = lisp_symbol_to_string(theme_name_lisp); */
-/*         char *theme_name = lisp_to_locale_string(theme_name_str); */
-
-/*         Theme *theme = get_theme(theme_name); */
-/*         if (theme) { */
-/*             FaceSpec *spec = theme->face_specs; */
-/*             while (spec) { */
-/*                 Face *face = get_named_face(spec->face_name); */
-/*                 if (face) { */
-/*                     // Reset decorative properties before applying theme
- * specs */
-/*                     // They should only be true if the theme explicitly sets
- * them */
-/*                     face->underline = false; */
-/*                     face->strike_through = false; */
-/*                     face->box = false; */
-
-/*                     // Apply inheritance first (if specified) */
-/*                     if (spec->has_inherit) { */
-/*                         face->inherit_from = spec->inherit_from; */
-/*                         // When inherit is set, clear explicit color flags */
-/*                         // so inheritance resolution can work */
-/*                         if (!spec->has_fg) { */
-/*                             face->fg_set = false; */
-/*                         } */
-/*                         if (!spec->has_bg) { */
-/*                             face->bg_set = false; */
-/*                         } */
-/*                     } */
-
-/*                     // Apply explicit color properties (these override
- * inheritance) */
-/*                     if (spec->has_fg) { */
-/*                         face->fg = spec->fg; */
-/*                         face->fg_set = true; */
-/*                     } */
-/*                     if (spec->has_bg) { */
-/*                         face->bg = spec->bg; */
-/*                         face->bg_set = true; */
-/*                     } */
-
-/*                     // Apply text attributes */
-/*                     if (spec->bold) { */
-/*                         face->bold = true; */
-/*                     } */
-/*                     if (spec->italic) { */
-/*                         face->italic = true; */
-/*                     } */
-
-/*                     // Apply decorative attributes */
-/*                     if (spec->underline) { */
-/*                         face->underline = true; */
-/*                         if (spec->has_underline_color) { */
-/*                             face->underline_color = spec->underline_color; */
-/*                         } */
-/*                     } */
-/*                     if (spec->strike_through) { */
-/*                         face->strike_through = true; */
-/*                         if (spec->has_strike_through_color) { */
-/*                             face->strike_through_color =
- * spec->strike_through_color; */
-/*                         } */
-/*                     } */
-/*                     if (spec->box) { */
-/*                         face->box = true; */
-/*                         if (spec->has_box_color) { */
-/*                             face->box_color = spec->box_color; */
-/*                         } */
-/*                     } */
-
-/*                     // Apply extend property */
-/*                     if (spec->has_extend) { */
-/*                         face->extend = spec->extend; */
-/*                     } */
-
-/*                     // Update font if bold or italic attributes changed */
-/*                     if (spec->bold || spec->italic) { */
-/*                         face->font = get_font_variant(face->bold,
- * face->italic); */
-/*                     } */
-/*                 } */
-/*                 spec = spec->next; */
-/*             } */
-/*         } */
-
-/*         free(theme_name); */
-/*         reversed = lisp_cdr(reversed); */
-/*     } */
-
-/*     // Step 3: Resolve inheritance */
-/*     resolve_face_inheritance(); */
-/* } */
+void apply_themes_to_face(const char *name) {
+  if (theme_cache)
+    apply_enabled_themes(theme_cache->enabled_themes, name);
+}
 
 #include "buffer.h"
 #include "minibuf.h"
+
+static void set_enabled_themes(Lisp themes) {
+  lisp_gc_protect_object(themes);
+  lisp_gc_unprotect_object(theme_cache->enabled_themes);
+  theme_cache->enabled_themes = themes;
+}
+
+static void clear_enabled_themes(void) {
+  if (theme_cache)
+    set_enabled_themes(lisp_own(LISP_NIL));
+}
+
+static void remove_enabled_theme(Lisp name) {
+  Lisp kept = lisp_own(LISP_NIL);
+  for (Lisp tail = theme_cache->enabled_themes; lisp_is_pair(tail);
+       tail = lisp_cdr_borrowed(tail))
+    if (!lisp_is_eq(lisp_car_borrowed(tail), name))
+      kept = lisp_cons(lisp_car_borrowed(tail), kept);
+  set_enabled_themes(lisp_reverse(kept));
+}
+
+/* What the (deftheme 'NAME "DOCUMENTATION") at the top of a file says. */
+typedef struct ThemeDeclaration {
+  char *name;
+  char *documentation;
+} ThemeDeclaration;
+
+static ThemeDeclaration read_theme_declaration(const char *path) {
+  ThemeDeclaration declaration = {0};
+  FILE *file = fopen(path, "r");
+  if (!file)
+    return declaration;
+  char text[2048];
+  size_t length = fread(text, 1, sizeof(text) - 1, file);
+  fclose(file);
+  text[length] = '\0';
+  char *form = strstr(text, "deftheme '");
+  if (!form)
+    return declaration;
+  char *name = form + strlen("deftheme '");
+  char *end = name + strcspn(name, " \t\r\n)\"");
+  declaration.name = strndup(name, (size_t)(end - name));
+  char *quote = end + strspn(end, " \t\r\n");
+  char *close = *quote == '"' ? strchr(quote + 1, '"') : NULL;
+  if (close)
+    declaration.documentation =
+        strndup(quote + 1, (size_t)(close - quote - 1));
+  return declaration;
+}
+
+static void free_theme_declaration(ThemeDeclaration *declaration) {
+  free(declaration->name);
+  free(declaration->documentation);
+}
+
+char *theme_file_description(const char *path) {
+  ThemeDeclaration declaration = read_theme_declaration(path);
+  char *documentation = declaration.documentation;
+  free(declaration.name);
+  return documentation;
+}
+
+/* Call VISIT with every file in the `themes' directories of the load path,
+ * until it returns true. */
+static bool visit_theme_files(bool (*visit)(const char *path, void *data),
+                              void *data) {
+  bool done = false;
+  for (Lisp paths = lisp_load_path(); !done && lisp_is_pair(paths);
+       paths = lisp_cdr_borrowed(paths)) {
+    Lisp entry = lisp_car_borrowed(paths);
+    char *directory = lisp_is_string(entry) ? lisp_to_locale_string(entry) : NULL;
+    const char *slash = directory ? strrchr(directory, '/') : NULL;
+    DIR *stream = slash && strcmp(slash + 1, "themes") == 0
+                      ? opendir(directory)
+                      : NULL;
+    struct dirent *file;
+    while (!done && stream && (file = readdir(stream))) {
+      size_t length = strlen(file->d_name);
+      if (file->d_name[0] == '.' || length < 4 ||
+          strcmp(file->d_name + length - 4, ".mon") != 0)
+        continue;
+      char path[4096];
+      if ((size_t)snprintf(path, sizeof(path), "%s/%s", directory,
+                           file->d_name) < sizeof(path))
+        done = visit(path, data);
+    }
+    if (stream)
+      closedir(stream);
+    free(directory);
+  }
+  return done;
+}
+
+typedef struct ThemeSearch {
+  const char *name;
+  char *path;
+} ThemeSearch;
+
+static bool declares_theme(const char *path, void *data) {
+  ThemeSearch *search = data;
+  ThemeDeclaration declaration = read_theme_declaration(path);
+  bool found = declaration.name && strcmp(declaration.name, search->name) == 0;
+  free_theme_declaration(&declaration);
+  if (found)
+    search->path = strdup(path);
+  return found;
+}
+
+char *theme_file(const char *name) {
+  ThemeSearch search = {.name = name};
+  visit_theme_files(declares_theme, &search);
+  return search.path;
+}
+
+static bool collect_theme_name(const char *path, void *data) {
+  Lisp *names = data;
+  ThemeDeclaration declaration = read_theme_declaration(path);
+  if (declaration.name) {
+    Lisp name = lisp_from_locale_symbol(declaration.name);
+    if (!lisp_is_true(lisp_memq(name, *names)))
+      *names = lisp_cons(name, *names);
+  }
+  free_theme_declaration(&declaration);
+  return false;
+}
+
+/* Make the theme NAME known, reading its file when it is first asked for. */
+static bool require_theme(const char *name) {
+  if (get_theme(name))
+    return true;
+  TRACE_SCOPE(TRACE_PRE_THEMES);
+  char *path = theme_file(name);
+  if (path)
+    lisp_load_monad_file(path);
+  free(path);
+  return get_theme(name) != NULL;
+}
 
 bool load_theme(const char *name) {
   char *theme_name = NULL;
@@ -621,14 +470,17 @@ bool load_theme(const char *name) {
   if (!theme_cache)
     init_themes();
 
-  Theme *theme = get_theme(theme_name);
-  if (!theme) {
+  if (!require_theme(theme_name)) {
     message("Unknown theme: %s", theme_name);
     if (should_free)
       free(theme_name);
     return false;
   }
 
+  /* Emacs keeps the earlier themes enabled beneath the new one, unless the
+   * user asks for one theme at a time. */
+  if (lisp_get_bool("load-theme-disable-other-themes", false))
+    clear_enabled_themes();
   enable_theme(theme_name);
 
   if (should_free)
@@ -643,13 +495,9 @@ void enable_theme(const char *name) {
   // Use symbol, not string - matches Emacs behavior
   Lisp name_lisp = lisp_from_locale_symbol(name);
 
-  // Check if already enabled
-  Lisp pos = lisp_member(name_lisp, theme_cache->enabled_themes);
-  if (lisp_is_true(pos)) {
-    return; // Already enabled
-  }
+  // An enabled theme moves to the front, where it takes precedence
+  remove_enabled_theme(name_lisp);
 
-  // Add to enabled themes list (newest at front)
   lisp_gc_unprotect_object(theme_cache->enabled_themes);
   theme_cache->enabled_themes =
       lisp_cons(name_lisp, theme_cache->enabled_themes);
@@ -1074,15 +922,6 @@ Lisp lisp_custom_theme_set_faces_values(size_t argc, const Lisp *argv) {
 Lisp lisp_load_theme(Lisp name) {
   char *theme_name = NULL;
 
-  // Theme files define themes via (deftheme ...) at load time, and
-  // load-theme is the only entry point that needs them — so interpret the
-  // theme directory lazily, on first use, instead of paying for it in
-  // every startup (GUI and batch alike).
-  if (!glemax_themes_preloaded) {
-    TRACE_SCOPE(TRACE_PRE_THEMES);
-    preload_themes();
-  }
-
   // Check if name argument was provided
   if (!LISP_UNBOUND_P(name)) {
     if (!lisp_is_symbol(name)) {
@@ -1134,25 +973,18 @@ Lisp lisp_disable_theme(Lisp name) {
 }
 
 static Lisp lisp_custom_available_themes(void) {
-  if (!theme_cache)
-    return LISP_NIL;
-
-  Lisp result = LISP_NIL;
-  Theme *theme = theme_cache->themes;
-
-  while (theme) {
-    Lisp name = lisp_from_locale_symbol(theme->name);
-    result = lisp_cons(name, result);
-    theme = theme->next;
-  }
-
-  return result;
+  Lisp names = LISP_NIL;
+  for (Theme *theme = theme_cache ? theme_cache->themes : NULL; theme;
+       theme = theme->next)
+    names = lisp_cons(lisp_from_locale_symbol(theme->name), names);
+  visit_theme_files(collect_theme_name, &names);
+  return names;
 }
 
 static Lisp lisp_custom_enabled_themes(void) {
   if (!theme_cache)
     return LISP_NIL;
-  return theme_cache->enabled_themes;
+  return lisp_own(theme_cache->enabled_themes);
 }
 
 void init_theme_bindings(void) {

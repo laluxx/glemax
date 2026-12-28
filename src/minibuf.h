@@ -18,6 +18,9 @@ typedef enum {
   MINIBUFFER_COMPLETION_EXPRESSION_MARGINALIA,
   MINIBUFFER_COMPLETION_LIBRARY_MARGINALIA,
   MINIBUFFER_COMPLETION_THEME_MARGINALIA,
+  MINIBUFFER_COMPLETION_COMMAND_MARGINALIA,
+  MINIBUFFER_COMPLETION_FILE_MARGINALIA,
+  MINIBUFFER_COMPLETION_BUFFER_MARGINALIA,
   MINIBUFFER_COMPLETION_FACE_PREVIEW,
 } MinibufferCompletionDisplay;
 
@@ -71,3 +74,11 @@ void message_for(double seconds, const char *format, ...);
 
 void recursive_edit(void);
 void exit_recursive_edit(void);
+/* Whether completion candidates are listed under the input. */
+bool minibuffer_shows_candidates(void);
+/* Options for the next completing read: whether it may submit input that
+ * matches no candidate, and the default value to offer first or NULL.  Call
+ * with false and NULL once it is done. */
+void minibuffer_set_read_options(bool accept_new_input,
+                                 const char *default_value);
+

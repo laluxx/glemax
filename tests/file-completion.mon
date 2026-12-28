@@ -23,6 +23,7 @@
 (setq default-directory "~/")
 (unless (pair? (all-completions "" file-name-completion))
   (error "file completion did not expand the default home directory"))
+(setq default-directory (getenv "PWD"))
 (let ([matches (all-completions "init." file-name-completion)])
   (unless (member "init.mon" matches)
     (error "relative filename completion missed init.mon")))

@@ -95,7 +95,7 @@ typedef struct {
     Window *previous_window;   // NOTE Only tracked for the modeline we might want to change name
     bool minibuffer_active;
     size_t minibuffer_message_start;
-    float last_minibuffer_height;
+    float minibuffer_grown_height; // `grow-only' never shrinks below this
     int window_count;
     WindowConfiguration saved_config;
 } WindowManager;
@@ -104,6 +104,8 @@ void wm_init(WindowManager *wm, Buffer *initial_buffer, Buffer *minibuffer,
              float x, float y, float width, float height, float line_height);
 void wm_cleanup(WindowManager *wm);
 
+/* Display BUFFER in WINDOW, where that buffer was last looked at. */
+void window_show_buffer(Window *window, Buffer *buffer);
 void split_window_below();
 void split_window_right();
 
@@ -131,6 +133,7 @@ int count_windows();
 Window* get_selected_window();
 Buffer* get_selected_buffer();
 float calculate_minibuffer_height();
+int minibuffer_fitting_lines(void); // How many lines it can grow to
 
 // Layout and rendering
 void wm_recalculate_layout();

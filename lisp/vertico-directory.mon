@@ -17,6 +17,7 @@
 
 (define (vertico-directory-enter)
   "Enter a selected directory, or accept the selected completion."
+  (interactive "")
   (let ([before (minibuffer-contents)])
     (minibuffer-complete)
     (let ([after (minibuffer-contents)])
@@ -27,10 +28,9 @@
           (minibuffer-vertico-render)
           (minibuffer-complete-and-exit)))))
 
-(define (vertico-directory-up . arguments)
+(define (vertico-directory-up count)
   "Delete the path component before point."
   (let ([prompt-end (vertico-directory--prompt-end)]
-        [count (if (nil? arguments) 1 (car arguments))]
         [found f])
     (while (and (> count 0) (> (point) prompt-end))
       (let ([end (point)]
@@ -53,20 +53,18 @@
       (minibuffer-vertico-render))
     found))
 
-(define (vertico-directory-delete-char . arguments)
+(define (vertico-directory-delete-char count)
   "Delete N path components or characters before point."
-  (let ([count (if (nil? arguments) 1 (car arguments))])
-    (if (and (> count 0) (char=? (char-before) (Char 47))
-             (vertico-directory-up count))
-        f
-        (delete-backward-char count))))
+  (if (and (> count 0) (char=? (char-before) (Char 47))
+           (vertico-directory-up count))
+      f
+      (delete-backward-char count)))
 
-(define (vertico-directory-delete-word . arguments)
+(define (vertico-directory-delete-word count)
   "Delete N words before point."
-  (let ([count (if (nil? arguments) 1 (car arguments))])
-    (let ([end (point)])
-      (backward-word count)
-      (delete-region (point) end))))
+  (let ([end (point)])
+    (backward-word count)
+    (delete-region (point) end)))
 
 (define (vertico-directory--setup)
   (when vertico-directory-mode--enabled
@@ -81,15 +79,16 @@
     (disable-minor-mode 'vertico-directory-minibuffer-mode
                         (current-buffer))))
 
-(define (vertico-directory-mode . arguments)
-  "Toggle directory-aware Vertico bindings."
-  (let ([arg (if (nil? arguments) 'toggle (car arguments))])
-    (setq vertico-directory-mode--enabled
-          (cond
-           [(eq? arg 'toggle) (not vertico-directory-mode--enabled)]
-           [(Number? arg) (> arg 0)]
-           [else (not (nil? arg))]))
-    vertico-directory-mode--enabled))
+(define vertico-directory-mode
+  (lambda (. arguments)
+    "Toggle directory-aware Vertico bindings."
+    (let ([arg (if (nil? arguments) 'toggle (car arguments))])
+      (setq vertico-directory-mode--enabled
+            (cond
+             [(eq? arg 'toggle) (not vertico-directory-mode--enabled)]
+             [(Number? arg) (> arg 0)]
+             [else (not (nil? arg))]))
+      vertico-directory-mode--enabled)))
 
 (define-key vertico-directory-mode-map "RET" vertico-directory-enter)
 (define-key vertico-directory-mode-map "DEL" vertico-directory-delete-char)
@@ -102,6 +101,7 @@
        vertico-directory-delete-word))
 (set-procedure-property! vertico-directory-enter 'interactive-spec "")
 (set-procedure-property! vertico-directory-mode 'interactive-spec "")
+(set-procedure-property! vertico-directory-mode 'interactive-arguments-as-list t)
 
 (add-hook 'minibuffer-setup-hook vertico-directory--setup)
 (add-hook 'minibuffer-exit-hook vertico-directory--teardown)

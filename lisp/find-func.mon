@@ -129,6 +129,11 @@ those searchers.")
   (message (string-append "Cannot find library: " library))
   find-library--not-found)
 
+;; Relative names in search paths start where the editor was started, not in
+;; the directory of the buffer that happens to be current.
+(defun find-library--absolute (filename)
+  (expand-file-name filename (default-value 'default-directory)))
+
 (defun find-library-name (library)
   "Return the source filename for LIBRARY, searching configured paths."
   (let* ((filename (find-library--filename library))
@@ -147,10 +152,10 @@ those searchers.")
               (%loaded-module-source library)
               nil)))
     (if (not (find-library--missing-p path))
-        path
+        (find-library--absolute path)
         (cond
-         ((not (nil? feature-source)) feature-source)
-         ((not (nil? loaded-source)) loaded-source)
+         ((not (nil? feature-source)) (find-library--absolute feature-source))
+         ((not (nil? loaded-source)) (find-library--absolute loaded-source))
          (else (find-library--missing-result library))))))
 
 (defun find-library--default-name (candidates)
@@ -180,42 +185,37 @@ those searchers.")
   (let ((filename (find-library-name library)))
     (if (not (find-library--missing-p filename))
         (let ((buffer (find-file-noselect filename)))
-          (cond
-           ((eq? destination 'other-window)
-            (find-func--switch-buffer-other-window buffer))
-           ((eq? destination 'other-frame)
-            (switch-to-buffer-other-frame buffer))
-           (else
-            (switch-to-buffer buffer)))
-          (run-hooks 'find-function-after-hook)
-          buffer)
+          (begin
+            (cond
+             ((eq? destination 'other-window)
+              (find-func--switch-buffer-other-window buffer))
+             ((eq? destination 'other-frame)
+              (switch-to-buffer-other-frame buffer))
+             (else
+              (switch-to-buffer buffer)))
+            (run-hooks 'find-function-after-hook)
+            buffer))
         find-library--not-found)))
 
 (defun find-library (library)
   "Visit the Monad source file for LIBRARY.
 Interactively, prompt using libraries in `find-library-source-path' or
 `load-path'.  `find-library-include-other-files' controls completion names."
-  (find-library-do-it-with-switch
-   (if (and (called-interactively-p) (nil? library))
-       (read-library-name)
-       library)
-   'current-buffer))
+  (if (and (called-interactively-p) (nil? library))
+      (find-library-do-it-with-switch (read-library-name) 'current-buffer)
+      (find-library-do-it-with-switch library 'current-buffer)))
 
 (defun find-library-other-window (library)
   "Visit LIBRARY in another window."
-  (find-library-do-it-with-switch
-   (if (and (called-interactively-p) (nil? library))
-       (read-library-name)
-       library)
-   'other-window))
+  (if (and (called-interactively-p) (nil? library))
+      (find-library-do-it-with-switch (read-library-name) 'other-window)
+      (find-library-do-it-with-switch library 'other-window)))
 
 (defun find-library-other-frame (library)
   "Visit LIBRARY in another frame."
-  (find-library-do-it-with-switch
-   (if (and (called-interactively-p) (nil? library))
-       (read-library-name)
-       library)
-   'other-frame))
+  (if (and (called-interactively-p) (nil? library))
+      (find-library-do-it-with-switch (read-library-name) 'other-frame)
+      (find-library-do-it-with-switch library 'other-frame)))
 
 (defun find-function-read (prompt candidates history)
   "Read a source symbol using CANDIDATES and HISTORY."
@@ -407,19 +407,20 @@ use the configured regexp or matcher for the requested definition type."
             nil)
           (let ((buffer (car buffer-point))
                 (position (cdr buffer-point)))
-            (when (member buffer existing-buffers)
-              (set-mark origin-point))
-            (cond
-             ((eq? destination 'other-window)
-              (find-func--switch-buffer-other-window buffer))
-             ((eq? destination 'other-frame)
-              (switch-to-buffer-other-frame buffer))
-             (else
-              (switch-to-buffer buffer)))
-            (goto-char position)
-            (recenter find-function-recenter-line)
-            (run-hooks 'find-function-after-hook)
-            nil)))))
+            (begin
+              (when (member buffer existing-buffers)
+                (set-mark origin-point))
+              (cond
+               ((eq? destination 'other-window)
+                (find-func--switch-buffer-other-window buffer))
+               ((eq? destination 'other-frame)
+                (switch-to-buffer-other-frame buffer))
+               (else
+                (switch-to-buffer buffer)))
+              (goto-char position)
+              (recenter find-function-recenter-line)
+              (run-hooks 'find-function-after-hook)
+              nil))))))
 
 (defun find-function-do-it-with-switch (name destination)
   "Visit NAME's function definition in DESTINATION and run the after hook."

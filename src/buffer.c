@@ -14,7 +14,6 @@
 #include "undo.h"
 #include "window.h"
 #include "wm.h"
-#include "wrap_index.h"
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -44,7 +43,6 @@ void buffer_shader_event_clear(FaceShaderEditEvent **event) {
   *event = NULL;
 }
 
-bool argument_manually_set = false;
 
 Lisp last_command = NULL;
 Lisp last_command_event = NULL;
@@ -66,6 +64,28 @@ bool is_kill_command_name(const char *name) {
           strcmp(name, "kill-line") == 0 || strcmp(name, "kill-sexp") == 0 ||
           strcmp(name, "kill-region") == 0 ||
           strcmp(name, "copy-region-as-kill") == 0);
+}
+
+/* A new buffer starts in the directory of the current one, or in that of the
+ * editor. */
+static void inherit_default_directory(Buffer *buffer) {
+  Lisp symbol = lisp_from_locale_symbol("default-directory");
+  Lisp directory =
+      current_buffer ? buffer_local_value(symbol, current_buffer) : NULL;
+  if (!directory || !lisp_is_string(directory)) {
+    char path[PATH_MAX + 1];
+    if (!getcwd(path, PATH_MAX))
+      strcpy(path, ".");
+    size_t length = strlen(path);
+    if (path[length - 1] != '/')
+      strcpy(path + length, "/");
+    if (directory)
+      lisp_drop(&directory);
+    directory = lisp_from_locale_string(path);
+  }
+  buffer_set(symbol, directory, buffer);
+  lisp_drop(&symbol);
+  lisp_drop(&directory);
 }
 
 Buffer *buffer_create(const char *name) {
@@ -112,36 +132,7 @@ Buffer *buffer_create(const char *name) {
   buffer->local_var_alist = LISP_NIL;
   lisp_gc_protect_object(buffer->local_var_alist);
 
-  // Set default-directory buffer-local to cwd (with trailing slash)
-  char cwd[PATH_MAX];
-  char dir[PATH_MAX + 1];
-  if (getcwd(cwd, sizeof(cwd)) != NULL) {
-    size_t len = strlen(cwd);
-    memcpy(dir, cwd, len);
-    if (cwd[len - 1] != '/') {
-      dir[len] = '/';
-      dir[len + 1] = '\0';
-    } else {
-      dir[len] = '\0';
-    }
-  } else {
-    strcpy(dir, "./");
-  }
-
-  Lisp dd_sym = lisp_from_locale_symbol("default-directory");
-  Lisp dd_val = lisp_from_locale_string(dir);
-
-  // Ensure the module variable exists so Scheme can resolve it as a bare
-  // variable. If init.mon hasn't loaded yet (early buffer creation), we create
-  // it ourselves. If it already exists from defvar-local, this just updates it.
-  /* Definition consumes its reference; retain our local reference until
-   * the buffer-local binding has also borrowed the value. */
-  lisp_c_define("default-directory", lisp_own(dd_val));
-
-  // Also set it as a proper buffer-local in this buffer's alist
-  buffer_set(dd_sym, dd_val, buffer);
-  lisp_drop(&dd_sym);
-  lisp_drop(&dd_val);
+  inherit_default_directory(buffer);
 
   // Initialize keymap as NULL (will use global keymap)
   buffer->keymap = NULL;
@@ -188,6 +179,7 @@ void buffer_destroy(Buffer *buffer) {
     return;
 
   foreign_lifetime_unregister(buffer, buffer->foreign_generation);
+  buffer_locals_forget(buffer);
 
   // Remove from circular list
   if (buffer->next == buffer) {
@@ -342,12 +334,8 @@ void switch_to_buffer(Buffer *buf) {
   }
 
   set_buffer(buf);
-
-  // Update selected window to point to new buffer
-  if (selected_frame->wm.selected) {
-    selected_frame->wm.selected->buffer = buf;
-    selected_frame->wm.selected->point = buf->pt;
-  }
+  if (selected_frame->wm.selected)
+    window_show_buffer(selected_frame->wm.selected, buf);
 }
 
 Buffer *other_buffer() {
@@ -793,7 +781,7 @@ static void newline_cache_rebuild(Buffer *buf) {
   cache->last_pos = 0;
 }
 
-static inline void newline_cache_ensure(Buffer *buf) {
+void newline_cache_ensure(Buffer *buf) {
   if (!buf->newline_cache.valid)
     newline_cache_rebuild(buf);
 }
@@ -865,461 +853,6 @@ size_t next_line_at_char(Buffer *buf, size_t pos) {
 size_t buffer_line_count(Buffer *buf) {
   newline_cache_ensure(buf);
   return buf->newline_cache.count + 1;
-}
-
-void wrap_cache_invalidate(Buffer *buf) {
-  buf->wrap_cache.valid = false;
-  buf->wrap_cache.count = 0;
-}
-
-void wrap_cache_ensure(Buffer *buf, float window_width, float max_x) {
-  TRACE_SCOPE(TRACE_WRAP_CACHE);
-  Face *default_face = get_face(FACE_DEFAULT);
-  Font *default_font =
-      default_face ? get_buffer_face_font(buf, default_face) : NULL;
-  if (!default_font)
-    return;
-
-  WrapCache *cache = &buf->wrap_cache;
-  if (cache->valid && cache->cached_window_width == window_width &&
-      cache->cached_font == default_font)
-    return;
-
-  cache->count = 0;
-
-  float x = 0;
-
-  rope_iter_t iter;
-  rope_iter_init(&iter, buf->rope, 0);
-  uint32_t ch;
-  size_t i = 0;
-
-  while (rope_iter_next_char(&iter, &ch)) {
-    if (ch == '\n') {
-      x = 0;
-    } else {
-      Character *ci = font_get_character(default_font, ch);
-      float char_width = ci ? ci->ax : 0;
-      if (x + char_width > max_x) {
-        if (cache->count >= cache->capacity) {
-          size_t capacity = cache->capacity ? cache->capacity : 1024;
-          if (capacity > SIZE_MAX / 2 ||
-              capacity * 2 > SIZE_MAX / sizeof(size_t)) {
-            rope_iter_destroy(&iter);
-            wrap_cache_invalidate(buf);
-            return;
-          }
-          capacity *= 2;
-          size_t *positions =
-              realloc(cache->wrap_positions, capacity * sizeof(*positions));
-          if (!positions) {
-            rope_iter_destroy(&iter);
-            wrap_cache_invalidate(buf);
-            return;
-          }
-          cache->wrap_positions = positions;
-          cache->capacity = capacity;
-        }
-        cache->wrap_positions[cache->count++] = i;
-        x = char_width;
-      } else {
-        x += char_width;
-      }
-    }
-    i++;
-  }
-  rope_iter_destroy(&iter);
-
-  cache->valid = true;
-  cache->cached_window_width = window_width;
-  cache->cached_font = default_font;
-}
-
-// Returns the visual line number (0-based) at char_pos,
-// counting both logical newlines and visual wraps before it.
-size_t wrap_cache_visual_line_at(Buffer *buf, size_t char_pos) {
-  WrapCache *cache = &buf->wrap_cache;
-  newline_cache_ensure(buf);
-  return wrap_index_visual_line_at(buf->newline_cache.newline_positions,
-                                   buf->newline_cache.count,
-                                   cache->valid ? cache->wrap_positions : NULL,
-                                   cache->valid ? cache->count : 0, char_pos);
-}
-
-size_t wrap_cache_line_start_at(Buffer *buf, size_t visual_line) {
-  WrapCache *cache = &buf->wrap_cache;
-  newline_cache_ensure(buf);
-  return wrap_index_line_start(buf->newline_cache.newline_positions,
-                               buf->newline_cache.count,
-                               cache->valid ? cache->wrap_positions : NULL,
-                               cache->valid ? cache->count : 0, visual_line);
-}
-
-/// ARG
-
-static int cached_prefix_arg = 1;
-static bool cached_prefix_arg_set;
-static bool cached_raw_prefix_arg;
-static uint64_t prefix_arg_fast_read_count;
-static LispBindingCache prefix_arg_binding;
-static LispBindingCache raw_prefix_arg_binding;
-
-void editor_prefix_arg_cache_update(Lisp symbol, Lisp value) {
-  if (!lisp_is_symbol(symbol))
-    return;
-  const char *name = lisp_symbol_name(symbol);
-  if (!name)
-    return;
-  if (strcmp(name, "raw-prefix-arg") == 0) {
-    cached_raw_prefix_arg = lisp_true_p(value);
-    return;
-  }
-  if (strcmp(name, "prefix-arg") != 0)
-    return;
-  if (lisp_is_integer(value)) {
-    cached_prefix_arg = lisp_to_int(value);
-    cached_prefix_arg_set = true;
-  } else {
-    cached_prefix_arg = 1;
-    cached_prefix_arg_set = !lisp_nil_p(value);
-  }
-}
-
-void editor_reset_prefix_arg_profile(void) { prefix_arg_fast_read_count = 0; }
-
-uint64_t editor_prefix_arg_fast_reads(void) {
-  return prefix_arg_fast_read_count;
-}
-
-// TODO Activate universal-argument-map and bind 0..9 to digit-argument
-void universal_argument() {
-  int arg = get_prefix_arg();
-  arg *= 4;
-  set_prefix_arg(arg);
-  /* bool raw_prefix_arg = lisp_get_bool("raw-prefix-arg", false); */
-  set_raw_prefix_arg(true);
-}
-
-void digit_argument() {
-  // NOTE This function is called, but the actual digit handling
-  // happens in after_keychord_hook by parsing the notation
-}
-
-void negative_argument() {
-  int arg = get_prefix_arg();
-  arg = -arg;
-  set_prefix_arg(arg);
-  char msg[32];
-  snprintf(msg, sizeof(msg), "C-u %d", arg);
-  message("%s", msg);
-}
-
-int get_prefix_arg() {
-  prefix_arg_fast_read_count++;
-  return cached_prefix_arg;
-}
-
-bool prefix_arg_is_set() { return cached_prefix_arg_set; }
-
-void set_prefix_arg(int value) {
-  cached_prefix_arg = value;
-  cached_prefix_arg_set = true;
-  lisp_c_define_cached(&prefix_arg_binding, "prefix-arg", lisp_from_int(value));
-}
-
-void clear_prefix_arg() {
-  cached_prefix_arg = 1;
-  cached_prefix_arg_set = false;
-  lisp_c_define_cached(&prefix_arg_binding, "prefix-arg", LISP_NIL);
-}
-
-bool get_raw_prefix_arg() { return cached_raw_prefix_arg; }
-
-void set_raw_prefix_arg(bool value) {
-  cached_raw_prefix_arg = value;
-  lisp_c_define_cached(&raw_prefix_arg_binding, "raw-prefix-arg",
-                       lisp_from_bool(value));
-}
-
-/// Buffer local variables
-
-// Global alist for default values of buffer-local variables
-static Lisp buffer_local_defaults = NULL;
-// Global list of symbols that are automatically buffer-local
-static Lisp automatically_buffer_local = NULL;
-
-// TODO Track permanent-local variables
-// In Emacs, some buffer-local variables survive kill-all-local-variables
-// (used when changing major modes).
-/* static Lisp permanent_local_variables = LISP_NIL; */
-
-void init_buffer_locals(void) {
-  if (lisp_is_false(buffer_local_defaults)) {
-    buffer_local_defaults = LISP_NIL;
-    lisp_gc_protect_object(buffer_local_defaults);
-
-    // Initialize the list of automatically buffer-local variables
-    automatically_buffer_local = LISP_NIL;
-    lisp_gc_protect_object(automatically_buffer_local);
-  }
-}
-
-bool is_automatically_buffer_local(Lisp symbol) {
-  if (lisp_is_false(automatically_buffer_local)) {
-    return false;
-  }
-  return lisp_is_true(lisp_memq(symbol, automatically_buffer_local));
-}
-
-void mark_automatically_buffer_local(Lisp symbol) {
-  if (!is_automatically_buffer_local(symbol)) {
-    lisp_gc_unprotect_object(automatically_buffer_local);
-    automatically_buffer_local = lisp_cons(symbol, automatically_buffer_local);
-    lisp_gc_protect_object(automatically_buffer_local);
-  }
-}
-
-// Internal helper: set in alist
-static void alist_set(Lisp *alist_ptr, Lisp symbol, Lisp value) {
-  /* Monad cons cells are persistent/immutable.  The old Scheme adapter
-   * updated an alist pair in place through set-cdr!, which silently did
-   * nothing on the live-image object space.  Rebuild the shallow alist and
-   * replace the protected root instead. */
-  Lisp old = *alist_ptr;
-  Lisp rebuilt = lisp_own(LISP_NIL);
-  bool replaced = false;
-  for (Lisp cursor = lisp_own(old); lisp_is_cons(cursor);) {
-    Lisp pair = lisp_car(cursor);
-    Lisp next = lisp_cdr(cursor);
-    if (lisp_is_cons(pair)) {
-      Lisp key = lisp_car(pair);
-      Lisp old_value = lisp_cdr(pair);
-      Lisp chosen = lisp_eq(symbol, key) ? value : old_value;
-      Lisp cell = lisp_acons(key, chosen, rebuilt);
-      lisp_drop(&rebuilt);
-      rebuilt = cell;
-      replaced = replaced || lisp_eq(symbol, key);
-      lisp_drop(&key);
-      lisp_drop(&old_value);
-    }
-    lisp_drop(&pair);
-    lisp_drop(&cursor);
-    cursor = next;
-  }
-  if (!replaced) {
-    Lisp cell = lisp_acons(symbol, value, rebuilt);
-    lisp_drop(&rebuilt);
-    rebuilt = cell;
-  }
-  Lisp result = lisp_reverse(rebuilt);
-  lisp_drop(&rebuilt);
-  lisp_gc_unprotect_object(old);
-  *alist_ptr = result;
-  lisp_gc_protect_object(result);
-}
-
-// Internal helper: get from alist
-static Lisp alist_get(Lisp alist, Lisp symbol, Lisp default_val) {
-  Lisp entry = lisp_assq(symbol, alist);
-  return lisp_is_true(entry) ? lisp_cdr(entry) : default_val;
-}
-
-void set_default(Lisp symbol, Lisp value) {
-  const char *name = lisp_is_symbol(symbol) ? lisp_symbol_name(symbol) : NULL;
-  if (name &&
-      glemax_monad_image_binding_is_bound_fast(lisp_monad_image(), name)) {
-    lisp_hot_scalar_update(name, value);
-    lisp_set_value(symbol, lisp_own(value));
-    return;
-  }
-  if (lisp_is_false(buffer_local_defaults)) {
-    init_buffer_locals();
-  }
-  alist_set(&buffer_local_defaults, symbol, value);
-}
-
-Lisp default_value(Lisp symbol) {
-  const char *name = lisp_is_symbol(symbol) ? lisp_symbol_name(symbol) : NULL;
-  if (name && lisp_monad_image()) {
-    const void *address = NULL;
-    size_t size = 0;
-    int kind = 0;
-    /* Read the compiler-owned cell itself.  Creating the result value is
-     * the reflective buffer-local/default API boundary; the
-     * cell and generated scalar calls remain raw and no setq mirror is
-     * allocated.  Kinds match the existing native scalar reads in lisp.c. */
-    if (glemax_monad_image_binding_scalar(lisp_monad_image(), name, &address,
-                                          &size, &kind)) {
-      if (kind == 1 && size == sizeof(bool)) {
-        bool value;
-        memcpy(&value, address, sizeof(value));
-        return lisp_from_bool(value);
-      }
-      if (kind == 2 && size == sizeof(int64_t)) {
-        int64_t value;
-        memcpy(&value, address, sizeof(value));
-        return lisp_int(value);
-      }
-      if (kind == 3 && size == sizeof(uint64_t)) {
-        uint64_t value;
-        memcpy(&value, address, sizeof(value));
-        return lisp_from_uint64(value);
-      }
-      if (kind == 4 && size == sizeof(float)) {
-        float value;
-        memcpy(&value, address, sizeof(value));
-        return lisp_float(value);
-      }
-      if (kind == 5 && size == sizeof(double)) {
-        double value;
-        memcpy(&value, address, sizeof(value));
-        return lisp_float(value);
-      }
-    }
-    Lisp value = NULL;
-    if (glemax_monad_image_binding_value(lisp_monad_image(), name, &value))
-      return value;
-  }
-  if (lisp_is_false(buffer_local_defaults)) {
-    return LISP_NIL;
-  }
-  return alist_get(buffer_local_defaults, symbol, LISP_NIL);
-}
-
-bool default_variable_p(Lisp symbol) {
-  return !lisp_is_false(buffer_local_defaults) &&
-         lisp_is_true(lisp_assq(symbol, buffer_local_defaults));
-}
-
-Lisp buffer_default_variables(void) {
-  if (lisp_is_false(buffer_local_defaults))
-    return LISP_NIL;
-  Lisp result = LISP_NIL;
-  for (Lisp tail = buffer_local_defaults; lisp_is_pair(tail);
-       tail = lisp_cdr(tail))
-    result = lisp_cons(lisp_caar(tail), result);
-  return result;
-}
-
-Lisp buffer_local_value(Lisp variable, Buffer *buf) {
-  if (!buf)
-    return LISP_NIL;
-
-  const char *name =
-      lisp_is_symbol(variable) ? lisp_symbol_name(variable) : NULL;
-  if (name && strcmp(name, "temporary-goal-column") == 0 &&
-      buf->temporary_goal_column_valid)
-    return lisp_from_size_t(buf->temporary_goal_column);
-  if (name && strcmp(name, "line-move-visual-goal-x") == 0 &&
-      buf->line_move_visual_goal_x_host_override)
-    return buf->line_move_visual_goal_x_valid
-               ? lisp_float(buf->line_move_visual_goal_x)
-               : lisp_own(LISP_NIL);
-
-  Lisp entry = lisp_assq(variable, buf->local_var_alist);
-  if (lisp_is_true(entry)) {
-    return lisp_cdr(entry);
-  }
-
-  return default_value(variable);
-}
-
-Lisp buffer_set(Lisp symbol, Lisp newval, Buffer *buf) {
-  if (!buf)
-    return newval;
-
-  const char *name = lisp_is_symbol(symbol) ? lisp_symbol_name(symbol) : NULL;
-  /* Values produced by a live Monad image belong to that image's object
-   * space.  Buffer-local variables are retained in the editor's C-owned
-   * alist, whose cons cells require both key and value to share the C
-   * space.  Rehome migrated variables before alist_set; without this,
-   * ordinary commands such as dired and isearch fail with the rather
-   * opaque "same-space value" error. */
-  if (name && lisp_monad_image() &&
-      glemax_monad_image_binding_is_bound_fast(lisp_monad_image(), name)) {
-    /* `symbol` arrives from the live image along with `newval`.  The
-     * local-variable alist is rooted by the editor's object space, so
-     * both halves of its key/value pair must be copied into that space.
-     * Rehoming only the value left a foreign symbol retained by the
-     * alist; subsequent local-variable lookups compared against a dead
-     * image object and could crash while reading its name. */
-    Lisp rehomed = glemax_monad_image_rehome_value(lisp_monad_image(), newval);
-    if (rehomed)
-      newval = rehomed;
-  }
-  if (name && strcmp(name, "temporary-goal-column") == 0 &&
-      lisp_is_integer(newval)) {
-    buf->temporary_goal_column = lisp_to_size_t(newval);
-    buf->temporary_goal_column_valid = true;
-  } else if (name && strcmp(name, "temporary-goal-column") == 0) {
-    buf->temporary_goal_column_valid = false;
-  } else if (name && strcmp(name, "line-move-visual-goal-x") == 0) {
-    buf->line_move_visual_goal_x_host_override = true;
-    if (lisp_is_number(newval)) {
-      buf->line_move_visual_goal_x = lisp_to_double(newval);
-      buf->line_move_visual_goal_x_valid = true;
-    } else if (lisp_nil_p(newval)) {
-      buf->line_move_visual_goal_x_valid = false;
-    }
-  }
-
-  alist_set(&buf->local_var_alist, symbol, newval);
-  return newval;
-}
-
-bool local_variable_p(Lisp symbol, Buffer *buf) {
-  if (!buf)
-    return false;
-
-  Lisp entry = lisp_assq(symbol, buf->local_var_alist);
-  return lisp_is_true(entry);
-}
-
-bool local_variable_if_set_p(Lisp symbol, Buffer *buf) {
-  // Check if it's already local OR if it's automatically buffer-local
-  return local_variable_p(symbol, buf) || is_automatically_buffer_local(symbol);
-}
-
-Lisp kill_local_variable(Lisp symbol, Buffer *buf) {
-  if (!buf)
-    return symbol;
-
-  const char *name = lisp_is_symbol(symbol) ? lisp_symbol_name(symbol) : NULL;
-  if (name && strcmp(name, "temporary-goal-column") == 0) {
-    buf->temporary_goal_column = 0;
-    buf->temporary_goal_column_valid = false;
-  } else if (name && strcmp(name, "line-move-visual-goal-x") == 0) {
-    buf->line_move_visual_goal_x_valid = false;
-    buf->line_move_visual_goal_x_host_override = false;
-  }
-
-  lisp_gc_unprotect_object(buf->local_var_alist);
-  buf->local_var_alist = lisp_assq_remove_x(buf->local_var_alist, symbol);
-  lisp_gc_protect_object(buf->local_var_alist);
-
-  return symbol;
-}
-
-void kill_all_local_variables(Buffer *buf) {
-  if (!buf)
-    return;
-
-  buf->temporary_goal_column = 0;
-  buf->temporary_goal_column_valid = false;
-  buf->line_move_visual_goal_x_valid = false;
-  buf->line_move_visual_goal_x_host_override = false;
-
-  lisp_gc_unprotect_object(buf->local_var_alist);
-  buf->local_var_alist = LISP_NIL;
-  lisp_gc_protect_object(buf->local_var_alist);
-}
-
-Lisp buffer_local_variables(Buffer *buf) {
-  if (!buf)
-    return LISP_NIL;
-
-  // Return a copy of the alist
-  return lisp_list_copy(buf->local_var_alist);
 }
 
 /// Keymap
@@ -1837,6 +1370,42 @@ size_t find_start_position(Buffer *buffer, Window *win, float *out_start_y) {
   return pos;
 }
 
+void window_visible_range(Window *win, Buffer *buffer, size_t *start,
+                          size_t *end) {
+  *start = 0;
+  *end = rope_char_length(buffer->rope);
+  Font *font = get_buffer_face_font(buffer, get_face(FACE_DEFAULT));
+  Font *mode_line_font = get_face_font(get_face(FACE_DEFAULT));
+  if (!font || !mode_line_font || win->is_minibuffer)
+    return;
+  float line_height = font->ascent + font->descent;
+  float height = win->height;
+  if (modeline_format_visible(buffer))
+    height -= mode_line_font->ascent + mode_line_font->descent;
+  size_t first = (size_t)fmaxf(win->scrolly / line_height + 0.01f, 0.0f);
+  size_t limit =
+      (size_t)fmaxf(ceilf((win->scrolly + height) / line_height - 0.01f), 1.0f);
+
+  Lisp truncate = buffer_local_value(g_sym.truncate_lines, buffer);
+  bool wraps = !lisp_is_true(truncate);
+  lisp_drop(&truncate);
+  size_t lines = buffer_line_count(buffer);
+  if (wraps) {
+    float width = win->width - (selected_frame->left_fringe_width +
+                                selected_frame->right_fringe_width);
+    wrap_cache_ensure(buffer, width, width);
+    if (buffer->wrap_cache.valid)
+      lines += buffer->wrap_cache.count;
+  }
+  if (first >= lines)
+    first = lines ? lines - 1 : 0;
+  *start = wraps ? wrap_cache_line_start_at(buffer, first)
+                 : line_start_for_line(buffer, first);
+  if (limit < lines)
+    *end = wraps ? wrap_cache_line_start_at(buffer, limit)
+                 : line_start_for_line(buffer, limit);
+}
+
 static void draw_box_span(float x, float y, float width, float height,
                           Color color, float thickness, bool draw_left,
                           bool draw_right) {
@@ -1877,17 +1446,19 @@ draw_background_span_with_face(float x, float y, float width, float height,
   quad2D_with_face((vec2){x, y}, (vec2){width, height}, bg, shader_data);
 }
 
-static void draw_face_extension(float x, float y, float max_x, Face *face,
-                                Font *font, Color bg_color, float box_thickness,
+static void draw_face_extension(float x, float y, float line_height,
+                                float max_x, Face *face, Font *font, Color bg_color, float box_thickness,
                                 bool face_has_box) {
-  if (!face->extend || !face->bg_set)
+  if (!face->extend || color_equals(face->bg, get_face(FACE_DEFAULT)->bg))
     return;
 
   float extend_width = max_x - x;
   if (extend_width <= 0)
     return;
 
-  float extend_y = y - (font->descent * 2);
+  // The band behind the text of this line, whatever its tallest font.
+  Font *default_font = get_face_font(get_face(FACE_DEFAULT));
+  float extend_y = y - line_height + default_font->ascent;
   float extend_height = font->ascent + font->descent;
 
   // Apply box offset if the face has a box
@@ -2380,7 +1951,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                                    ext_width, current_line_height,
                                    region_face->bg);
           } else {
-            draw_face_extension(x, y, max_x, face, char_font, face->bg,
+            draw_face_extension(x, y, current_line_height, max_x, face, char_font, face->bg,
                                 box_line_thickness, face->box);
           }
         }
@@ -2498,7 +2069,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
             }
             if (last_drawn_face && y + current_line_height > window_bottom &&
                 y < window_top)
-              draw_face_extension(x, y, max_x, last_drawn_face, last_drawn_font,
+              draw_face_extension(x, y, current_line_height, max_x, last_drawn_face, last_drawn_font,
                                   last_drawn_bg, box_line_thickness,
                                   last_face_had_box);
             if (has_box_span) {
@@ -2561,7 +2132,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
             }
             if (last_drawn_face && y + current_line_height > window_bottom &&
                 y < window_top)
-              draw_face_extension(x, y, max_x, last_drawn_face, last_drawn_font,
+              draw_face_extension(x, y, current_line_height, max_x, last_drawn_face, last_drawn_font,
                                   last_drawn_bg, box_line_thickness,
                                   last_face_had_box);
             if (has_box_span) {
@@ -2954,7 +2525,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                          bg_span_height, bg_span_color);
   if (last_drawn_face && y + current_line_height > window_bottom &&
       y < window_top)
-    draw_face_extension(x, y, max_x, last_drawn_face, last_drawn_font,
+    draw_face_extension(x, y, current_line_height, max_x, last_drawn_face, last_drawn_font,
                         last_drawn_bg, box_line_thickness, last_face_had_box);
   if (has_box_span)
     flush_box_span(box_span_start_x, box_span_y, box_span_width,

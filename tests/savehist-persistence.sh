@@ -14,7 +14,7 @@ run_editor_checked() {
   fi
   printf '%s\n' "$checked_output"
   test "$checked_status" -eq 0 || return "$checked_status"
-  if printf '%s\n' "$checked_output" | rg -q '(^Error:|: error:|Monad diagnostic|Monad module load failed|glemax: skipped failed)'; then
+  if printf '%s\n' "$checked_output" | rg -q '(^Error:|: error:|Monad diagnostic|module load failed|glemax: skipped failed)'; then
     printf '%s\n' 'savehist: batch evaluation emitted a failure diagnostic' >&2
     return 1
   fi

@@ -1,7 +1,6 @@
 
 (define completion-show-help f "Non-nil means show help message in *Completions* buffer.")
 
-
 (define history-length 100 "Maximum length of history lists before truncation takes place.
 
 A number means truncate to that length
@@ -56,7 +55,7 @@ COLLECTION is a list of possible completions (strings or symbols)."
         (message "No completions window")
         (begin
           (set-buffer completions-buf)
-          ((thunk))
+          (funcall thunk)
           (set-buffer old-buf)))))
 
 (define (read-theme prompt)

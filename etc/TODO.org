@@ -258,11 +258,12 @@ Completion contract:
 - [ ] Verify prefix popup, paging, disable/re-enable, and bounded callbacks in
       the source gate and sanitizer build.
 
-** DOING Add global Blink Cursor minor mode [0/3] :editor:compat:tests:
+** DONE Add global Blink Cursor minor mode [3/3] :editor:compat:tests:
 :PROPERTIES:
 :CUSTOM_ID: blink-cursor-minor-mode
 :CONTEXT: init.mon :: buffer.c :: lisp.c :: tests/blink-cursor-mode.mon
 :END:
+CLOSED: [2026-10-21 Wed]
 
 Goal: expose the existing native blink policy as an interactive global mode
 with Emacs-style toggle and numeric enable/disable arguments. Keep the mode's
@@ -270,11 +271,24 @@ state in an image variable the C renderer can read without allocating or
 reflecting on every draw.
 
 Completion contract:
-- [ ] Define =blink-cursor-mode= as an interactive command that toggles with
+- [X] Define =blink-cursor-mode= as an interactive command that toggles with
       no argument and obeys numeric arguments.
-- [ ] Route the C cursor renderer and temporary blink suppression through the
+- [X] Route the C cursor renderer and temporary blink suppression through the
       mode's scalar state without boxing on the render path.
-- [ ] Pass the focused mode regression and integrated source test gate.
+- [X] Pass the focused mode regression and integrated source test gate.
+
+Proof (2026-10-21): =./glemax --batch --eval '(primitive-load "init.mon")' --load tests/blink-cursor-mode.mon=
+passes for zero, negative, and positive numeric arguments and repeated
+no-argument interactive toggles. The fixture
+now has top-level Monad test metadata. =make test= passed the integrated
+=test-monad-source= gate, including this regression; the later suite currently
+stops at unrelated gates: =test-monad-image= reaches an LLVM verifier failure
+for an invalid =musttail= call in MonadC, and the sanitizer run of the batch
+fixture reports a MonadC heap-use-after-free in
+=qtt_signature_fresh_result_primitive= before the cursor test executes.
+The keychord hot-path scripts also fail their repeat/lookup hit thresholds:
+the linked Obsidian library returns zero for counters compiled only under
+=OBS_KEYCHORD_PROFILE=.
 
 ** DOING Integrate delimiter rainbow with Tree-sitter and paren selection [4/5] :editor:treesit:tests:
 :PROPERTIES:

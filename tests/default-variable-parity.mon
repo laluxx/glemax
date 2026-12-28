@@ -15,6 +15,44 @@
              (= (buffer-local-value 'audit-default-value audit-default-buffer-b) 4))
   (error "global setq and buffer defaults disagree with the image cell"))
 
+(define audit-automatic-local 8)
+(make-variable-buffer-local 'audit-automatic-local)
+(set-buffer audit-default-buffer-a)
+(setq audit-automatic-local 12)
+(unless (and (= (default-value 'audit-automatic-local) 8)
+             (= (buffer-local-value 'audit-automatic-local
+                                    audit-default-buffer-a)
+                12)
+             (= (buffer-local-value 'audit-automatic-local
+                                    audit-default-buffer-b)
+                8)
+             (local-variable? 'audit-automatic-local
+                              audit-default-buffer-a)
+             (not (local-variable? 'audit-automatic-local
+                                   audit-default-buffer-b)))
+  (error "automatically buffer-local setq did not isolate buffer values"))
+(set-buffer audit-default-buffer-b)
+(setq audit-automatic-local 15)
+(unless (and (= (default-value 'audit-automatic-local) 8)
+             (= (buffer-local-value 'audit-automatic-local
+                                    audit-default-buffer-a)
+                12)
+             (= (buffer-local-value 'audit-automatic-local
+                                    audit-default-buffer-b)
+                15))
+  (error "automatically buffer-local setq leaked between buffers"))
+
+(define audit-automatic-list '())
+(make-variable-buffer-local 'audit-automatic-list)
+(set-buffer audit-default-buffer-a)
+(setq audit-automatic-list '((default warning)))
+(unless (and (equal? (buffer-local-value 'audit-automatic-list
+                                         audit-default-buffer-a)
+                     '((default warning)))
+             (nil? (buffer-local-value 'audit-automatic-list
+                                       audit-default-buffer-b)))
+  (error "automatically buffer-local list values did not survive rehoming"))
+
 (make-local-variable 'audit-default-value)
 (unless (= (buffer-local-value 'audit-default-value audit-default-buffer-a) 4)
   (error "make-local-variable did not copy the current image default"))

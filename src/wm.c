@@ -7,6 +7,7 @@
 #include "minibuf.h"
 #include "modeline.h"
 #include "trace.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -106,6 +107,26 @@ Window *window_create(Window *parent, Buffer *buffer) {
   return win;
 }
 
+void window_show_buffer(Window *window, Buffer *buffer) {
+  Buffer *shown = window->buffer;
+  if (shown == buffer)
+    return;
+  Window *selected = selected_frame ? selected_frame->wm.selected : NULL;
+  if (shown) {
+    shown->last_scrollx = window->scrollx;
+    shown->last_scrolly = window->scrolly;
+    if (!selected || selected->buffer != shown)
+      shown->pt = window->point;
+  }
+  size_t length = rope_char_length(buffer->rope);
+  window->buffer = buffer;
+  window->point = buffer->pt < length ? buffer->pt : length;
+  window->scrollx = buffer->last_scrollx;
+  window->scrolly = buffer->last_scrolly;
+  window->wheel_scroll_remainder = 0;
+  window->scroll_cursor_valid = false;
+}
+
 void window_destroy(Window *win) {
   if (!win)
     return;
@@ -158,7 +179,7 @@ void wm_init(WindowManager *wm, Buffer *initial_buffer, Buffer *minibuffer,
   wm->selected = wm->root;
   wm->window_count = 1;
   wm->minibuffer_active = false;
-  wm->last_minibuffer_height = minibuffer_height;
+  wm->minibuffer_grown_height = 0.0f;
 }
 
 void wm_cleanup(WindowManager *wm) {
@@ -889,8 +910,7 @@ Window *display_buffer(Buffer *buffer) {
   }
 
   // Display buffer in target window
-  target_window->buffer = buffer;
-  target_window->point = 0;
+  window_show_buffer(target_window, buffer);
 
   // Keep original selection
   current_buffer = original_selected->buffer;
@@ -1039,6 +1059,102 @@ void shrink_window() {
   wm_recalculate_layout();
 }
 
+/* The face of SPAN over the mode line's own, or that one alone. */
+static Face *mode_line_face(const ModeLineSpan *span, int base, bool hovered) {
+  int ids[3], count = 0;
+  if (span && hovered && span->mouse_face_id >= 0)
+    ids[count++] = span->mouse_face_id;
+  if (span && span->face_id >= 0)
+    ids[count++] = span->face_id;
+  if (!count)
+    return get_face(base);
+  ids[count++] = base;
+  return get_face(merged_face_id(ids, count));
+}
+
+static float mode_line_text_width(Font *font, const char *text, size_t length) {
+  float width = 0.0f;
+  for (size_t at = 0; at < length;) {
+    size_t bytes = 0;
+    uint32_t c = utf8_decode(text + at, length - at, &bytes);
+    width += character_width(font, c);
+    at += bytes ? bytes : 1;
+  }
+  return width;
+}
+
+static float mode_line_right_edge(Window *win) {
+  float edge = win->x + win->width;
+  Lisp area = lisp_lookup("mode-line-right-align-edge", NULL);
+  if (lisp_is_symbol(area) && strcmp(lisp_symbol_name(area), "window") != 0)
+    edge -= selected_frame->right_fringe_width;
+  lisp_drop(&area);
+  return edge;
+}
+
+/* Draw LINE run by run, noting where each span is for the mouse. */
+static void draw_mode_line_text(Window *win, ModeLineText *line, int base,
+                                float y, float height) {
+  const float limit = win->x + win->width;
+  float x = win->x;
+  bool to_align = line->aligns_right;
+  size_t span = 0;
+  for (size_t at = 0; at < line->length;) {
+    if (to_align && at >= line->align_right_at) {
+      float width = 0.0f;
+      for (size_t start = at, i = span; start < line->length;) {
+        while (i < line->span_count && line->spans[i].end <= start)
+          i++;
+        ModeLineSpan *run = i < line->span_count ? &line->spans[i] : NULL;
+        bool inside = run && run->start <= start;
+        size_t end = inside ? run->end : run ? run->start : line->length;
+        Font *font =
+            get_face_font(mode_line_face(inside ? run : NULL, base, false));
+        width += mode_line_text_width(font, line->text + start, end - start);
+        start = end;
+      }
+      x = fmaxf(x, mode_line_right_edge(win) - width);
+      to_align = false;
+    }
+    while (span < line->span_count && line->spans[span].end <= at)
+      span++;
+    ModeLineSpan *run = span < line->span_count ? &line->spans[span] : NULL;
+    bool inside = run && run->start <= at;
+    size_t end = inside ? run->end : run ? run->start : line->length;
+    if (to_align && end > line->align_right_at)
+      end = line->align_right_at;
+
+    bool hovered = inside && selected_frame->mode_line_hover == win &&
+                   at == run->start &&
+                   selected_frame->mode_line_hover_start == run->start;
+    Face *face = mode_line_face(inside ? run : NULL, base, hovered);
+    Font *font = get_face_font(face);
+    float width = mode_line_text_width(font, line->text + at, end - at);
+    if (inside) {
+      if (at == run->start)
+        run->left = x;
+      run->right = fminf(x + width, limit);
+      if (memcmp(&face->bg, &get_face(base)->bg, sizeof(face->bg)) != 0)
+        quad2D((vec2){x, y}, (vec2){run->right - x, height}, face->bg);
+    }
+    while (at < end && x < limit) {
+      size_t bytes = 0;
+      uint32_t c = utf8_decode(line->text + at, end - at, &bytes);
+      float advance = character_width(font, c);
+      if (x + advance > limit)
+        break;
+      character(font, c, x, y + font->descent * 2, face->fg);
+      x += advance;
+      at += bytes ? bytes : 1;
+    }
+    if (at < end) { // The edge was reached; the rest is not visible
+      for (size_t i = span + 1; i < line->span_count; i++)
+        line->spans[i].left = line->spans[i].right = 0.0f;
+      return;
+    }
+  }
+}
+
 // NOTE We should use Scrissors to emulate emacs 100%
 // Or do weird tricks with the order of drawing
 // But we can’t because draw cakks are batched and reordered rn
@@ -1049,15 +1165,13 @@ static void draw_modeline(Window *win) {
   if (!win)
     return;
 
-  ModeLineText mode_line;
+  ModeLineText *mode_line;
   {
     TRACE_SCOPE(TRACE_MODELINE_FMT);
-    mode_line = format_mode_line(win);
+    mode_line = window_mode_line(win);
   }
-  if (!mode_line.visible) {
-    free_mode_line_text(&mode_line);
+  if (!mode_line->visible)
     return;
-  }
 
   // TODO Use cached selected_frame->line_height...
   Font *font = get_face_font(get_face(FACE_DEFAULT));
@@ -1102,58 +1216,16 @@ static void draw_modeline(Window *win) {
            (vec2){box_thickness, modeline_height}, box_color);
   }
 
-  // Draw mode-line text with clipping
-  float text_x = win->x; // Start at window edge, not after fringe
-  float text_y = modeline_y + font->descent * 2;
+  draw_mode_line_text(win, mode_line,
+                      is_active ? FACE_MODE_LINE_ACTIVE
+                                : FACE_MODE_LINE_INACTIVE,
+                      modeline_y, modeline_height);
+}
 
-  // Calculate max X position (end of window)
-  float max_x = win->x + win->width;
-
-  // Draw character by character, stopping at window boundary
-  float x = text_x;
-  char *ptr = mode_line.text;
-  size_t text_index = 0;
-  size_t span_index = 0;
-
-  while (*ptr && x < max_x) {
-    unsigned char c = *ptr;
-
-    // Skip non-ASCII for simplicity
-    if (c >= 128) {
-      ptr++;
-      text_index++;
-      continue;
-    }
-
-    while (span_index < mode_line.span_count &&
-           text_index >= mode_line.spans[span_index].end)
-      span_index++;
-
-    Face *text_face = modeline_face;
-    if (span_index < mode_line.span_count &&
-        text_index >= mode_line.spans[span_index].start &&
-        text_index < mode_line.spans[span_index].end) {
-      Face *span_face = get_face(mode_line.spans[span_index].face_id);
-      if (span_face)
-        text_face = span_face;
-    }
-    Font *text_font = get_face_font(text_face);
-    if (!text_font)
-      text_font = font;
-    float char_width = character_width(text_font, c);
-
-    // Check if this character would go past the boundary
-    if (x + char_width > max_x) {
-      break;
-    }
-
-    character(text_font, c, x, text_y, text_face->fg);
-    x += char_width;
-    ptr++;
-    text_index++;
-  }
-
-  free_mode_line_text(&mode_line);
+static bool buffer_truncates_lines(Buffer *buffer) {
+  static Lisp symbol = 0;
+  return lisp_is_true(buffer_local_value(
+      lisp_cached_symbol(&symbol, "truncate-lines"), buffer));
 }
 
 void update_window_scroll(Window *win) {
@@ -1196,11 +1268,7 @@ void update_window_scroll(Window *win) {
   Font *modeline_font = get_face_font(default_face);
   float line_height = font->ascent + font->descent;
 
-  // Get truncate-lines buffer-local variable
-  static Lisp s_truncate_lines = 0;
-  Lisp truncate_lines_val = buffer_local_value(
-      lisp_cached_symbol(&s_truncate_lines, "truncate-lines"), buffer);
-  bool truncate_lines = lisp_is_true(truncate_lines_val);
+  bool truncate_lines = buffer_truncates_lines(buffer);
 
   // Account for a modeline only when this window actually displays one.
   float modeline_height = window_modeline_height(
@@ -1460,9 +1528,23 @@ static void draw_window_dividers(const WindowManager *wm) {
   draw_dividers_recursive(wm->root);
 }
 
+/* What `window-min-height' leaves to the minibuffer. */
+static float maximum_minibuffer_height(void) {
+  size_t lines = lisp_get_size_t("window-min-height", 4);
+  return (float)context.drawExtent.height -
+         (float)lines * selected_frame->line_height;
+}
+
+int minibuffer_fitting_lines(void) {
+  float height = maximum_minibuffer_height();
+  if (context.drawExtent.height == 0 || selected_frame->line_height <= 0.0f)
+    return INT_MAX; // There is no display
+  int lines = (int)(height / selected_frame->line_height);
+  return lines > 1 ? lines : 1;
+}
+
 float calculate_minibuffer_height() {
-  // Static variable to track max height reached during this minibuffer session
-  static float max_height_reached = 0.0f;
+  float *grown_height = &selected_frame->wm.minibuffer_grown_height;
 
   // Check resize-mini-windows setting
   // nil (#f) = don't resize
@@ -1504,13 +1586,17 @@ float calculate_minibuffer_height() {
 
   size_t text_len = rope_char_length(buf->rope);
 
-  // Reset max_height_reached when buffer becomes empty
   if (text_len == 0) {
-    max_height_reached = 0.0f;
+    *grown_height = 0.0f;
     return line_height; // Return to 1 line when empty
   }
 
-  size_t visual_line_count = 1; // At least one line
+  static Lisp truncate_symbol;
+  bool truncate_lines = lisp_is_true(buffer_local_value(
+      lisp_cached_symbol(&truncate_symbol, "truncate-lines"), buf));
+
+  // Candidate rows each end in a newline; nothing follows the last one.
+  size_t visual_line_count = minibuffer_shows_candidates() ? 0 : 1;
   float x = 0;
 
   size_t buf_len = rope_char_length(buf->rope);
@@ -1557,7 +1643,7 @@ float calculate_minibuffer_height() {
             char_width = ci->ax;
         }
       }
-      if (x + char_width > usable_width) {
+      if (!truncate_lines && x + char_width > usable_width) {
         visual_line_count++;
         x = 0;
       }
@@ -1619,19 +1705,12 @@ float calculate_minibuffer_height() {
     max_height = context.drawExtent.height * 0.25f;
   }
 
-  // Apply max-mini-window-height constraint
-  if (desired_height > max_height) {
+  // Apply max-mini-window-height constraint.  A candidate list limits itself.
+  if (desired_height > max_height && !minibuffer_shows_candidates()) {
     desired_height = max_height;
   }
 
-  // Calculate minimum height for windows above minibuffer
-  size_t min_lines = lisp_get_size_t("window-min-height", 4);
-  float min_window_height = (float)min_lines * selected_frame->line_height;
-
-  // Calculate maximum allowed minibuffer height without violating
-  // window-min-height
-  float frame_height = context.drawExtent.height;
-  float max_allowed_minibuffer_height = frame_height - min_window_height;
+  float max_allowed_minibuffer_height = maximum_minibuffer_height();
 
   // Ensure minibuffer doesn't push windows above their minimum
   if (desired_height > max_allowed_minibuffer_height) {
@@ -1643,14 +1722,13 @@ float calculate_minibuffer_height() {
     desired_height = line_height;
   }
 
-  // Apply 'grow-only behavior: never shrink below max reached
-  if (grow_only) {
-    if (desired_height > max_height_reached) {
-      max_height_reached = desired_height;
-    }
-    return max_height_reached;
+  // `grow-only' never shrinks while the minibuffer stays in use; the echo area
+  // always fits its message.
+  if (grow_only && selected_frame->wm.minibuffer_active) {
+    if (desired_height < *grown_height)
+      desired_height = *grown_height;
+    *grown_height = desired_height;
   }
-
   return desired_height;
 }
 
@@ -1658,31 +1736,16 @@ float calculate_minibuffer_height() {
 // change the height of windows that touch the bottom of the frame
 void wm_draw(WindowManager *wm) {
   TRACE_SCOPE(TRACE_WM_DRAW);
-  // Calculate minibuffer height dynamically each frame
+  // The minibuffer follows its contents; the other windows get what is left.
   float minibuffer_height = calculate_minibuffer_height();
-
-  // Check if minibuffer height changed. This belongs to the window manager,
-  // not a process-global static: every frame has an independent minibuffer.
-  if (!(wm->last_minibuffer_height >= 0.0f)) {
-    wm->last_minibuffer_height = wm->minibuffer_window->height;
-  }
-
-  bool minibuffer_height_changed =
-      (minibuffer_height != wm->last_minibuffer_height);
-
-  // Only adjust layout if height actually changed
-  if (minibuffer_height_changed) {
-    wm->last_minibuffer_height = minibuffer_height;
-
+  float root_y = wm->minibuffer_window->y + minibuffer_height;
+  float root_height = context.drawExtent.height - root_y;
+  if (minibuffer_height != wm->minibuffer_window->height ||
+      root_y != wm->root->y || root_height != wm->root->height) {
     wm->minibuffer_window->height = minibuffer_height;
-
-    float frame_height = context.drawExtent.height;
-    wm->root->y = wm->minibuffer_window->y + minibuffer_height;
-    wm->root->height = frame_height - wm->root->y;
-
-    if (!is_leaf_window(wm->root)) {
-      wm_recalculate_layout();
-    }
+    wm->root->y = root_y;
+    wm->root->height = root_height;
+    wm_recalculate_layout();
   }
 
   draw_window(wm->root);
@@ -1746,14 +1809,10 @@ void recenter() {
   float target_line;
 
   int arg = get_prefix_arg();
-  bool raw_prefix_arg = get_raw_prefix_arg();
 
   // Handle different argument cases
-  if (!raw_prefix_arg && !argument_manually_set) {
-    // No argument: center vertically
-    target_line = visible_lines / 2.0f;
-  } else if (raw_prefix_arg) {
-    // C-u prefix: center vertically (same as no argument)
+  if (!prefix_arg_is_set() || prefix_arg().kind == PREFIX_REPEAT) {
+    // No argument, or just C-u: center vertically
     target_line = visible_lines / 2.0f;
   } else if (arg >= 0) {
     // Positive ARG: put point on line ARG from top (0-indexed)
@@ -1783,7 +1842,7 @@ void recenter_top_bottom() {
     return;
 
   // If argument was manually set, just call recenter with that argument
-  if (argument_manually_set) {
+  if (prefix_arg_is_set()) {
     recenter();
     return;
   }
@@ -1796,466 +1855,116 @@ void recenter_top_bottom() {
     last_window = selected_frame->wm.selected;
   }
 
-  // Save current arg state
-  int arg = get_prefix_arg();
-  bool raw_prefix_arg = get_raw_prefix_arg();
-  bool saved_prefix_set = prefix_arg_is_set();
-  int saved_arg = arg;
-  bool saved_raw_prefix = raw_prefix_arg;
-  bool saved_manually_set = argument_manually_set;
-
-  // Set appropriate arg for recenter based on cycle state
-  argument_manually_set = true;
-
+  PrefixArg saved = prefix_arg();
   switch (recenter_positions) {
-  case 0:                  // Middle
-    raw_prefix_arg = true; // Use C-u behavior (center)
-    set_raw_prefix_arg(true);
-    argument_manually_set = false;
-    recenter();
-    recenter_positions = 1;
-    break;
-
-  case 1: // Top (line 0)
-    raw_prefix_arg = false;
-    set_raw_prefix_arg(false);
-    arg = 0;
-    set_prefix_arg(0);
-    recenter();
-    recenter_positions = 2;
-    break;
-
-  case 2: // Bottom (last visible line)
-    raw_prefix_arg = false;
-    set_raw_prefix_arg(false);
-    arg = -1;
-    set_prefix_arg(-1);
-    recenter();
-    recenter_positions = 0; // Cycle back to middle
-    break;
-  }
-
-  // Restore arg state
-  arg = saved_arg;
-  if (saved_prefix_set)
-    set_prefix_arg(arg);
-  else
+  case 0: // Middle
     clear_prefix_arg();
-  raw_prefix_arg = saved_raw_prefix;
-  set_raw_prefix_arg(raw_prefix_arg);
-  argument_manually_set = saved_manually_set;
-}
-
-static size_t scroll_cursor_visual_line(Buffer *buffer, size_t point,
-                                        Font *font, float max_x) {
-  TRACE_SCOPE(TRACE_SCROLL_CURSOR_SCAN);
-  size_t visual_line = 0;
-  float x = 0.0f;
-  rope_iter_t iter;
-  rope_iter_init(&iter, buffer->rope, 0);
-  uint32_t ch;
-  size_t i = 0;
-  while (i < point && rope_iter_next_char(&iter, &ch)) {
-    if (ch == '\n') {
-      visual_line++;
-      x = 0.0f;
-    } else {
-      float char_width = character_width(font, ch);
-      if (x + char_width > max_x) {
-        visual_line++;
-        x = 0.0f;
-      }
-      Character *char_info = font_get_character(font, ch);
-      if (char_info)
-        x += char_info->ax;
-    }
-    i++;
+    break;
+  case 1: // Top
+    set_prefix_arg(0);
+    break;
+  case 2: // Bottom
+    set_prefix_arg(-1);
+    break;
   }
-  rope_iter_destroy(&iter);
-  return visual_line;
+  recenter();
+  recenter_positions = (recenter_positions + 1) % 3;
+  prefix_arg_set(saved);
 }
 
-static size_t scroll_total_visual_lines(Buffer *buffer, Font *font,
-                                        float max_x) {
-  TRACE_SCOPE(TRACE_SCROLL_TOTAL_SCAN);
-  size_t total_lines = 0;
-  float x = 0.0f;
-  rope_iter_t iter;
-  rope_iter_init(&iter, buffer->rope, 0);
-  uint32_t ch;
-  while (rope_iter_next_char(&iter, &ch)) {
-    if (ch == '\n') {
-      total_lines++;
-      x = 0.0f;
-    } else {
-      float char_width = character_width(font, ch);
-      if (x + char_width > max_x) {
-        total_lines++;
-        x = 0.0f;
-      }
-      Character *char_info = font_get_character(font, ch);
-      if (char_info)
-        x += char_info->ax;
-    }
-  }
-  rope_iter_destroy(&iter);
-  return total_lines;
+/* The character position LINES logical lines away from POSITION. */
+static size_t position_lines_away(Buffer *buffer, size_t position,
+                                  ptrdiff_t lines) {
+  size_t line = line_index_at_pos(buffer, position);
+  if (lines < 0 && line < (size_t)-lines)
+    return 0;
+  size_t target = line + (size_t)lines;
+  return target >= buffer_line_count(buffer)
+             ? rope_char_length(buffer->rope)
+             : line_start_for_line(buffer, target);
 }
 
-static bool scroll_cached_visual_metrics(Buffer *buffer, Font *font,
-                                         float max_x, size_t point,
-                                         size_t *cursor_line,
-                                         size_t *total_lines) {
-  TRACE_SCOPE(TRACE_SCROLL_INDEX);
-  wrap_cache_ensure(buffer, max_x, max_x);
-  WrapCache *cache = &buffer->wrap_cache;
-  if (!cache->valid || cache->cached_window_width != max_x ||
-      cache->cached_font != font)
-    return false;
-
-  if (cursor_line)
-    *cursor_line = wrap_cache_visual_line_at(buffer, point);
-  if (total_lines)
-    *total_lines = buffer_line_count(buffer) - 1 + cache->count;
-  return true;
-}
-
-/* int next_screen_context_lines = 2;  // Lines of overlap when scrolling full
- * screen */
-
-void scroll_up_command() {
-  TRACE_SCOPE(TRACE_SCROLL_COMMAND);
-  if (is_minibuffer_window(selected_frame->wm.selected))
-    return;
-
-  Face *default_face = get_face(FACE_DEFAULT);
-  Font *font;
-  {
-    TRACE_SCOPE(TRACE_SCROLL_FONT);
-    font = get_buffer_face_font(current_buffer, default_face);
-  }
-  Font *modeline_font = get_face_font(default_face);
+/* Scroll the selected window LINES screen lines, down the buffer if positive.
+ * Point stays unless it would leave the window.  As in Emacs, the last line
+ * can come up to the top, and trying to go further only says so, or moves
+ * point there first if `scroll-error-top-bottom' is set: by as many lines if
+ * EXPLICIT, else all the way. */
+static void scroll_window_lines(ptrdiff_t lines, bool explicit, Font *font,
+                                float usable_height) {
+  Window *window = selected_frame->wm.selected;
+  Buffer *buffer = current_buffer;
   float line_height = font->ascent + font->descent;
-  float modeline_height;
-  {
-    TRACE_SCOPE(TRACE_SCROLL_MODELINE);
-    modeline_height = window_modeline_height(
-        selected_frame->wm.selected,
-        modeline_font ? modeline_font->ascent + modeline_font->descent : 0.0f);
+  bool truncate = buffer_truncates_lines(buffer);
+  if (!truncate) {
+    float width = window->width - (selected_frame->left_fringe_width +
+                                   selected_frame->right_fringe_width);
+    TRACE_SCOPE(TRACE_SCROLL_INDEX);
+    wrap_cache_ensure(buffer, width, width);
   }
-  float usable_height = selected_frame->wm.selected->height - modeline_height;
-  float visible_lines = usable_height / line_height;
+  size_t point = window->point;
+  size_t point_line = truncate ? line_index_at_pos(buffer, point)
+                               : wrap_cache_visual_line_at(buffer, point);
+  size_t last_line = buffer_line_count(buffer) - 1 +
+                     (truncate ? 0 : buffer->wrap_cache.count);
+  float furthest = last_line * line_height;
+  float scroll = window->scrolly + lines * line_height;
 
-  int arg = get_prefix_arg();
-  bool raw_prefix_arg = get_raw_prefix_arg();
-  bool manually_set = argument_manually_set;
-
-  int lines_to_scroll;
-
-  if (!manually_set && !raw_prefix_arg) {
-    // No argument: scroll nearly full screen (leave context lines)
-    {
-      TRACE_SCOPE(TRACE_SCROLL_CONFIG);
-      lines_to_scroll = (int)(visible_lines -
-                              lisp_get_size_t("next-screen-context-lines", 2));
-    }
-    if (lines_to_scroll < 1)
-      lines_to_scroll = 1;
-  } else if (raw_prefix_arg && arg < 0) {
-    // C-u - prefix: scroll down by nearly full screen
-    scroll_down_command();
+  if (lines > 0 ? scroll > furthest : window->scrolly <= 0.0f) {
+    size_t end = lines > 0 ? rope_char_length(buffer->rope) : 0;
+    if (point != end && lisp_get_bool("scroll-error-top-bottom", false))
+      set_point(explicit ? position_lines_away(buffer, point, lines) : end);
+    else
+      message(lines > 0 ? "End of buffer" : "Beginning of buffer");
     return;
-  } else if (arg < 0) {
-    // Negative ARG: scroll down
-    set_prefix_arg(-arg);
-    scroll_down_command();
-    set_prefix_arg(arg); // Restore
+  }
+
+  scroll = fmaxf(0.0f, scroll);
+  window->scrolly = scroll;
+  float point_y = point_line * line_height - scroll;
+  size_t line;
+  if (lines > 0 && point_y < 0.0f)
+    line = (size_t)(scroll / line_height);
+  else if (lines < 0 && point_y >= usable_height)
+    line = (size_t)((scroll + usable_height - line_height) / line_height);
+  else
     return;
-  } else {
-    // Explicit positive ARG: scroll that many lines
-    lines_to_scroll = arg;
-  }
-
-  float max_x =
-      selected_frame->wm.selected->width -
-      (selected_frame->left_fringe_width + selected_frame->right_fringe_width);
-  size_t cursor_line = 0;
-  size_t total_lines = 0;
-  if (!scroll_cached_visual_metrics(current_buffer, font, max_x,
-                                    selected_frame->wm.selected->point,
-                                    &cursor_line, &total_lines)) {
-    cursor_line = scroll_cursor_visual_line(
-        current_buffer, selected_frame->wm.selected->point, font, max_x);
-    total_lines = scroll_total_visual_lines(current_buffer, font, max_x);
-  }
-  rope_iter_t iter;
-  uint32_t ch;
-  float x = 0.0f;
-
-  float cursor_y = cursor_line * line_height;
-  float max_scroll = total_lines * line_height - usable_height;
-  if (max_scroll < 0)
-    max_scroll = 0;
-
-  // Try to scroll
-  float new_scroll =
-      selected_frame->wm.selected->scrolly + (lines_to_scroll * line_height);
-
-  // A negative argument must not produce a negative scroll offset; the
-  // upward path already clamps at 0, so mirror that here.
-  if (new_scroll < 0.0f)
-    new_scroll = 0.0f;
-
-  // Check if we can scroll
-  if (new_scroll > max_scroll) {
-    // Can't scroll further
-    // Check if we're already at end of buffer
-    if (selected_frame->wm.selected->point >=
-        rope_char_length(current_buffer->rope)) {
-      message("End of buffer");
-      return;
-    }
-
-    // Move point instead
-    if (manually_set) {
-      // Move by ARG lines
-      size_t new_point = selected_frame->wm.selected->point;
-      rope_iter_t move_iter;
-      rope_iter_init(&move_iter, current_buffer->rope, new_point);
-
-      int lines_moved = 0;
-      while (lines_moved < lines_to_scroll &&
-             rope_iter_next_char(&move_iter, &ch)) {
-        if (ch == '\n') {
-          lines_moved++;
-          if (lines_moved == lines_to_scroll) {
-            new_point = move_iter.char_pos;
-            break;
-          }
-        }
-        new_point = move_iter.char_pos;
-      }
-      rope_iter_destroy(&move_iter);
-
-      set_point(new_point);
-    } else {
-      // Move to end of buffer
-      set_point(rope_char_length(current_buffer->rope));
-    }
-
-    // Clamp scroll to max
-    selected_frame->wm.selected->scrolly = max_scroll;
-  } else {
-    // Can scroll normally
-    selected_frame->wm.selected->scrolly = new_scroll;
-
-    // Check if cursor is now off-screen (above the visible area)
-    float cursor_relative_y = cursor_y - selected_frame->wm.selected->scrolly;
-
-    if (cursor_relative_y < 0) {
-      // Cursor scrolled off top, move it to top of window
-      size_t top_line =
-          (size_t)(selected_frame->wm.selected->scrolly / line_height);
-
-      // Find character position for that line
-      size_t pos;
-      if (scroll_cached_visual_metrics(current_buffer, font, max_x,
-                                       selected_frame->wm.selected->point, NULL,
-                                       NULL)) {
-        pos = wrap_cache_line_start_at(current_buffer, top_line);
-      } else {
-        rope_iter_init(&iter, current_buffer->rope, 0);
-        size_t current_line = 0;
-        pos = 0;
-        x = 0;
-
-        while (rope_iter_next_char(&iter, &ch)) {
-          if (current_line == top_line) {
-            break;
-          }
-
-          if (ch == '\n') {
-            current_line++;
-            x = 0;
-          } else {
-            float char_width = character_width(font, ch);
-            if (x + char_width > max_x) {
-              current_line++;
-              x = 0;
-            }
-
-            Character *char_info = font_get_character(font, ch);
-            if (char_info) {
-              x += char_info->ax;
-            }
-          }
-          pos = iter.char_pos;
-        }
-        rope_iter_destroy(&iter);
-      }
-
-      set_point(pos);
-    }
-  }
+  set_point(truncate ? line_start_for_line(buffer, line)
+                     : wrap_cache_line_start_at(buffer, line));
 }
 
-void scroll_down_command() {
+/* DIRECTION is 1 to go down the buffer and -1 to go up. */
+static void scroll_command(int direction) {
   TRACE_SCOPE(TRACE_SCROLL_COMMAND);
-  if (is_minibuffer_window(selected_frame->wm.selected))
+  Window *window = selected_frame->wm.selected;
+  if (is_minibuffer_window(window))
     return;
-
   Face *default_face = get_face(FACE_DEFAULT);
-  Font *font;
-  {
-    TRACE_SCOPE(TRACE_SCROLL_FONT);
-    font = get_buffer_face_font(current_buffer, default_face);
-  }
+  Font *font = get_buffer_face_font(current_buffer, default_face);
+  if (!font)
+    return;
   Font *modeline_font = get_face_font(default_face);
-  float line_height = font->ascent + font->descent;
-  float modeline_height;
-  {
-    TRACE_SCOPE(TRACE_SCROLL_MODELINE);
-    modeline_height = window_modeline_height(
-        selected_frame->wm.selected,
-        modeline_font ? modeline_font->ascent + modeline_font->descent : 0.0f);
+  float usable_height =
+      window->height -
+      window_modeline_height(
+          window, modeline_font ? modeline_font->ascent + modeline_font->descent
+                                : 0.0f);
+
+  /* The argument is a number of lines; none, or `-' alone, is a screenful. */
+  PrefixArg argument = prefix_arg();
+  ptrdiff_t lines = get_prefix_arg();
+  bool screenful = argument.kind == PREFIX_NONE || argument.kind == PREFIX_MINUS;
+  if (screenful) {
+    ptrdiff_t screen =
+        (ptrdiff_t)(usable_height / (font->ascent + font->descent)) -
+        (ptrdiff_t)lisp_get_size_t("next-screen-context-lines", 2);
+    lines *= screen > 1 ? screen : 1;
   }
-  float usable_height = selected_frame->wm.selected->height - modeline_height;
-  float visible_lines = usable_height / line_height;
-
-  int arg = get_prefix_arg();
-  bool raw_prefix_arg = get_raw_prefix_arg();
-  bool manually_set = argument_manually_set;
-
-  int lines_to_scroll;
-
-  if (!manually_set && !raw_prefix_arg) {
-    // No argument: scroll nearly full screen (leave context lines)
-    {
-      TRACE_SCOPE(TRACE_SCROLL_CONFIG);
-      lines_to_scroll = (int)(visible_lines -
-                              lisp_get_size_t("next-screen-context-lines", 2));
-    }
-    if (lines_to_scroll < 1)
-      lines_to_scroll = 1;
-  } else if (raw_prefix_arg && arg < 0) {
-    // C-u - prefix: scroll up by nearly full screen
-    scroll_up_command();
-    return;
-  } else if (arg < 0) {
-    // Negative ARG: scroll up
-    set_prefix_arg(-arg);
-    scroll_up_command();
-    set_prefix_arg(arg); // Restore
-    return;
-  } else {
-    // Explicit positive ARG: scroll that many lines
-    lines_to_scroll = arg;
-  }
-
-  float max_x =
-      selected_frame->wm.selected->width -
-      (selected_frame->left_fringe_width + selected_frame->right_fringe_width);
-  size_t cursor_line = 0;
-  if (!scroll_cached_visual_metrics(current_buffer, font, max_x,
-                                    selected_frame->wm.selected->point,
-                                    &cursor_line, NULL))
-    cursor_line = scroll_cursor_visual_line(
-        current_buffer, selected_frame->wm.selected->point, font, max_x);
-  rope_iter_t iter;
-  uint32_t ch;
-  float x = 0.0f;
-
-  float cursor_y = cursor_line * line_height;
-
-  // Try to scroll
-  float new_scroll =
-      selected_frame->wm.selected->scrolly - (lines_to_scroll * line_height);
-
-  // Check if we can scroll
-  if (new_scroll < 0) {
-    // Can't scroll further
-    // Check if we're already at beginning of buffer
-    if (selected_frame->wm.selected->point == 0) {
-      message("Beginning of buffer");
-      return;
-    }
-
-    // Move point instead
-    if (manually_set) {
-      // Move by ARG lines backward
-      size_t new_point = selected_frame->wm.selected->point;
-      rope_iter_t move_iter;
-      rope_iter_init(&move_iter, current_buffer->rope, new_point);
-
-      int lines_moved = 0;
-      while (lines_moved < lines_to_scroll &&
-             rope_iter_prev_char(&move_iter, &ch)) {
-        if (ch == '\n') {
-          lines_moved++;
-          if (lines_moved == lines_to_scroll) {
-            new_point = move_iter.char_pos;
-            break;
-          }
-        }
-        new_point = move_iter.char_pos;
-      }
-      rope_iter_destroy(&move_iter);
-
-      set_point(new_point);
-    } else {
-      // Move to beginning of buffer
-      set_point(0);
-    }
-
-    // Clamp scroll to 0
-    selected_frame->wm.selected->scrolly = 0;
-  } else {
-    // Can scroll normally
-    selected_frame->wm.selected->scrolly = new_scroll;
-
-    // Check if cursor is now off-screen (below the visible area)
-    float cursor_relative_y = cursor_y - selected_frame->wm.selected->scrolly;
-
-    if (cursor_relative_y >= usable_height) {
-      // Cursor scrolled off bottom, move it to bottom of window
-      size_t bottom_line = (size_t)((selected_frame->wm.selected->scrolly +
-                                     usable_height - line_height) /
-                                    line_height);
-
-      // Find character position for that line
-      rope_iter_init(&iter, current_buffer->rope, 0);
-      size_t current_line = 0;
-      size_t pos = 0;
-      x = 0;
-
-      while (rope_iter_next_char(&iter, &ch)) {
-        if (current_line == bottom_line) {
-          break;
-        }
-
-        if (ch == '\n') {
-          current_line++;
-          x = 0;
-        } else {
-          float char_width = character_width(font, ch);
-          if (x + char_width > max_x) {
-            current_line++;
-            x = 0;
-          }
-
-          Character *char_info = font_get_character(font, ch);
-          if (char_info) {
-            x += char_info->ax;
-          }
-        }
-        pos = iter.char_pos;
-      }
-      rope_iter_destroy(&iter);
-
-      set_point(pos);
-    }
-  }
+  if (lines)
+    scroll_window_lines(direction * lines, !screenful, font, usable_height);
 }
+
+void scroll_up_command() { scroll_command(1); }
+void scroll_down_command() { scroll_command(-1); }
 
 void scroll_other_window() {
   Window *original = selected_frame->wm.selected;
@@ -2314,11 +2023,10 @@ void move_to_window_line() {
   float visible_lines = usable_height / line_height;
 
   int arg = get_prefix_arg();
-  bool raw_prefix_arg = get_raw_prefix_arg();
 
   float target_line_float;
 
-  if (!argument_manually_set && !raw_prefix_arg) {
+  if (!prefix_arg_is_set()) {
     // No argument: center of window
     target_line_float = visible_lines / 2.0f;
   } else {
@@ -2397,7 +2105,7 @@ void move_to_window_line_top_bottom() {
 
   // If argument was manually set, just call move_to_window_line with that
   // argument
-  if (argument_manually_set) {
+  if (prefix_arg_is_set()) {
     move_to_window_line();
     return;
   }
@@ -2410,40 +2118,21 @@ void move_to_window_line_top_bottom() {
     last_window = selected_frame->wm.selected;
   }
 
-  // Save current arg state
-  bool saved_prefix_set = prefix_arg_is_set();
-  int saved_arg = get_prefix_arg();
-  bool saved_manually_set = argument_manually_set;
-
-  // Set appropriate arg for move_to_window_line based on cycle state
+  PrefixArg saved = prefix_arg();
   switch (recenter_positions) {
   case 0: // Middle
-    argument_manually_set = false;
-    move_to_window_line();
-    recenter_positions = 1;
+    clear_prefix_arg();
     break;
-
   case 1: // Top
     set_prefix_arg(0);
-    argument_manually_set = true;
-    move_to_window_line();
-    recenter_positions = 2;
     break;
-
-  case 2: // Bottom (last visible line)
+  case 2: // Bottom
     set_prefix_arg(-1);
-    argument_manually_set = true;
-    move_to_window_line();
-    recenter_positions = 0; // Cycle back to middle
     break;
   }
-
-  // Restore arg state
-  if (saved_prefix_set)
-    set_prefix_arg(saved_arg);
-  else
-    clear_prefix_arg();
-  argument_manually_set = saved_manually_set;
+  move_to_window_line();
+  recenter_positions = (recenter_positions + 1) % 3;
+  prefix_arg_set(saved);
 }
 
 // Find which window contains the given screen coordinates

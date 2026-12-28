@@ -2,7 +2,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-source="$root/../obsidian/vulkan_setup.c"
+source="$root/../obsidian/src/graphics/vulkan_setup.c"
 
 if ! grep -q '^#ifndef ENABLE_VALIDATION_LAYERS$' "$source" ||
    ! grep -q '^#define ENABLE_VALIDATION_LAYERS 0$' "$source"; then

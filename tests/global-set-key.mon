@@ -1,0 +1,29 @@
+;; Key bindings written the way an Emacs init file writes them.
+
+(define (check name actual expected) (if (equal? actual expected) #t (error (format "%s: got %S, expected %S" name actual expected))))
+
+(defun set-key-probe () (interactive) (insert "probe"))
+
+(global-set-key (kbd "C-c w") 'set-key-probe)
+(check "global" (list (key-binding (kbd "C-c w")) (lookup-key global-map "C-c w")) '(set-key-probe set-key-probe))
+
+(define-key global-map (kbd "C-c v") #'set-key-probe)
+(check "define-key on the global map" (key-binding "C-c v") 'set-key-probe)
+
+(local-set-key (kbd "C-c l") 'set-key-probe)
+(check "local" (list (key-binding "C-c l") (lookup-key global-map "C-c l") (lookup-key (current-local-map) "C-c l")) '(set-key-probe nil set-key-probe))
+(local-unset-key "C-c l")
+(check "local-unset" (key-binding "C-c l") nil)
+
+(global-set-key (kbd "C-c w") nil)
+(global-unset-key (kbd "C-c v"))
+(check "unset" (list (key-binding "C-c w") (key-binding "C-c v")) '(nil nil))
+
+(global-set-key (kbd "C-c a") (lambda () (interactive) (insert "x")))
+(check "lambda" (procedure? (key-binding "C-c a")) #t)
+
+(check "built in" (list (key-binding "C-f") (key-binding "C-x C-f")) '(forward-char find-file))
+
+(check "undefined command" (condition-case problem (progn (global-set-key (kbd "C-c z") 'no-such-command) 'bound) (error 'refused)) 'refused)
+
+(display "ok: global-set-key, local-set-key, define-key and key-binding work as in Emacs\n")

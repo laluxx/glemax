@@ -8,15 +8,18 @@ MONADC_LIB = $(MONADC_ROOT)/build/lib
 MONADC_ARTIFACTS = $(MONADC_DEP_OBJECT) $(MONADC_LIB)/libmonad-compiler.a \
                   $(MONADC_LIB)/libmonad-embed.a $(MONADC_LIB)/libmonad-live.a \
                   $(MONADC_LIB)/libmonad.a
-MONADC_DEP_OBJECT ?= $(MONADC_ROOT)/build/obj/debug/compiler/src/dep.o
+# The live evaluator type-checks and lowers every library form, so the editor
+# links the optimized SDK.  A debug SDK makes a cold start several times slower.
+MONADC_MODE ?= perf
+MONADC_DEP_OBJECT ?= $(MONADC_ROOT)/build/obj/$(MONADC_MODE)/compiler/src/dep.o
 MONADC_PRIVATE_CFLAGS = -iquote $(MONADC_ROOT)/src -iquote $(MONADC_ROOT)/src/tooling
 MONADC_LLVM_FLAGS = $(shell llvm-config --ldflags --libs core orcjit native passes --system-libs 2>/dev/null)
 # $(SRC_DIR)/monad_host.c is compiled into the editor, so every link needs the Monad
 # runtime — the same recipe the test-monad-host target uses.
-MONADC_LINK = $(MONADC_DEP_OBJECT) \
-              $(MONADC_LIB)/libmonad-compiler.a $(MONADC_LIB)/libmonad-embed.a \
-              $(MONADC_LIB)/libmonad-live.a $(MONADC_LIB)/libmonad.a \
-              -pthread -lreadline -lgmp -lclang $(MONADC_LLVM_FLAGS)
+MONADC_ARCHIVES = $(MONADC_DEP_OBJECT) \
+                  $(MONADC_LIB)/libmonad-compiler.a $(MONADC_LIB)/libmonad-embed.a \
+                  $(MONADC_LIB)/libmonad-live.a $(MONADC_LIB)/libmonad.a
+MONADC_SYSTEM_LIBS = -pthread -lreadline -lgmp -lclang $(MONADC_LLVM_FLAGS)
 SRC_DIR := src
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
@@ -35,9 +38,10 @@ CFLAGS = -Wall -Wextra -std=c23 -g -Ofast -D_DEFAULT_SOURCE \
 ENGINE_DIR ?= ../obsidian
 ENGINE_LIB = $(ENGINE_DIR)/libobsidian.so
 LDFLAGS = -L$(abspath $(ENGINE_DIR)) -Wl,-rpath,$(abspath $(ENGINE_DIR)) \
+          $(MONADC_ARCHIVES) \
           -lobsidian -lX11 -lm -lfontconfig -ltree-sitter \
-          $(shell pkg-config --libs freetype2) $(FAST_LD) -rdynamic \
-          $(MONADC_LINK)
+          $(shell pkg-config --libs freetype2) -lz $(FAST_LD) -rdynamic -Wl,--build-id \
+          $(MONADC_SYSTEM_LIBS)
 
 ASAN_FLAGS = -fsanitize=address,undefined -fno-omit-frame-pointer
 
@@ -52,12 +56,22 @@ OBJS       = $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(NAMES)))
 ASAN_OBJS  = $(addprefix $(OBJ_DIR)/asan/,$(addsuffix .o,$(NAMES)))
 DEPS       = $(OBJS:.o=.d) $(ASAN_OBJS:.o=.d)
 
-all: $(TARGET)
+# The startup image holds the compiled Lisp libraries and init file, so a
+# session starts without compiling them.  An outdated image is only slower.
+IMAGE      = $(TARGET).img
+IMAGE_LISP = $(wildcard lisp/*.mon lisp/progmodes/*.mon init.mon)
+
+all: $(TARGET) $(IMAGE)
+image: $(IMAGE)
+$(IMAGE): $(TARGET) $(IMAGE_LISP)
+	./$(TARGET) --dump-image=$@
 asan: $(ASAN_TARGET)
 
 # Differential test suite: runs each case under both glemax and GNU Emacs
 # and diffs the results.  Requires emacs on PATH; override with EMACS_BIN.
-test: $(TARGET)
+test: $(TARGET) $(IMAGE)
+	@sh tests/monad-core-fallback.sh
+	@$(MAKE) test-monad-jit-cache
 	@$(MAKE) -C $(ENGINE_DIR) test-renderer2d-capacity
 	@$(MAKE) test-render-scheduler test-render-plan test-wrap-index test-rope-edit test-trace-json test-profile-startup test-profiler-native test-render-runner test-embed-abi-header test-face-data-fastpath test-architecture-contracts
 	@$(MAKE) test-modeline-drag
@@ -110,6 +124,8 @@ test-gui: $(TARGET)
 	@sh tests/gui-treesit-delete.sh
 	@sh tests/backtrace-selection.sh
 	@sh tests/mouse-wheel-scroll.sh
+	@sh tests/mode-line-mouse.sh
+	@sh tests/image-startup.sh
 	@sh tests/mouse-drag-profile.sh
 	@sh tests/marginalia-ui.sh
 	@sh tests/marginalia-function-ui.sh
@@ -152,7 +168,7 @@ test-ert: $(TARGET)
 test-ert-native:
 	@tests/ert/run-native.sh
 
-.PHONY: all asan clean test test-gui test-ert test-ert-native test-monad-host test-monad-editor test-monad-image test-render-scheduler test-render-plan test-wrap-index test-rope-edit test-trace-json test-render-runner test-embed-abi-header test-architecture-contracts bench-render test-profiler-api
+.PHONY: all image asan clean test test-gui test-ert test-ert-native test-monad-host test-monad-editor test-monad-image test-monad-jit-cache test-render-scheduler test-render-plan test-wrap-index test-rope-edit test-trace-json test-render-runner test-embed-abi-header test-architecture-contracts bench-render test-profiler-api
 
 test-face-data-fastpath:
 	@mkdir -p $(BUILD_DIR)/tests
@@ -204,6 +220,13 @@ test-trace-json:
 
 test-profile-startup: $(TARGET)
 	@sh tests/profile-startup.sh
+
+.PHONY: test-monad-core-fallback
+test-monad-core-fallback: $(TARGET)
+	@sh tests/monad-core-fallback.sh
+
+test-monad-jit-cache:
+	@MONAD_BIN="$(abspath $(MONADC_ROOT)/build/bin/monad)" sh tests/monad-jit-cache.sh
 
 test-profiler-native: $(TARGET)
 	@$(GLEMAX_BIN) --batch --load tests/profiler-native.mon
@@ -279,6 +302,13 @@ test-monad-source: $(TARGET)
 	@"$(GLEMAX_BIN)" --batch --load tests/which-key-mode-interactive.mon | grep -F 'ok: which-key-mode toggles interactively without arity errors'
 	@"$(GLEMAX_BIN)" --batch --load tests/command-apropos.mon | grep -F 'ok: command apropos lists only actionable command results'
 	@"$(GLEMAX_BIN)" --batch --load tests/text-scale-dispatch.mon | grep -F 'ok: text-scale commands receive interactive arguments'
+	@"$(GLEMAX_BIN)" --batch --load tests/interactive-spec.mon | grep -F 'ok: interactive declarations'
+	@"$(GLEMAX_BIN)" --batch --load tests/anonymous-commands.mon | grep -F 'ok: anonymous commands and newline'
+	@"$(GLEMAX_BIN)" --batch --load tests/prefix-argument.mon | grep -F 'ok: prefix arguments'
+	@"$(GLEMAX_BIN)" --batch --load tests/global-set-key.mon | grep -F 'ok: global-set-key'
+	@"$(GLEMAX_BIN)" --batch --load tests/temp-buffers.mon | grep -F 'ok: temporary buffers'
+	@"$(GLEMAX_BIN)" --batch --load tests/wrap-cache-edits.mon | grep -F 'ok: wrapped lines after edits'
+	@"$(GLEMAX_BIN)" --batch --load tests/treesit-delimiter-edits.mon | grep -F 'ok: delimiter faces after edits'
 	@"$(GLEMAX_BIN)" --batch --load tests/describe-mode.mon | grep -F 'ok: describe-mode displays buffer-specific major/minor docs'
 	@"$(GLEMAX_BIN)" --batch --load tests/describe-keymap.mon | grep -F 'ok: describe-keymap reports map bindings and documentation'
 	@"$(GLEMAX_BIN)" --batch --load tests/help-report-mode.mon | grep -F 'ok: Help reports share Helpful mode and heading navigation'
@@ -377,9 +407,14 @@ test-monad-editor:
 		-I$(MONADC_INCLUDE) -iquote $(MONADC_ROOT)/src \
 		-iquote $(MONADC_ROOT)/src/tooling -Isrc \
 		-I$(ENGINE_DIR) -I$(ENGINE_DIR)/editor -I$(ENGINE_DIR)/vendor \
+		-I$(ENGINE_DIR)/src/app -I$(ENGINE_DIR)/src/assets \
+		-I$(ENGINE_DIR)/src/audio -I$(ENGINE_DIR)/src/core \
+		-I$(ENGINE_DIR)/src/editor -I$(ENGINE_DIR)/src/graphics \
+		-I$(ENGINE_DIR)/src/monad -I$(ENGINE_DIR)/src/physics \
+		-I$(ENGINE_DIR)/src/platform -I$(ENGINE_DIR)/src/scene \
 		$(shell pkg-config --cflags freetype2) \
 		tests/monad-editor.c tests/monad-editor-stubs.c $(SRC_DIR)/monad_editor.c \
-		$(SRC_DIR)/lispcore.c $(SRC_DIR)/lisp_compat.c $(SRC_DIR)/monad_eval.c $(SRC_DIR)/monad_host.c $(SRC_DIR)/monad_image.c \
+		$(SRC_DIR)/lispcore.c $(SRC_DIR)/lisp_compat.c $(SRC_DIR)/monad_eval.c $(SRC_DIR)/monad_host.c $(SRC_DIR)/monad_image.c $(SRC_DIR)/interpret.c \
 		$(MONADC_DEP_OBJECT) \
 		$(MONADC_LIB)/libmonad-compiler.a $(MONADC_LIB)/libmonad-embed.a \
 		$(MONADC_LIB)/libmonad-live.a $(MONADC_LIB)/libmonad.a \
@@ -389,13 +424,18 @@ test-monad-editor:
 
 test-monad-image:
 	@mkdir -p $(BUILD_DIR)/tests
-	$(CC) -std=c23 -Wall -Wextra -Werror -g -rdynamic \
+	$(CC) -D_DEFAULT_SOURCE -std=c23 -Wall -Wextra -Werror -g -rdynamic \
 		-I$(MONADC_INCLUDE) -I$(ENGINE_DIR) -I$(ENGINE_DIR)/editor \
-		-I$(ENGINE_DIR)/vendor \
+		-I$(ENGINE_DIR)/vendor -I$(ENGINE_DIR)/src/app \
+		-I$(ENGINE_DIR)/src/assets -I$(ENGINE_DIR)/src/audio \
+		-I$(ENGINE_DIR)/src/core -I$(ENGINE_DIR)/src/editor \
+		-I$(ENGINE_DIR)/src/graphics -I$(ENGINE_DIR)/src/monad \
+		-I$(ENGINE_DIR)/src/physics -I$(ENGINE_DIR)/src/platform \
+		-I$(ENGINE_DIR)/src/scene \
 		$(shell pkg-config --cflags freetype2) \
 		-iquote $(MONADC_ROOT)/src -iquote $(MONADC_ROOT)/src/tooling -Isrc \
 		tests/monad-image.c tests/monad-editor-stubs.c \
-		$(SRC_DIR)/lispcore.c $(SRC_DIR)/lisp_compat.c $(SRC_DIR)/monad_eval.c $(SRC_DIR)/monad_host.c $(SRC_DIR)/monad_image.c \
+		$(SRC_DIR)/lispcore.c $(SRC_DIR)/lisp_compat.c $(SRC_DIR)/monad_eval.c $(SRC_DIR)/monad_host.c $(SRC_DIR)/monad_image.c $(SRC_DIR)/interpret.c \
 		$(MONADC_DEP_OBJECT) \
 		$(MONADC_LIB)/libmonad-compiler.a $(MONADC_LIB)/libmonad-embed.a \
 		$(MONADC_LIB)/libmonad-live.a $(MONADC_LIB)/libmonad.a \
@@ -407,6 +447,9 @@ test-monad-image:
 
 $(TARGET): $(OBJS) $(ENGINE_LIB) $(MONADC_ARTIFACTS)
 	$(CC) $(OBJS) -o $@ $(LDFLAGS)
+
+$(MONADC_ARTIFACTS):
+	cd $(MONADC_ROOT) && ./make $(MONADC_MODE)
 
 $(ENGINE_LIB):
 	$(MAKE) -C $(ENGINE_DIR) libobsidian.so
@@ -429,7 +472,7 @@ $(OBJ_DIR)/asan/%.o: $(SRC_DIR)/%.c
 	$(CC) $(CFLAGS) $(ASAN_FLAGS) -c $< -o $@
 
 clean:
-	rm -rf $(BUILD_DIR) $(TARGET) $(ASAN_TARGET)
+	rm -rf $(BUILD_DIR) $(TARGET) $(ASAN_TARGET) $(IMAGE)
 	find . -path ./.git -prune -o -type d \( -name __pycache__ -o -name .pytest_cache \) -prune -exec rm -rf {} +
 
 -include $(DEPS)

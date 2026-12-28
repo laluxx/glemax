@@ -1,9 +1,12 @@
 (primitive-load "init.mon")
 
 (define (profiler-native-test-work)
-  (let ([i 0])
+  ;; Each step depends on the last, so the loop cannot be computed in advance.
+  (let ([i 0] [x 1])
     (while (< i 50000000)
-      (set! i (+ i 1)))))
+      (set! x (% (+ (* x 1103515245) 12345) 2147483648))
+      (set! i (+ i 1)))
+    x))
 
 (define (profiler-native-test-allocate)
   (list 1 2 3 4 5 6 7 8 9 10))

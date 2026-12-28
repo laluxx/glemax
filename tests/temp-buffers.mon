@@ -1,0 +1,14 @@
+;; with-temp-buffer, save-match-data, concat and function, as in Emacs Lisp.
+(define (check name actual expected) (if (equal? actual expected) #t (error (format "%s: got %S, expected %S" name actual expected))))
+
+(defun buffer-count () (length (buffer-list)))
+(setq buffers-before (buffer-count))
+(check "with-temp-buffer" (with-temp-buffer (insert "abc") (goto-char (point-min)) (insert "x") (buffer-string)) "xabc")
+(check "error inside" (condition-case problem (with-temp-buffer (error "oops")) (error 'caught)) 'caught)
+(check "none left" (buffer-count) buffers-before)
+(string-match "b" "ab")
+(save-match-data (string-match "d" "abcd"))
+(check "save-match-data" (match-beginning 0) 1)
+(check "concat" (list (concat) (concat "a" nil "b" "c") (concat '(97 233)) (mapcar (lambda (m) (concat "<" m ">")) '("a" "b"))) '("" "abc" "aé" ("<a>" "<b>")))
+(check "function" (mapcar (function upcase) '("a" "b")) '("A" "B"))
+(display "ok: temporary buffers and match data\n")

@@ -39,7 +39,7 @@
  (lambda (text)
    (unless (string-contains help-fns-mode-report text)
      (error (string-append "describe-mode omitted: " text))))
- (list "help-fns-fixture-mode (help-fns-fixture-mode)"
+ (list "Help Fixture (help-fns-fixture-mode)"
        "Fixture major mode documentation."
        "help-fns-fixture-minor-mode"
        "Fixture minor mode documentation."))

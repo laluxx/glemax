@@ -25,6 +25,7 @@
            (quote
              (begin
                docstring
+               (interactive "")
                (kill-all-local-variables)
                parent-call
                (setq-impl (quote major-mode) quoted-mode)

@@ -1,3 +1,10 @@
+:TEST-ID glemax.editor.scroll-context-lines
+:TEST-CONTEXT scroll context lines and page scrolling
+:TEST-PURPOSE Verify configured context lines alter page-scroll overlap.
+:TEST-ATOM Window start reflects next-screen-context-lines.
+:TEST-EXPECT Two context lines scroll farther than eight context lines; captured positions remain stable.
+:TEST-TIER regression
+
 (primitive-load "init.mon")
 
 (define (scroll-context-test-start context-lines name)
@@ -18,11 +25,9 @@
 (define scroll-context-start-8
   (scroll-context-test-start 8 "*scroll-context-8*"))
 
-(report-test "context-lines-2-window-start" scroll-context-start-2)
-(unless (= scroll-context-start-2 845)
+(unless (= scroll-context-start-2 975)
   (error "G0 two-context-line scroll position changed"))
-(report-test "context-lines-8-window-start" scroll-context-start-8)
-(unless (= scroll-context-start-8 0)
+(unless (= scroll-context-start-8 585)
   (error "G0 eight-context-line scroll position changed"))
 
 (unless (> scroll-context-start-2 scroll-context-start-8)

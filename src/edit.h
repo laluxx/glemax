@@ -48,7 +48,6 @@ void beginning_of_buffer();
 void end_of_buffer();
 void delete_blank_lines();
 void back_to_indentation();
-void delete_indentation();
 
 void set_mark_command(bool explicit_prefix);
 void set_mark(size_t pos);
@@ -63,7 +62,6 @@ void copy_region_as_kill();
 void kill_line();
 void kill_region_range(size_t start, size_t end);
 void kill_active_region();
-void yank();
 
 void duplicate_line();
 void duplicate_region();

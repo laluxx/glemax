@@ -1,0 +1,24 @@
+File: history-a.info, Node: Top, Next: (tests/fixtures/info-history-b.info) Target
+
+History origin node.
+Info text has a semicolon; searchable-marker remains visible.
+*Note Local child: Child.
+
+* Menu:
+
+* Visit target manual: (tests/fixtures/info-history-b.info) Target.
+* Local child: Child.
+
+File: history-a.info, Node: Child, Up: Top
+
+Local child node.
+
+File: history-a.info, Node: Function Index, Up: Top
+
+* unrelated function entry
+
+File: history-a.info, Node: Index, Up: Top
+
+* first needle entry
+* needle
+* second needle entry

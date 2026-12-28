@@ -147,6 +147,8 @@ void textprop_put(Buffer *buf, size_t start, size_t end, Lisp prop, Lisp value);
 // face already present on the range.  The renderer resolves face lists in
 // order, so the added face has precedence just like an Emacs overlay.
 void textprop_add_face(Buffer *buf, size_t start, size_t end, Lisp face);
+// The same with the lowest precedence: the faces already there win.
+void textprop_append_face(Buffer *buf, size_t start, size_t end, Lisp face);
 void textprop_remove_face(Buffer *buf, size_t start, size_t end, Lisp face);
 
 // Fast put: no overlap handling - for treesit bulk emit into a fresh range.
@@ -209,3 +211,6 @@ bool textprop_activate_button(Buffer *buffer, size_t position);
 
 /* Return true when the display override changed. */
 bool textprop_set_mouse_face(Buffer *buffer, size_t position, bool inside);
+
+/* The face that the value of a `face' property names, or -1. */
+int textprop_face_value_id(Lisp value);

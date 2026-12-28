@@ -1,5 +1,6 @@
 #pragma once
 #include "marker.h"
+#include "prefix_arg.h"
 #include "obsidian.h"
 #include "rope.h"
 #include "textprop.h"
@@ -63,6 +64,7 @@ typedef struct Buffer {
   rope_t *rope;
   Cursor cursor;
   size_t pt;
+  float last_scrollx, last_scrolly; // of the window that last showed it
   Region region;
   /* TextProp *props; */
   /* IntervalTree intervals; */
@@ -105,7 +107,6 @@ void use_local_map(KeyChordMap *local_map, Buffer *buf);
 KeyChordMap *current_local_map(Buffer *buf);
 KeyChordMap *current_global_map(void);
 
-extern bool argument_manually_set;
 
 Buffer *buffer_create(const char *name);
 void buffer_destroy(Buffer *buffer);
@@ -151,7 +152,11 @@ size_t buffer_line_count(Buffer *buf);
 size_t line_index_at_pos(Buffer *buf, size_t pos);
 size_t line_start_for_line(Buffer *buf, size_t line);
 
+void newline_cache_ensure(Buffer *buf);
 void wrap_cache_invalidate(Buffer *buf);
+/* Follow an edit that the newline cache already knows of. */
+void wrap_cache_apply_edit(Buffer *buf, size_t position, size_t deleted,
+                           size_t inserted);
 void wrap_cache_ensure(Buffer *buf, float window_width, float max_x);
 size_t wrap_cache_visual_line_at(Buffer *buf, size_t char_pos);
 size_t wrap_cache_line_start_at(Buffer *buf, size_t visual_line);
@@ -159,6 +164,14 @@ size_t wrap_cache_line_start_at(Buffer *buf, size_t visual_line);
 /// Buffer local variables
 
 void init_buffer_locals(void);
+/* Make Lisp variables show the current buffer's values.  Called whenever Lisp
+ * is about to run or to continue. */
+void buffer_locals_enter(void);
+/* The same, also for variables defined since. */
+void buffer_locals_refresh(void);
+/* Make them show their defaults. */
+void buffer_locals_unload(void);
+void buffer_locals_forget(const Buffer *buffer);
 bool is_automatically_buffer_local(Lisp symbol);
 void mark_automatically_buffer_local(Lisp symbol);
 void set_default(Lisp symbol, Lisp value);
@@ -180,19 +193,7 @@ void disable_minor_mode(Lisp mode_symbol, Buffer *buf);
 bool minor_mode_active_p(Lisp mode_symbol, Buffer *buf);
 
 /// ARG
-void universal_argument();
-void digit_argument();
-void negative_argument();
 
-int get_prefix_arg();
-bool prefix_arg_is_set();
-void set_prefix_arg(int value);
-void clear_prefix_arg();
-bool get_raw_prefix_arg();
-void set_raw_prefix_arg(bool value);
-void editor_prefix_arg_cache_update(Lisp symbol, Lisp value);
-void editor_reset_prefix_arg_profile(void);
-uint64_t editor_prefix_arg_fast_reads(void);
 
 extern Lisp last_command;
 extern Lisp last_command_event;
@@ -210,6 +211,7 @@ bool is_pair(uint32_t left, uint32_t right);
 
 /// Lisp
 Lisp lisp_goto_char(Lisp pos);
+Lisp lisp_set_buffer(Lisp buffer_or_name);
 
 /// Draw
 
@@ -217,6 +219,9 @@ void init_draw_cache(void);
 void refresh_draw_config(void);
 void profile_draw_config_hotpath(void);
 
+/* The characters of BUFFER that WIN shows, wholly or in part. */
+void window_visible_range(Window *win, Buffer *buffer, size_t *start,
+                          size_t *end);
 size_t find_start_position(Buffer *buffer, Window *win, float *out_start_y);
 float measure_line_max_font_height(Buffer *buffer, size_t line_start,
                                    size_t line_end, float default_lh);

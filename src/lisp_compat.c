@@ -413,31 +413,84 @@ char *lisp_to_locale_string(Lisp value) {
 
 char *lisp_to_utf8_string(Lisp value) { return lisp_to_locale_string(value); }
 
+/* Strings are UTF-8 inside; Lisp sees characters. */
+static bool starts_character(char byte) {
+  return ((unsigned char)byte & 0xC0) != 0x80;
+}
+
+size_t lisp_string_characters(const char *text, size_t bytes) {
+  size_t count = 0;
+  for (size_t i = 0; i < bytes; i++)
+    count += starts_character(text[i]);
+  return count;
+}
+
+size_t lisp_string_byte_offset(const char *text, size_t bytes,
+                               size_t character) {
+  size_t at = 0;
+  for (; at < bytes; at++)
+    if (starts_character(text[at]) && character-- == 0)
+      break;
+  return at;
+}
+
+/* The characters of VALUE from START up to END.  Negative positions count
+ * from the end; too large ones mean the end. */
 Lisp lisp_substring(Lisp value, Lisp start, Lisp end) {
   const char *text = lisp_c_string(value);
   size_t length = lisp_string_length(value);
-  size_t begin = (size_t)lisp_c_int(start);
-  size_t finish = (size_t)lisp_c_int(end);
-  if (begin > length)
-    begin = length;
-  if (finish > length)
-    finish = length;
-  if (finish < begin)
-    finish = begin;
-  return lisp_string_n(text + begin, finish - begin);
+  int64_t from = lisp_c_int(start), to = lisp_c_int(end);
+  if (from < 0 || to < 0) {
+    int64_t count = (int64_t)lisp_string_characters(text, length);
+    from = from >= 0 ? from : from + count < 0 ? 0 : from + count;
+    to = to >= 0 ? to : to + count < 0 ? 0 : to + count;
+  }
+  size_t begin = lisp_string_byte_offset(text, length, (size_t)from);
+  size_t size = to <= from ? 0
+                           : lisp_string_byte_offset(text + begin,
+                                                     length - begin,
+                                                     (size_t)(to - from));
+  return lisp_string_n(text + begin, size);
 }
 
 void lisp_wrong_type_arg(const char *subr, int argno, Lisp value) {
   char *shown = lisp_write_to_string(value);
-  lisp_errorf(subr, "%s: wrong argument type: %s", subr ? subr : "argument",
-              shown ? shown : "value");
+  const char *name = subr ? subr : "argument";
+  const char *text = shown ? shown : "value";
+  size_t size = strlen(name) + strlen(text) + 32;
+  char *message = malloc(size);
+  if (message)
+    snprintf(message, size, "%s: wrong argument type: %s", name, text);
   (void)argno;
   free(shown);
+  Lisp symbol = lisp_symbol(name);
+  Lisp data = lisp_list2(symbol, value);
+  lisp_drop(&symbol);
+  lisp_throw_with_message("wrong-type-argument", data, message);
 }
 
+/* Each ~A or ~S in MESSAGE stands for the next of IRRITANTS. */
 void lisp_misc_error(const char *subr, const char *message, Lisp irritants) {
-  (void)irritants;
-  lisp_errorf(subr, "%s", message ? message : "error");
+  char text[1024];
+  size_t used = 0;
+  for (const char *at = message ? message : "error";
+       *at && used + 1 < sizeof(text); at++) {
+    if (at[0] == '~' && (at[1] == 'A' || at[1] == 'S') &&
+        lisp_is_cons(irritants)) {
+      char *item = lisp_display_to_string(lisp_car_borrowed(irritants));
+      int length = snprintf(text + used, sizeof(text) - used, "%s", item);
+      free(item);
+      used += (size_t)length;
+      if (used >= sizeof(text))
+        used = sizeof(text) - 1;
+      irritants = lisp_cdr_borrowed(irritants);
+      at++;
+    } else {
+      text[used++] = *at;
+    }
+  }
+  text[used] = '\0';
+  lisp_errorf(subr, "%s", text);
 }
 
 void lisp_error(Lisp key, const char *subr, const char *message, Lisp irritants,
@@ -562,7 +615,7 @@ static char *procedure_name_copy(Lisp procedure) {
   monad_error_t error = {0};
   if (monad_value_procedure_info(procedure, &name, &minimum, &maximum,
                                  &error) != MONAD_OK ||
-      !name)
+      !name || !*name)
     return NULL;
   return strdup(name);
 }
@@ -942,6 +995,20 @@ static Lisp legacy_call(LegacyContext *ctx, size_t argc, const Lisp *argv) {
   case 5:
     fn_result = ((Lisp (*)(Lisp, Lisp, Lisp, Lisp, Lisp))ctx->procedure)(
         args[0], args[1], args[2], args[3], args[4]);
+    break;
+  case 6:
+    fn_result = ((Lisp (*)(Lisp, Lisp, Lisp, Lisp, Lisp, Lisp))ctx->procedure)(
+        args[0], args[1], args[2], args[3], args[4], args[5]);
+    break;
+  case 7:
+    fn_result =
+        ((Lisp (*)(Lisp, Lisp, Lisp, Lisp, Lisp, Lisp, Lisp))ctx->procedure)(
+            args[0], args[1], args[2], args[3], args[4], args[5], args[6]);
+    break;
+  case 8:
+    fn_result = ((Lisp (*)(Lisp, Lisp, Lisp, Lisp, Lisp, Lisp, Lisp,
+                           Lisp))ctx->procedure)(
+        args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
     break;
   default:
     fn_result = lisp_own(LISP_NIL);

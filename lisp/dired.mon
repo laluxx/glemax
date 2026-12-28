@@ -57,20 +57,10 @@
 (define dired-flagged-files '()
   "List of absolute paths flagged for deletion in this Dired buffer.")
 
-(define (dired--shell-quote-loop value index)
-  "Return the escaped suffix of VALUE starting at INDEX."
-  (if (>= index (string-length value))
-      ""
-      (string-append
-       (if (char=? (string-ref value index) (Char 39))
-           (string-append "'" "\\" "'" "'")
-           (substring value index (+ index 1)))
-       (dired--shell-quote-loop value (+ index 1)))))
-
 (define (dired--shell-quote value)
   "Quote VALUE as one POSIX shell argument."
   (string-append "'"
-                 (dired--shell-quote-loop value 0)
+                 (string-join (string-split value (Char 39)) "'\\''")
                  "'"))
 
 (define (dired--run-command command)
@@ -96,8 +86,8 @@
 
 (define (dired--replace-stars command quoted-files)
   "Replace each * in COMMAND with QUOTED-FILES."
-  (let ([position (string-position "*" command)])
-    (if (nil? position)
+  (let ([position (string-position command "*")])
+    (if (< position 0)
         command
       (string-append
        (substring command 0 position)
@@ -116,12 +106,16 @@
 
 (define (dired--operation-destination destination source multiple)
   "Choose the destination path for SOURCE and DESTINATION."
-  (if (or multiple (file-directory? destination))
-      (string-append
-       (if (string-suffix? "/" destination) destination
-           (string-append destination "/"))
-       (dired--file-name-nondirectory source))
-      destination))
+  (let ([directory-p (or multiple (file-directory? destination))])
+    (if directory-p
+        (let* ([directory
+                (if (string-suffix? "/" destination)
+                    destination
+                    (string-append destination "/"))]
+               [basename (dired--file-name-nondirectory source)]
+               [target (string-append directory basename)])
+          target)
+        destination)))
 
 (define (dired--run-file-command command paths destination multiple)
   "Run COMMAND on PATHS, using DESTINATION when supplied.
@@ -314,17 +308,18 @@ Returns the character index where field N begins, or f."
   "Return non-nil for a real `ls -l' entry line."
   (and (> (string-length line) 0)
        (not (string-prefix? "total" (dired--trim-leading-space line)))
+       (not (string-prefix? "/" (dired--trim-leading-space line)))
        (not (string-prefix? "//DIRED" line))
        (not (string-prefix? "//DIRED-OPTIONS" line))))
 
-(define (dired--set-line-details-invisible line-start line hide)
+(define (dired--set-line-details-invisible line-start line hide-details)
   "Set metadata invisibility for LINE, which starts at LINE-START."
   (let ([name-position
          (dired--skip-fields
           line (+ 8 (dired--entry-mark-field-count line)
                   (dired--listing-extra-field-count)))])
     (when (and name-position (> name-position 1))
-      (if hide
+      (if hide-details
           (put-text-property (+ line-start 1)
                              (+ line-start name-position)
                              'invisible 'dired-hide-details)
@@ -332,20 +327,29 @@ Returns the character index where field N begins, or f."
                                   (+ line-start name-position)
                                   '(invisible))))))
 
-(define (dired--set-listing-invisibility hide)
-  "Set the detail-field visibility for all existing Dired listing rows."
-  (let ([saved-point (point)])
-    (goto-char 0)
-    (while (< (point) (point-max))
-      (let* ([line-start (line-beginning-position)]
-             [line-end (line-end-position)]
-             [line (buffer-substring line-start line-end)])
-        (when (dired--listing-line-p line)
-          (dired--set-line-details-invisible line-start line hide))
-        (goto-char (if (< line-end (point-max))
-                       (+ line-end 1)
-                       line-end))))
-    (goto-char saved-point)))
+(define (dired--set-listing-invisibility )
+  "Hide detail fields in all existing Dired listing rows."
+  (let* ([contents (buffer-substring 0 (point-max))]
+         [lines (string-split contents (Char 10))]
+         [position 0])
+    (while (pair? lines)
+      (let ([line (car lines)])
+       (when (dired--listing-line-p line)
+         (dired--set-line-details-invisible position line t))
+        (set! position (+ position (string-length line) 1))
+        (set! lines (cdr lines))))))
+
+(define (dired--clear-listing-invisibility )
+  "Show detail fields in all existing Dired listing rows."
+  (let* ([contents (buffer-substring 0 (point-max))]
+         [lines (string-split contents (Char 10))]
+         [position 0])
+    (while (pair? lines)
+      (let ([line (car lines)])
+       (when (dired--listing-line-p line)
+         (dired--set-line-details-invisible position line f))
+        (set! position (+ position (string-length line) 1))
+        (set! lines (cdr lines))))))
 
 (define (dired--insert-listing dir switches)
   "Insert an ls listing for DIR (with trailing /) using SWITCHES."
@@ -1013,14 +1017,15 @@ Returns the character index where field N begins, or f."
   "Toggle visibility of detailed information in this Dired buffer."
   (let ([hidden (buffer-local-value 'dired-hide-details-mode--enabled
                                     (current-buffer))])
-    (setq-impl 'dired-hide-details-mode--enabled (if hidden f t))
-    (dired--set-listing-invisibility
-     (buffer-local-value 'dired-hide-details-mode--enabled
-                         (current-buffer)))
-    (message (if (buffer-local-value 'dired-hide-details-mode--enabled
-                                      (current-buffer))
-                 "Details hidden"
-                 "Details shown"))))
+    (if hidden
+        (begin
+          (setq-impl 'dired-hide-details-mode--enabled f)
+          (dired--clear-listing-invisibility)
+          (message "Details shown"))
+        (begin
+          (setq-impl 'dired-hide-details-mode--enabled t)
+          (dired--set-listing-invisibility)
+          (message "Details hidden")))))
 
 (define (dired-summary )
   (interactive "")
@@ -1139,8 +1144,11 @@ Returns the character index where field N begins, or f."
   (interactive "")
   "Jump to Dired buffer for the current file's directory."
   (let* ([file (buffer-file-name)]
-         [directory (buffer-local-value 'default-directory (current-buffer))])
-    (dired (if (nil? file) directory (file-name-directory file)))))
+         [directory (buffer-local-value 'default-directory (current-buffer))]
+         [path (if (and (String? file) (> (string-length file) 0))
+                   (file-name-directory file)
+                   directory)])
+    (dired path)))
 
 (define (dired-other-window dirname)
   (interactive "DDirectory: ")

@@ -430,16 +430,18 @@ syntax for modes without a known Tree-sitter-compatible prefix."
      buffers)
     (set-buffer origin)))
 
-(define (global-hl-todo-mode . mode-argument)
-  "Enable comment keyword highlighting in included current and future buffers."
-  (setq hl-todo--global-enabled
-        (if (nil? mode-argument)
-            (not hl-todo--global-enabled)
-            (if (Number? (car mode-argument))
-                (> (car mode-argument) 0)
-                (car mode-argument))))
-  (hl-todo--sync-global-buffers)
-  hl-todo--global-enabled)
+(define global-hl-todo-mode
+  (lambda (. mode-argument)
+    (setq hl-todo--global-enabled
+          (if (nil? mode-argument)
+              (not hl-todo--global-enabled)
+              (if (Number? (car mode-argument))
+                  (> (car mode-argument) 0)
+                  (car mode-argument))))
+    (hl-todo--sync-global-buffers)
+    hl-todo--global-enabled))
 (set-procedure-property! global-hl-todo-mode 'interactive-spec "")
+(set-procedure-property! global-hl-todo-mode 'documentation
+                         "Enable comment keyword highlighting in included current and future buffers.")
 
 (provide 'hl-todo)

@@ -179,5 +179,7 @@
   "Major mode for editing Rust code."
   (use-local-map rust-mode-map)
   (setq tab-width 4)
+  (setq comment-start "// ")
+  (setq comment-end "")
   (rust-mode-setup-treesitter)
   (run-hooks 'prog-mode-hook))

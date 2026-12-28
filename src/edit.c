@@ -1,4 +1,5 @@
 #include "edit.h"
+#include "editing.h"
 #include "buffer.h"
 #include "buffer_edit.h"
 #include "faces.h"
@@ -11,6 +12,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wctype.h>
 
 const char *last_notation = NULL;
 
@@ -68,32 +70,6 @@ static size_t utf8_char_count_in(const char *str, size_t len) {
   return count;
 }
 
-typedef struct {
-  char *text;
-  size_t char_count;
-  TextPropSpan *spans;
-  size_t span_count;
-} InternalKill;
-
-static InternalKill internal_kill;
-
-static void internal_kill_clear(void) {
-  free(internal_kill.text);
-  textprop_free_spans(internal_kill.spans, internal_kill.span_count);
-  memset(&internal_kill, 0, sizeof(internal_kill));
-}
-
-static void internal_kill_install(char *text, size_t char_count,
-                                  TextPropSpan *spans, size_t span_count) {
-  TRACE_SCOPE(TRACE_KILL_INSTALL);
-  internal_kill_clear();
-  internal_kill.text = text;
-  internal_kill.char_count = char_count;
-  internal_kill.spans = spans;
-  internal_kill.span_count = span_count;
-  setClipboardString(text);
-}
-
 /* Build a kill-ring entry before the source range is removed. The internal
  * entry carries all text properties; the system clipboard receives plain text.
  */
@@ -125,12 +101,12 @@ static bool build_kill_payload(size_t start, size_t end, bool prepend,
   const TextPropSpan *old_spans = NULL;
   size_t old_span_count = 0;
   if (last_command_was_kill) {
-    old_text = internal_kill.text ? internal_kill.text : getClipboardString();
-    if (old_text)
-      old_chars = utf8_char_count_in(old_text, strlen(old_text));
-    if (internal_kill.text) {
-      old_spans = internal_kill.spans;
-      old_span_count = internal_kill.span_count;
+    const Kill *old = current_kill(0, true);
+    if (old) {
+      old_text = old->text;
+      old_chars = old->char_count;
+      old_spans = old->spans;
+      old_span_count = old->span_count;
     }
   }
 
@@ -586,6 +562,7 @@ void save_buffer() {
   }
 
   current_buffer->modified = false;
+  update_vc_mode(current_buffer);
   message("Wrote %s", current_buffer->filename);
 }
 
@@ -756,11 +733,9 @@ size_t current_column() {
 // freezes column N instead.  dired uses this after moving point to the
 // filename column, so up/down stay aligned with the names.
 void set_goal_column() {
-  if (argument_manually_set) {
+  if (prefix_arg_is_number()) {
     Lisp sym = edit_symbol(&goal_column_symbol, "goal-column");
     lisp_setq_impl(sym, lisp_from_int(get_prefix_arg()));
-    argument_manually_set = false;
-    set_raw_prefix_arg(false);
     return;
   }
   Lisp sym = edit_symbol(&goal_column_symbol, "goal-column");
@@ -1502,237 +1477,6 @@ void back_to_indentation() {
   update_goal_column();
 }
 
-void delete_indentation() {
-  int arg = get_prefix_arg();
-  bool has_prefix = (arg != 0); // Check if user provided explicit prefix
-
-  // Check if region is active and no prefix arg was given
-  if (current_buffer->region.active && !has_prefix) {
-    // Join all lines in region
-    size_t start, end;
-    region_bounds(&start, &end);
-
-    if (start == end) {
-      current_buffer->region.active = false;
-      return;
-    }
-
-    // Move to start of region
-    set_point(start);
-
-    // Find the start of the first line in region
-    size_t first_line_start = line_beginning_position(1);
-
-    // Find the end of the last line in region
-    size_t saved_pt = current_buffer->pt;
-    set_point(end);
-    size_t last_line_end = line_end_position(1);
-    set_point(saved_pt);
-
-    // Move to beginning of first line
-    set_point(first_line_start);
-
-    // Keep joining lines until we've covered the region
-    while (current_buffer->pt < last_line_end) {
-      size_t line_end = line_end_position(1);
-      size_t text_len = rope_char_length(current_buffer->rope);
-
-      // If at end of buffer, stop
-      if (line_end >= text_len)
-        break;
-
-      // Check if there's a newline after this line
-      if (rope_char_at(current_buffer->rope, line_end) != '\n')
-        break;
-
-      // Move to end of line
-      set_point(line_end);
-
-      // Perform the join (same as single line join below)
-      size_t join_pos = current_buffer->pt;
-
-      // Delete the newline
-      if (join_pos < text_len &&
-          rope_char_at(current_buffer->rope, join_pos) == '\n') {
-        delete(join_pos, 1);
-        text_len--;
-        last_line_end--; // Adjust end position
-      }
-
-      // Delete whitespace at beginning of next line
-      while (join_pos < text_len) {
-        uint32_t ch = rope_char_at(current_buffer->rope, join_pos);
-        if (ch != ' ' && ch != '\t')
-          break;
-        delete(join_pos, 1);
-        text_len--;
-        last_line_end--; // Adjust end position
-      }
-
-      // Delete whitespace before the join point
-      while (join_pos > 0) {
-        uint32_t ch = rope_char_at(current_buffer->rope, join_pos - 1);
-        if (ch != ' ' && ch != '\t')
-          break;
-        join_pos--;
-        delete(join_pos, 1);
-        text_len--;
-        last_line_end--; // Adjust end position
-        set_point(join_pos);
-      }
-
-      // Insert a single space (unless we're at beginning of buffer or after
-      // opening paren)
-      bool need_space = true;
-      if (current_buffer->pt == 0) {
-        need_space = false;
-      } else if (current_buffer->pt > 0) {
-        uint32_t prev_ch =
-            rope_char_at(current_buffer->rope, current_buffer->pt - 1);
-        // Don't add space after opening parens/brackets
-        if (prev_ch == '(' || prev_ch == '[' || prev_ch == '{') {
-          need_space = false;
-        }
-      }
-
-      // Check if next char is closing paren
-      if (need_space && current_buffer->pt < text_len) {
-        uint32_t next_ch =
-            rope_char_at(current_buffer->rope, current_buffer->pt);
-        if (next_ch == ')' || next_ch == ']' || next_ch == '}') {
-          need_space = false;
-        }
-      }
-
-      if (need_space) {
-        insert(" ");
-        last_line_end++; // Adjust end position
-      }
-    }
-
-    current_buffer->region.active = false;
-    return;
-  }
-
-  // Single line join (with or without prefix arg)
-  size_t next_line_was_empty = false;
-
-  if (has_prefix && arg > 0) {
-    // With prefix arg: join current line to FOLLOWING line
-    size_t line_end = line_end_position(1);
-    size_t text_len = rope_char_length(current_buffer->rope);
-
-    // Check if we're at last line
-    if (line_end >= text_len) {
-      return;
-    }
-
-    // Check if there's a newline
-    if (rope_char_at(current_buffer->rope, line_end) != '\n') {
-      return;
-    }
-
-    // Check if next line is empty (only whitespace)
-    size_t check_pos = line_end + 1;
-    next_line_was_empty = true;
-    while (check_pos < text_len) {
-      uint32_t ch = rope_char_at(current_buffer->rope, check_pos);
-      if (ch == '\n')
-        break;
-      if (ch != ' ' && ch != '\t') {
-        next_line_was_empty = false;
-        break;
-      }
-      check_pos++;
-    }
-
-    // Move to end of line
-    set_point(line_end);
-  } else {
-    // No prefix arg: join current line to PREVIOUS line
-    size_t line_start = line_beginning_position(1);
-
-    // Check if we're at first line
-    if (line_start == 0) {
-      return;
-    }
-
-    // Check if current line is empty (only whitespace)
-    size_t line_end = line_end_position(1);
-    next_line_was_empty = true;
-    for (size_t check_pos = line_start; check_pos < line_end; check_pos++) {
-      uint32_t ch = rope_char_at(current_buffer->rope, check_pos);
-      if (ch != ' ' && ch != '\t') {
-        next_line_was_empty = false;
-        break;
-      }
-    }
-
-    // Move to end of previous line (before the newline)
-    set_point(line_start - 1);
-  }
-
-  size_t join_pos = current_buffer->pt;
-  size_t text_len = rope_char_length(current_buffer->rope);
-
-  // Delete the newline at join point
-  if (join_pos < text_len &&
-      rope_char_at(current_buffer->rope, join_pos) == '\n') {
-    delete(join_pos, 1);
-    text_len--;
-  }
-
-  // Delete whitespace at beginning of next line (what was after newline)
-  while (join_pos < text_len) {
-    uint32_t ch = rope_char_at(current_buffer->rope, join_pos);
-    if (ch != ' ' && ch != '\t')
-      break;
-    delete(join_pos, 1);
-    text_len--;
-  }
-
-  // Delete trailing whitespace from previous line (before join point)
-  while (join_pos > 0) {
-    uint32_t ch = rope_char_at(current_buffer->rope, join_pos - 1);
-    if (ch != ' ' && ch != '\t')
-      break;
-    join_pos--;
-    delete(join_pos, 1);
-    text_len--;
-    set_point(join_pos);
-  }
-
-  // Insert exactly one space at the join point (unless at buffer start or
-  // special cases)
-  bool need_space = true;
-
-  // Don't add space if the line we joined was empty (only whitespace)
-  if (next_line_was_empty) {
-    need_space = false;
-  } else if (current_buffer->pt == 0) {
-    need_space = false;
-  } else if (current_buffer->pt > 0) {
-    uint32_t prev_ch =
-        rope_char_at(current_buffer->rope, current_buffer->pt - 1);
-    // Don't add space after opening parens/brackets
-    if (prev_ch == '(' || prev_ch == '[' || prev_ch == '{') {
-      need_space = false;
-    }
-  }
-
-  // Check if next char is closing paren
-  if (need_space && current_buffer->pt < text_len) {
-    uint32_t next_ch = rope_char_at(current_buffer->rope, current_buffer->pt);
-    if (next_ch == ')' || next_ch == ']' || next_ch == '}') {
-      need_space = false;
-    }
-  }
-
-  if (need_space) {
-    insert(" ");
-  }
-}
-
 /// REGION
 
 bool transient_mark_mode_should_be_disabled = false;
@@ -1912,7 +1656,8 @@ void copy_region_as_kill() {
   if (!build_kill_payload(start, end, false, &text, &chars, &spans,
                           &span_count))
     return;
-  internal_kill_install(text, chars, spans, span_count);
+  kill_ring_add((Kill){text, chars, spans, span_count},
+                  last_command_was_kill);
   deactivate_mark();
 }
 
@@ -1933,7 +1678,8 @@ static bool rkill_impl(size_t start, size_t end, bool prepend) {
   size_t length = end - start;
   bool removed = delete_impl(start, length) != DELETE_FAILED;
   if (removed)
-    internal_kill_install(text, chars, spans, span_count);
+    kill_ring_add((Kill){text, chars, spans, span_count},
+                  last_command_was_kill);
   else {
     free(text);
     textprop_free_spans(spans, span_count);
@@ -2110,67 +1856,6 @@ void kill_active_region() {
   kill_region_range(start, end);
 }
 
-void yank() {
-  const char *clipboard_text =
-      internal_kill.text ? internal_kill.text : getClipboardString();
-  if (!clipboard_text || !*clipboard_text) {
-    message("Kill ring is empty");
-    return;
-  }
-  size_t len = strlen(clipboard_text);
-  if (!len)
-    return;
-
-  int arg = get_prefix_arg();
-  bool raw_prefix_arg = get_raw_prefix_arg();
-  int yank_count = (!raw_prefix_arg && arg != 0) ? abs(arg) : 1;
-  if (yank_count <= 0)
-    yank_count = 1;
-
-  if ((size_t)yank_count > SIZE_MAX / len) {
-    message("Yank is too large");
-    return;
-  }
-
-  size_t payload_bytes = len * (size_t)yank_count;
-  const char *payload = clipboard_text;
-  char *owned_payload = NULL;
-  if (yank_count > 1) {
-    owned_payload = malloc(payload_bytes);
-    if (!owned_payload)
-      return;
-    for (int i = 0; i < yank_count; i++)
-      memcpy(owned_payload + (size_t)i * len, clipboard_text, len);
-    payload = owned_payload;
-  }
-
-  size_t insert_pos = current_buffer->pt;
-  undo_record_position(current_buffer, insert_pos);
-  current_buffer->region.mark = (ssize_t)insert_pos;
-
-  size_t inserted_chars = 0;
-  bool changed =
-      buffer_edit_insert(current_buffer, insert_pos, payload, payload_bytes,
-                         USER_EDIT_FLAGS, &inserted_chars);
-  free(owned_payload);
-  if (!changed || !inserted_chars)
-    return;
-
-  // The canonical insertion path moves existing spans, but a yank also
-  // needs to clone the saved spans carried by the kill entry itself.
-  if (internal_kill.text && internal_kill.spans && internal_kill.char_count) {
-    for (int i = 0; i < yank_count; i++)
-      textprop_apply_spans(current_buffer,
-                           insert_pos + (size_t)i * internal_kill.char_count,
-                           internal_kill.spans, internal_kill.span_count);
-  }
-
-  set_point(insert_pos + inserted_chars);
-  if (raw_prefix_arg)
-    exchange_point_and_mark();
-  update_goal_column();
-}
-
 void duplicate_line() {
   int arg = get_prefix_arg();
   if (arg == 0)
@@ -2308,9 +1993,7 @@ void duplicate_dwim() {
 /// WORD
 
 bool isWordChar(uint32_t c) {
-  if (c >= 128)
-    return false;
-  return isalnum((unsigned char)c);
+  return c < 128 ? isalnum((unsigned char)c) : iswalnum((wint_t)c);
 }
 
 size_t end_of_word(Buffer *buffer, size_t pos) {
@@ -3825,7 +3508,6 @@ void kill_sexp() {
 // TODO make sure it works well when `transient-mark-mode' is enabled
 void mark_sexp() {
   int arg = get_prefix_arg();
-  bool raw_prefix_arg = get_raw_prefix_arg();
 
   // Check if we should extend: region active AND last command was mark-sexp
   bool allow_extend = current_buffer->region.active &&
@@ -3835,7 +3517,7 @@ void mark_sexp() {
     // Continuing from previous mark-sexp - extend the region
 
     // If no explicit arg given, decide direction based on mark position
-    if (!argument_manually_set && !raw_prefix_arg) {
+    if (!prefix_arg_is_set()) {
       // Move mark 1 sexp away from point
       if ((size_t)current_buffer->region.mark < current_buffer->pt) {
         arg = -1; // Mark is before point, move backward
@@ -3870,7 +3552,7 @@ void mark_sexp() {
     // Starting fresh - set mark from point
 
     // Default to 1 if no arg given
-    if (!argument_manually_set && !raw_prefix_arg) {
+    if (!prefix_arg_is_set()) {
       arg = 1;
     }
 
@@ -4101,7 +3783,7 @@ bool describe_key_interceptor(int key, int action, int mods) {
 void describe_key_briefly(void) {
   bool restore_blink_cursor = lisp_get_bool("blink-cursor-mode--enabled", true);
   lisp_c_define("blink-cursor-mode--enabled", LISP_NIL);
-  bool do_insert = argument_manually_set;
+  bool do_insert = prefix_arg_is_set();
 
   g_capture_next_key = true;
   g_key_was_captured = false;

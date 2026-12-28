@@ -1,99 +1,124 @@
+/* The mode line, after `display_mode_element' and `decode_mode_spec' of Emacs.
+ *
+ * A construct is expanded into plain text and a list of runs carrying what
+ * `:propertize' said about it: face, highlighting, help and mouse commands.
+ * Each window keeps its last expansion and reuses it until something it can
+ * show has changed. */
 #include "modeline.h"
 #include "faces.h"
 #include "frame.h"
+#include "interpret.h"
 #include "lisp.h"
+#include "textprop.h"
 #include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-  char *data;
-  size_t length;
+enum { MAX_DEPTH = 100, SPEC_BYTES = 512 };
+
+/* What the enclosing `:propertize' forms say.  The Lisp values are borrowed. */
+typedef struct Properties {
+  int face_id; // -1 for none
+  int mouse_face_id;
+  Lisp help_echo;
+  Lisp map;
+} Properties;
+
+static const Properties no_properties = {.face_id = -1, .mouse_face_id = -1};
+
+typedef struct Ctx {
+  ModeLineText *out;
   size_t capacity;
-  ModeLineSpan *spans;
-  size_t span_count;
   size_t span_capacity;
-} StrBuf;
+  Window *window;
+  Buffer *buffer;
+  size_t point;
+  size_t tab_width;
+  bool string_target; // For `format-mode-line' instead of the screen
+} Ctx;
 
-static inline void strbuf_init(StrBuf *b) {
-  b->capacity = 256;
-  b->length = 0;
-  b->data = malloc(b->capacity);
-  if (b->data)
-    b->data[0] = '\0';
-  else
-    b->capacity = 0;
-  b->spans = NULL;
-  b->span_count = 0;
-  b->span_capacity = 0;
-}
+/// Output
 
-static void strbuf_add_span(StrBuf *b, size_t start, size_t end, int face_id) {
-  if (end <= start)
-    return;
-  if (b->span_count == b->span_capacity) {
-    if (b->span_capacity > SIZE_MAX / 2)
-      return;
-    size_t next = b->span_capacity ? b->span_capacity * 2 : 4;
-    if (next > SIZE_MAX / sizeof(*b->spans))
-      return;
-    ModeLineSpan *spans = realloc(b->spans, next * sizeof(*spans));
-    if (!spans)
-      return;
-    b->spans = spans;
-    b->span_capacity = next;
-  }
-  b->spans[b->span_count++] = (ModeLineSpan){start, end, face_id};
-}
-
-static inline bool strbuf_ensure(StrBuf *b, size_t extra) {
-  if (extra > SIZE_MAX - b->length - 1)
-    return false;
-  size_t needed = b->length + extra + 1;
-  if (needed <= b->capacity)
+static bool reserve(Ctx *ctx, size_t extra) {
+  size_t needed = ctx->out->length + extra + 1;
+  if (needed <= ctx->capacity)
     return true;
-  size_t capacity = b->capacity ? b->capacity : 256;
-  while (needed > capacity) {
-    if (capacity > SIZE_MAX / 2)
-      return false;
+  size_t capacity = ctx->capacity ? ctx->capacity : 256;
+  while (capacity < needed)
     capacity *= 2;
-  }
-  char *grown = realloc(b->data, capacity);
-  if (!grown)
+  char *text = realloc(ctx->out->text, capacity);
+  if (!text)
     return false;
-  b->data = grown;
-  b->capacity = capacity;
+  ctx->out->text = text;
+  ctx->capacity = capacity;
   return true;
 }
 
-static inline void strbuf_append(StrBuf *b, const char *s) {
-  if (!s)
+static void add_span(Ctx *ctx, size_t start, size_t end,
+                     const Properties *properties) {
+  if (end <= start || (properties->face_id < 0 &&
+                       properties->mouse_face_id < 0 &&
+                       !properties->help_echo && !properties->map))
     return;
-  size_t n = strlen(s);
-  if (!strbuf_ensure(b, n))
-    return;
-  memcpy(b->data + b->length, s, n + 1);
-  b->length += n;
+  ModeLineText *out = ctx->out;
+  if (out->span_count) {
+    ModeLineSpan *last = &out->spans[out->span_count - 1];
+    if (last->end == start && last->face_id == properties->face_id &&
+        last->mouse_face_id == properties->mouse_face_id &&
+        last->help_echo == properties->help_echo &&
+        last->map == properties->map) {
+      last->end = end;
+      return;
+    }
+  }
+  if (out->span_count == ctx->span_capacity) {
+    size_t capacity = ctx->span_capacity ? ctx->span_capacity * 2 : 16;
+    ModeLineSpan *spans = realloc(out->spans, capacity * sizeof(*spans));
+    if (!spans)
+      return;
+    out->spans = spans;
+    ctx->span_capacity = capacity;
+  }
+  out->spans[out->span_count++] = (ModeLineSpan){
+      .start = start,
+      .end = end,
+      .face_id = properties->face_id,
+      .mouse_face_id = properties->mouse_face_id,
+      .help_echo =
+          properties->help_echo ? lisp_own(properties->help_echo) : NULL,
+      .map = properties->map ? lisp_own(properties->map) : NULL,
+  };
 }
 
-static inline void strbuf_append_char(StrBuf *b, char c) {
-  if (!strbuf_ensure(b, 1))
-    return;
-  b->data[b->length++] = c;
-  b->data[b->length] = '\0';
+/* Append LENGTH bytes of TEXT, at most PRECISION characters if that is
+ * positive, padded with spaces to FIELD_WIDTH.  Return the characters added. */
+static int emit(Ctx *ctx, const char *text, size_t length, int field_width,
+                int precision, const Properties *properties) {
+  int count = 0;
+  size_t bytes = 0;
+  while (bytes < length && (precision <= 0 || count < precision)) {
+    bytes++;
+    while (bytes < length && ((unsigned char)text[bytes] & 0xC0) == 0x80)
+      bytes++;
+    count++;
+  }
+  int padding = field_width > count ? field_width - count : 0;
+  if (!reserve(ctx, bytes + (size_t)padding))
+    return 0;
+  size_t start = ctx->out->length;
+  char *end = ctx->out->text + start;
+  for (size_t i = 0; i < bytes; i++) // A mode line is a single line
+    end[i] = !ctx->string_target && (text[i] == '\n' || text[i] == '\t') ? ' ' : text[i];
+  memset(end + bytes, ' ', (size_t)padding);
+  end[bytes + (size_t)padding] = '\0';
+  ctx->out->length += bytes + (size_t)padding;
+  add_span(ctx, start, ctx->out->length, properties);
+  return count + padding;
 }
 
-// (computed once per format_mode_line, lazily filled)
-typedef struct {
-  Window *win;
-  Buffer *buf;
-  size_t tab_width;
-  // Lazy fields — 0/SIZE_MAX means "not yet computed"
-  size_t line; // 1-based; 0 = not computed
-  size_t col;  // 0-based; SIZE_MAX = not computed
-} Ctx;
+/// Frame rate
 
 static double fps_last_time;
 static uint32_t fps_sample_frames;
@@ -131,14 +156,53 @@ static int modeline_fps_face_id(void) {
   return FACE_ERROR;
 }
 
-// Column: walk from line_start to point — only the current line, not whole
-// buffer
-static size_t compute_col(Ctx *ctx) {
-  Buffer *buf = ctx->buf;
-  size_t pos = ctx->win->point;
+/// Values
+
+static bool named(Lisp value, const char *name) {
+  return lisp_is_symbol(value) && strcmp(lisp_symbol_name(value), name) == 0;
+}
+
+/* The owned value SYMBOL has in the buffer shown, or NULL if it has none. */
+static Lisp symbol_value(Ctx *ctx, Lisp symbol) {
+  if (local_variable_p(symbol, ctx->buffer))
+    return buffer_local_value(symbol, ctx->buffer);
+  bool found = false;
+  Lisp value = lisp_lookup(lisp_symbol_name(symbol), &found);
+  if (!found)
+    lisp_drop(&value);
+  return found ? value : NULL;
+}
+
+/* Whether SYMBOL's value is non-nil.  Functions and variables share their
+ * names here, so a minor mode's own name is bound to its command; the state is
+ * in MODE--enabled, or in the buffer's list of active modes. */
+static bool symbol_true(Ctx *ctx, Lisp symbol) {
+  Lisp value = symbol_value(ctx, symbol);
+  if (!value)
+    return false;
+  bool truth = lisp_is_true(value);
+  if (lisp_is_procedure(value)) {
+    char name[256];
+    snprintf(name, sizeof(name), "%s--enabled", lisp_symbol_name(symbol));
+    Lisp state_symbol = lisp_symbol(name);
+    Lisp state = symbol_value(ctx, state_symbol);
+    truth = state ? lisp_is_true(state)
+                  : minor_mode_active_p(symbol, ctx->buffer);
+    lisp_drop(&state);
+    lisp_drop(&state_symbol);
+  }
+  lisp_drop(&value);
+  return truth;
+}
+
+/// %-constructs
+
+static size_t current_column_of(Ctx *ctx) {
+  Buffer *buf = ctx->buffer;
+  size_t pos = ctx->point;
   size_t ls = line_at_char(buf, pos); // char pos of line start (buffer.c)
   size_t col = 0;
-  size_t tw = ctx->tab_width ? ctx->tab_width : 1;
+  size_t tw = ctx->tab_width;
 
   rope_iter_t iter;
   rope_iter_init(&iter, buf->rope, ls);
@@ -152,237 +216,370 @@ static size_t compute_col(Ctx *ctx) {
   return col;
 }
 
-// %-construct expander
-static void ml_construct(StrBuf *out, Lisp construct, Ctx *ctx);
-
-/* Mode-line forms are immutable while they are being rendered.  Borrowing
- * their list links avoids a retain/release pair for every list node; the
- * caller keeps the root Lisp value alive for the complete walk. */
-static Lisp ml_nth_borrowed(Lisp list, size_t index) {
-  while (index-- > 0 && lisp_is_pair(list))
-    list = lisp_cdr_borrowed(list);
-  return lisp_is_pair(list) ? lisp_car_borrowed(list) : LISP_NIL;
+static int percent99(size_t part, size_t whole) {
+  if (!whole)
+    return 0;
+  int percent = (int)(((double)whole - 1 + 100.0 * (double)part) / (double)whole);
+  return percent < 99 ? percent : 99;
 }
 
-static void ml_percent(StrBuf *out, const char *str, Ctx *ctx) {
-  Buffer *buf = ctx->buf;
-  char tmp[32];
-
-  // Fast path: most mode-line strings carry no '%' escape at all, and the
-  // loop below would then just copy them one character at a time. Append
-  // such strings wholesale -- identical output, far fewer calls.
-  if (!strchr(str, '%')) {
-    strbuf_append(out, str);
-    return;
+/* SIZE scaled to three digits and a power letter, like 1.2k. */
+static void human_readable(char *text, size_t capacity, int width,
+                           size_t size) {
+  static const char power[] = "\0kMGTPEZYRQ";
+  int exponent = 0;
+  size_t quotient = size, remainder = 0;
+  while (quotient >= 1000) {
+    remainder = quotient % 1000;
+    quotient /= 1000;
+    exponent++;
   }
+  int tenths = -1;
+  if (exponent && quotient <= 9) {
+    tenths = (int)((remainder + 50) / 100);
+    if (tenths == 10) {
+      quotient++;
+      tenths = quotient == 10 ? -1 : 0;
+    }
+  } else if (exponent && remainder >= 500 && ++quotient == 1000) {
+    quotient = 1;
+    exponent++;
+    tenths = 0;
+  }
+  char number[32];
+  if (tenths >= 0)
+    snprintf(number, sizeof(number), "%zu.%d", quotient, tenths);
+  else
+    snprintf(number, sizeof(number), "%zu", quotient);
+  snprintf(text, capacity, "%*s%.1s", width, number, &power[exponent]);
+}
 
-  for (size_t i = 0; str[i];) {
-    if (str[i] != '%') {
-      strbuf_append_char(out, str[i++]);
+static bool remote_directory(Buffer *buffer) {
+  Lisp symbol = lisp_symbol("default-directory");
+  Lisp directory = buffer_local_value(symbol, buffer);
+  lisp_drop(&symbol);
+  bool remote = false;
+  if (lisp_is_string(directory)) { // /METHOD:HOST:FILE
+    const char *name = lisp_c_string(directory);
+    size_t method = name[0] == '/' ? strspn(name + 1, "abcdefghijklmnopqrstuvwxyz0123456789") : 0;
+    remote = method > 1 && name[method + 1] == ':';
+  }
+  lisp_drop(&directory);
+  return remote;
+}
+
+static const char *window_position(Ctx *ctx, char spec, char *text,
+                                   size_t capacity) {
+  size_t top = 0, bottom = 0;
+  window_visible_range(ctx->window, ctx->buffer, &top, &bottom);
+  size_t size = rope_char_length(ctx->buffer->rope);
+  bool at_top = top == 0, at_bottom = bottom >= size;
+  if (at_top && at_bottom)
+    return spec == 'q' ? "All   " : "All";
+  switch (spec) {
+  case 'o':
+    if (at_top || at_bottom)
+      return at_top ? "Top" : "Bottom";
+    snprintf(text, capacity, "%2d%%", percent99(top, top + (size - bottom)));
+    break;
+  case 'p':
+    if (at_top || at_bottom)
+      return at_bottom ? "Bottom" : "Top";
+    snprintf(text, capacity, "%2d%%", percent99(top, size));
+    break;
+  case 'P':
+    if (at_bottom)
+      return "Bottom";
+    snprintf(text, capacity, at_top ? "Top%2d%%" : "%2d%%",
+             percent99(bottom, size));
+    break;
+  default: {
+    int first = at_top ? 0 : percent99(top, size);
+    int last = at_bottom ? 100 : percent99(bottom, size);
+    if (first == last)
+      snprintf(text, capacity, "%d%%", first);
+    else
+      snprintf(text, capacity, "%d-%d%%", first, last);
+  }
+  }
+  return text;
+}
+
+static int text_scale(Buffer *buffer) {
+  static Lisp symbol = 0;
+  Lisp amount = buffer_local_value(
+      lisp_cached_symbol(&symbol, "text-scale-mode-amount"), buffer);
+  int scale = lisp_is_integer(amount) ? lisp_to_int(amount) : 0;
+  lisp_drop(&amount);
+  scale += lisp_get_int("global-text-scale-mode-amount", 0);
+  return scale < GLEMAX_TEXT_SCALE_MIN   ? GLEMAX_TEXT_SCALE_MIN
+         : scale > GLEMAX_TEXT_SCALE_MAX ? GLEMAX_TEXT_SCALE_MAX
+                                         : scale;
+}
+
+/* Expansion of %SPEC, in TEXT or static.  Numbers are aligned to the right in
+ * WIDTH. */
+static const char *decode_spec(Ctx *ctx, char spec, int width, char *text,
+                               size_t capacity) {
+  Buffer *buffer = ctx->buffer;
+  switch (spec) {
+  case '%':
+    return "%";
+  case '*':
+    return buffer->read_only ? "%" : buffer->modified ? "*" : "-";
+  case '+':
+    return buffer->modified ? "*" : buffer->read_only ? "%" : "-";
+  case '&':
+    return buffer->modified ? "*" : "-";
+  case 'b':
+    return buffer->name ? buffer->name : "";
+  case 'f':
+    return buffer->filename ? buffer->filename : "";
+  case 'F':
+    snprintf(text, capacity, "F%llu",
+             (unsigned long long)frame_number(frame_of_window(ctx->window)));
+    return text;
+  case 'l':
+    snprintf(text, capacity, "%*zu", width,
+             (size_t)line_number_at_pos(buffer, ctx->point));
+    return text;
+  case 'c':
+  case 'C':
+    snprintf(text, capacity, "%*zu", width,
+             current_column_of(ctx) + (spec == 'C'));
+    return text;
+  case 'i':
+    snprintf(text, capacity, "%*zu", width, rope_char_length(buffer->rope));
+    return text;
+  case 'I':
+    human_readable(text, capacity, width, rope_char_length(buffer->rope));
+    return text;
+  case 'o':
+  case 'p':
+  case 'P':
+  case 'q':
+    return window_position(ctx, spec, text, capacity);
+  case 'm': {
+    static Lisp symbol = 0;
+    Lisp name =
+        buffer_local_value(lisp_cached_symbol(&symbol, "mode-name"), buffer);
+    if (lisp_is_string(name))
+      snprintf(text, capacity, "%s", lisp_c_string(name));
+    else
+      text[0] = '\0';
+    lisp_drop(&name);
+    return text;
+  }
+  case 's':
+    return "no process"; // Buffers have none
+  case '@':
+    return remote_directory(buffer) ? "@" : "-";
+  case 'z':
+    return "U"; // All text is UTF-8 with
+  case 'Z':
+    return "U:"; // line feeds
+  case '-': {
+    if (ctx->string_target)
+      return "--";
+    // Enough to reach the edge, where drawing stops
+    size_t columns = capacity - 1;
+    memset(text, '-', columns);
+    text[columns] = '\0';
+    return text;
+  }
+  default: // Among them %n, %[ and %]: no narrowing or recursive editing
+    return "";
+  }
+}
+
+/// Constructs
+
+static int element(Ctx *ctx, int depth, int field_width, int precision,
+                   Lisp construct, const Properties *properties);
+
+static int expand_string(Ctx *ctx, int depth, int field_width, int precision,
+                         const char *text, const Properties *properties) {
+  int n = 0;
+  while (*text && (precision <= 0 || n < precision)) {
+    size_t plain = strcspn(text, "%");
+    int remaining = precision <= 0 ? 0 : precision - n;
+    if (plain) {
+      n += emit(ctx, text, plain, 0, remaining, properties);
+      text += plain;
       continue;
     }
-    i++;
-    if (!str[i])
+    text++;
+    int field = 0;
+    for (; isdigit((unsigned char)*text); text++)
+      if (field < SPEC_BYTES)
+        field = field * 10 + (*text - '0');
+    if (!*text)
       break;
+    // Don't pad beyond the total padding allowed
+    if (field_width - n > 0 && field > field_width - n)
+      field = field_width - n;
+    if (field >= SPEC_BYTES)
+      field = SPEC_BYTES - 1;
 
-    // Optional numeric field width (consumed but only used for '%-')
-    int fw = 0;
-    while (isdigit((unsigned char)str[i]))
-      fw = fw * 10 + (str[i++] - '0');
-
-    switch (str[i]) {
-    case 'b':
-    case 'f':
-      if (str[i] == 'f' && str[i + 1] != '\0' && str[i + 1] == 'p' &&
-          str[i + 2] != '\0' && str[i + 2] == 's') {
-        size_t start = out->length;
-        snprintf(tmp, sizeof tmp, "%.0f", modeline_fps_value());
-        strbuf_append(out, tmp);
-        strbuf_add_span(out, start, out->length, modeline_fps_face_id());
-        i += 2;
-      } else {
-        strbuf_append(out, buf->name);
-      }
-      break;
-    case 'l':
-      if (!ctx->line)
-        ctx->line = (size_t)line_number_at_pos(buf, ctx->win->point);
-      snprintf(tmp, sizeof tmp, "%zu", ctx->line);
-      strbuf_append(out, tmp);
-      break;
-    case 'c':
-      if (ctx->col == (size_t)-1)
-        ctx->col = compute_col(ctx);
-      snprintf(tmp, sizeof tmp, "%zu", ctx->col);
-      strbuf_append(out, tmp);
-      break;
-    case 'C':
-      if (ctx->col == (size_t)-1)
-        ctx->col = compute_col(ctx);
-      snprintf(tmp, sizeof tmp, "%zu", ctx->col + 1);
-      strbuf_append(out, tmp);
-      break;
-    case 'i':
-      snprintf(tmp, sizeof tmp, "%zu", rope_char_length(buf->rope));
-      strbuf_append(out, tmp);
-      break;
-    case 'F': {
-      Frame *frame = frame_of_window(ctx->win);
-      if (!lisp_get_bool("mode-line-show-frame-number", true) ||
-          live_frame_count() <= 1)
-        break;
-      strbuf_append(out, " [frame ");
-      size_t start = out->length;
-      snprintf(tmp, sizeof tmp, "%llu",
-               (unsigned long long)frame_number(frame));
-      strbuf_append(out, tmp);
-      strbuf_add_span(out, start, out->length,
-                      frame == selected_frame ? FACE_MODE_LINE_ACTIVE
-                                              : FACE_MODE_LINE_INACTIVE);
-      strbuf_append_char(out, ']');
-      break;
+    char buffer[SPEC_BYTES];
+    if (*text == 'M') {
+      Lisp symbol = lisp_symbol("global-mode-string");
+      Lisp value = symbol_value(ctx, symbol);
+      lisp_drop(&symbol);
+      if (value)
+        n += element(ctx, depth, field, remaining, value, properties);
+      lisp_drop(&value);
+    } else if (strncmp(text, "fps", 3) == 0) { // Frames per second
+      Properties colored = *properties;
+      colored.face_id = modeline_fps_face_id();
+      snprintf(buffer, sizeof(buffer), "%*.0f", field, modeline_fps_value());
+      n += emit(ctx, buffer, strlen(buffer), 0, remaining, &colored);
+      ctx->out->shows_fps = true;
+      text += 2;
+    } else if (strncmp(text, "ts", 2) == 0) { // Text scale
+      int scale = text_scale(ctx->buffer);
+      if (scale)
+        snprintf(buffer, sizeof(buffer), "(%+d)", scale);
+      else
+        buffer[0] = '\0';
+      n += emit(ctx, buffer, strlen(buffer), field, remaining, properties);
+      text++;
+    } else {
+      const char *value =
+          decode_spec(ctx, *text, field, buffer, sizeof(buffer));
+      n += emit(ctx, value, strlen(value), field, remaining, properties);
     }
-    case 't':
-      if (str[i + 1] == 's') {
-        static Lisp s_text_scale = 0;
-        Lisp amount = buffer_local_value(
-            lisp_cached_symbol(&s_text_scale, "text-scale-mode-amount"), buf);
-        int scale = lisp_is_integer(amount) ? lisp_to_int(amount) : 0;
-        scale += lisp_get_int("global-text-scale-mode-amount", 0);
-        lisp_drop(&amount);
-        if (scale < GLEMAX_TEXT_SCALE_MIN)
-          scale = GLEMAX_TEXT_SCALE_MIN;
-        if (scale > GLEMAX_TEXT_SCALE_MAX)
-          scale = GLEMAX_TEXT_SCALE_MAX;
-        if (scale != 0) {
-          snprintf(tmp, sizeof tmp, "(%+d)", scale);
-          strbuf_append(out, tmp);
-        }
-        i++;
-      } else {
-        strbuf_append_char(out, '%');
-        strbuf_append_char(out, str[i]);
-      }
-      break;
-    case '*':
-      strbuf_append_char(out, buf->read_only ? '%' : buf->modified ? '*' : '-');
-      break;
-    case '+':
-      strbuf_append_char(out, (buf->modified && buf->read_only) ? '*'
-                              : buf->read_only                  ? '%'
-                              : buf->modified                   ? '*'
-                                                                : '-');
-      break;
-    case '&':
-      strbuf_append_char(out, buf->modified ? '*' : '-');
-      break;
-    case 'p':
-    case 'P':
-      strbuf_append(out, "Top"); // TODO: real scroll %
-      break;
-    case '-': {
-      int n = fw > 0 ? fw : 10;
-      strbuf_ensure(out, n);
-      memset(out->data + out->length, '-', n);
-      out->length += n;
-      out->data[out->length] = '\0';
-      break;
-    }
-    case '%':
-      strbuf_append_char(out, '%');
-      break;
-    default:
-      strbuf_append_char(out, '%');
-      strbuf_append_char(out, str[i]);
-      break;
-    }
-    i++;
+    text++;
   }
+  return n;
 }
 
-static void ml_list(StrBuf *out, Lisp list, Ctx *ctx) {
-  if (!lisp_is_pair(list))
-    return;
+/* Add the plist to PROPERTIES.  An inner face goes over the outer one, and
+ * the other properties replace those outside. */
+static Properties propertize(const Properties *outer, Lisp plist,
+                             int *min_width) {
+  Properties properties = *outer;
+  while (lisp_is_pair(plist) && lisp_is_pair(lisp_cdr_borrowed(plist))) {
+    Lisp key = lisp_car_borrowed(plist);
+    plist = lisp_cdr_borrowed(plist);
+    Lisp value = lisp_car_borrowed(plist);
+    plist = lisp_cdr_borrowed(plist);
+    if (named(key, "face")) {
+      int ids[] = {textprop_face_value_id(value), outer->face_id};
+      if (ids[0] >= 0)
+        properties.face_id = ids[1] >= 0 ? merged_face_id(ids, 2) : ids[0];
+    } else if (named(key, "mouse-face"))
+      properties.mouse_face_id = textprop_face_value_id(value);
+    else if (named(key, "help-echo"))
+      properties.help_echo = value;
+    else if (named(key, "local-map") || named(key, "keymap"))
+      properties.map = value;
+    else if (named(key, "display") && lisp_is_pair(value) &&
+             named(lisp_car_borrowed(value), "min-width")) {
+      Lisp width = lisp_cdr_borrowed(value); // (min-width (COLUMNS))
+      while (lisp_is_pair(width))
+        width = lisp_car_borrowed(width);
+      if (lisp_is_number(width))
+        *min_width = (int)lisp_to_double(width);
+    }
+  }
+  return properties;
+}
+
+/* Text after this point is aligned to the right edge. */
+static void align_right(Ctx *ctx) {
+  ctx->out->align_right_at = ctx->out->length;
+  ctx->out->aligns_right = true;
+  if (ctx->string_target)
+    emit(ctx, " ", 1, 0, 0, &no_properties);
+}
+
+static int cons_element(Ctx *ctx, int depth, int field_width, int precision,
+                        Lisp list, const Properties *properties) {
   Lisp car = lisp_car_borrowed(list);
-
-  if (lisp_is_symbol(car)) {
-    // Intern once — zero-alloc comparisons on every call after first
-    static Lisp s_eval = 0, s_prop = 0;
-    if (lisp_is_eq(car, lisp_cached_symbol(&s_eval, ":eval"))) {
-      if (lisp_is_pair(lisp_cdr_borrowed(list))) {
-        Lisp value = lisp_eval_value(ml_nth_borrowed(list, 1));
-        ml_construct(out, value, ctx);
-        lisp_drop(&value);
-      }
-      return;
-    }
-    if (lisp_is_eq(car, lisp_cached_symbol(&s_prop, ":propertize"))) {
-      if (lisp_is_pair(lisp_cdr_borrowed(list)))
-        ml_construct(out, ml_nth_borrowed(list, 1), ctx);
-      return;
-    }
-
-    // (SYMBOL then-form else-form) conditional
-    Lisp value = lisp_variable_ref(car);
-    bool truthy = lisp_is_true(value);
+  Lisp rest = lisp_cdr_borrowed(list);
+  if (named(car, ":eval")) {
+    if (!lisp_is_pair(rest))
+      return 0;
+    Lisp value = interpret_mode_line_form(lisp_car_borrowed(rest));
+    /* The expansion outlives VALUE, but its spans own what they refer to. */
+    int n = element(ctx, depth, field_width, precision, value, properties);
     lisp_drop(&value);
-    if (truthy) {
-      if (lisp_is_pair(lisp_cdr_borrowed(list)))
-        ml_construct(out, ml_nth_borrowed(list, 1), ctx);
-    } else {
-      if (lisp_is_pair(lisp_cdr_borrowed(list)) &&
-          lisp_is_pair(lisp_cdr_borrowed(lisp_cdr_borrowed(list))))
-        ml_construct(out, ml_nth_borrowed(list, 2), ctx);
+    return n;
+  }
+  if (named(car, ":propertize")) {
+    if (!lisp_is_pair(rest))
+      return 0;
+    int min_width = 0;
+    Properties inner =
+        propertize(properties, lisp_cdr_borrowed(rest), &min_width);
+    if (min_width > field_width)
+      field_width = min_width;
+    return element(ctx, depth, field_width, precision, lisp_car_borrowed(rest),
+                   &inner);
+  }
+  if (lisp_nil_p(car) || lisp_is_symbol(car)) { // (SYMBOL THEN ELSE)
+    if (!lisp_is_pair(rest))
+      return emit(ctx, "*invalid*", 9, field_width, precision, properties);
+    if (lisp_nil_p(car) || !symbol_true(ctx, car))
+      rest = lisp_cdr_borrowed(rest);
+    return element(ctx, depth, field_width, precision,
+                   lisp_is_pair(rest) ? lisp_car_borrowed(rest) : LISP_NIL,
+                   properties);
+  }
+  if (lisp_is_integer(car)) { // (WIDTH REST...)
+    int limit = lisp_to_int(car);
+    if (limit < 0)
+      precision = precision <= 0 || -limit < precision ? -limit : precision;
+    else if (limit > 0) {
+      if (precision > 0 && precision < limit)
+        limit = precision;
+      if (limit > field_width)
+        field_width = limit;
     }
-    return;
+    return element(ctx, depth, field_width, precision, rest, properties);
   }
-
-  if (lisp_is_integer(car)) {
-    // (N form) — width hint, just process form
-    if (lisp_is_pair(lisp_cdr_borrowed(list)))
-      ml_construct(out, ml_nth_borrowed(list, 1), ctx);
-    return;
+  if (!lisp_is_string(car) && !lisp_is_pair(car))
+    return 0;
+  int n = 0;
+  for (; lisp_is_pair(list) && (precision <= 0 || n < precision);
+       list = lisp_cdr_borrowed(list)) {
+    bool last = !lisp_is_pair(lisp_cdr_borrowed(list));
+    n += element(ctx, depth, last ? field_width - n : 0,
+                 precision <= 0 ? 0 : precision - n, lisp_car_borrowed(list),
+                 properties);
   }
-
-  // Plain list — recurse each element
-  while (lisp_is_pair(list)) {
-    ml_construct(out, lisp_car_borrowed(list), ctx);
-    list = lisp_cdr_borrowed(list);
-  }
+  return n;
 }
 
-static void ml_construct(StrBuf *out, Lisp c, Ctx *ctx) {
-  if (lisp_is_false(c) || lisp_is_null(c))
-    return;
-
-  if (lisp_is_string(c)) {
-    char *s = lisp_to_locale_string(c);
-    ml_percent(out, s, ctx);
-    free(s);
-    return;
-  }
-
-  if (lisp_is_symbol(c)) {
-    Lisp val = lisp_variable_ref(c);
-    if (lisp_is_false(val)) {
-      lisp_drop(&val);
-      return;
-    }
-    if (lisp_is_string(val)) {
-      char *s = lisp_to_locale_string(val);
-      ml_percent(out, s, ctx);
-      free(s);
-    } else {
-      ml_construct(out, val, ctx);
-    }
-    lisp_drop(&val);
-    return;
-  }
-
-  if (lisp_is_pair(c)) {
-    ml_list(out, c, ctx);
-    return;
-  }
+/* Expand CONSTRUCT to at least FIELD_WIDTH and, if that is positive, at most
+ * PRECISION characters.  Return how many. */
+static int element(Ctx *ctx, int depth, int field_width, int precision,
+                   Lisp construct, const Properties *properties) {
+  int n = 0;
+  if (++depth > MAX_DEPTH)
+    n = emit(ctx, "*too-deep*", 10, 0, precision, properties);
+  else if (lisp_is_string(construct))
+    n = expand_string(ctx, depth, field_width, precision,
+                      lisp_c_string(construct), properties);
+  else if (lisp_is_pair(construct))
+    n = cons_element(ctx, depth, field_width, precision, construct, properties);
+  else if (named(construct, "mode-line-format-right-align"))
+    align_right(ctx);
+  else if (lisp_is_symbol(construct)) {
+    Lisp value = symbol_value(ctx, construct);
+    /* A string that is a variable's value is shown literally. */
+    if (value && lisp_is_string(value)) {
+      const char *text = lisp_c_string(value);
+      n = emit(ctx, text, strlen(text), 0, precision, properties);
+    } else if (value && !lisp_is_symbol(value) && !lisp_is_procedure(value))
+      n = element(ctx, depth, field_width, precision, value, properties);
+    lisp_drop(&value);
+  } else if (!lisp_nil_p(construct) && !lisp_is_eq(construct, LISP_T))
+    n = emit(ctx, "*invalid*", 9, 0, precision, properties);
+  if (n < field_width)
+    n += emit(ctx, "", 0, field_width - n, 0, &no_properties);
+  return n;
 }
 
 /// API
@@ -411,51 +608,177 @@ bool modeline_format_visible(Buffer *buffer) {
   return visible;
 }
 
-ModeLineText format_mode_line(Window *win) {
-  if (!win || !win->buffer)
-    return (ModeLineText){
-        .text = strdup(""), .spans = NULL, .span_count = 0, .visible = false};
-
-  static Lisp s_tab_width = 0;
-  Lisp tw = buffer_local_value(lisp_cached_symbol(&s_tab_width, "tab-width"),
-                               win->buffer);
-  Lisp format = mode_line_format_value(win->buffer);
-  if (lisp_is_false(format)) {
-    lisp_drop(&format);
-    lisp_drop(&tw);
-    return (ModeLineText){
-        .text = strdup(""), .spans = NULL, .span_count = 0, .visible = false};
-  }
-
+static ModeLineText expand(Window *window, Buffer *buffer, Lisp format,
+                           bool string_target) {
+  ModeLineText out = {.visible = true};
+  static Lisp symbol = 0;
+  Lisp width =
+      buffer_local_value(lisp_cached_symbol(&symbol, "tab-width"), buffer);
   Ctx ctx = {
-      .win = win,
-      .buf = win->buffer,
-      .tab_width = (lisp_is_integer(tw) && lisp_to_size_t(tw) > 0)
-                       ? lisp_to_size_t(tw)
+      .out = &out,
+      .window = window,
+      .buffer = buffer,
+      .point = window->buffer == buffer && !window->is_selected
+                   ? window->point
+                   : buffer->pt,
+      .tab_width = lisp_is_integer(width) && lisp_to_int(width) > 0
+                       ? lisp_to_size_t(width)
                        : 8,
-      .line = 0,
-      .col = (size_t)-1,
+      .string_target = string_target,
   };
+  lisp_drop(&width);
+  /* Forms run with the window and its buffer current. */
+  Buffer *saved_buffer = current_buffer;
+  size_t saved_point = buffer->pt;
+  Window *saved_window = selected_frame->wm.selected;
+  current_buffer = buffer;
+  buffer->pt = ctx.point;
+  selected_frame->wm.selected = window;
+  element(&ctx, 0, 0, 0, format, &no_properties);
+  selected_frame->wm.selected = saved_window;
+  buffer->pt = saved_point;
+  current_buffer = saved_buffer;
+  if (!out.text)
+    out.text = calloc(1, 1);
+  return out;
+}
 
-  StrBuf buf;
-  strbuf_init(&buf);
-  ml_construct(&buf, format, &ctx);
+ModeLineText format_mode_line(Window *window) {
+  if (!window || !window->buffer)
+    return (ModeLineText){0};
+  Lisp format = mode_line_format_value(window->buffer);
+  ModeLineText line = {0};
+  if (!lisp_is_false(format))
+    line = expand(window, window->buffer, format, false);
   lisp_drop(&format);
-  lisp_drop(&tw);
-  if (!buf.data)
-    buf.data = strdup("");
-  return (ModeLineText){
-      .text = buf.data,
-      .spans = buf.spans,
-      .span_count = buf.span_count,
-      .visible = true,
-  };
+  return line;
 }
 
 void free_mode_line_text(ModeLineText *line) {
   if (!line)
     return;
+  for (size_t i = 0; i < line->span_count; i++) {
+    lisp_drop(&line->spans[i].help_echo);
+    lisp_drop(&line->spans[i].map);
+  }
   free(line->text);
   free(line->spans);
   *line = (ModeLineText){0};
+}
+
+/// Reuse
+
+/* Everything that the usual constructs show.  Commands and timers can change
+ * any variable, and advance the tick. */
+typedef struct State {
+  uint64_t generation, edits, tick;
+  Window *window;
+  Buffer *buffer;
+  size_t point;
+  double shown_at;
+  float width, height, scrolly;
+  unsigned frames;
+  bool selected, modified, read_only;
+} State;
+
+typedef struct Expansion {
+  State state;
+  ModeLineText line;
+  float fps;
+} Expansion;
+
+enum { EXPANSIONS = 32 };
+static Expansion expansions[EXPANSIONS];
+static uint64_t update_tick;
+
+/* Forms may read the clock or a file, so nothing is kept longer than this. */
+static const double maximum_age = 0.5;
+
+void force_mode_line_update(void) { update_tick++; }
+
+ModeLineText *window_mode_line(Window *window) {
+  Buffer *buffer = window->buffer;
+  double now = getTime();
+  State state;
+  memset(&state, 0, sizeof(state));
+  state.generation = window->foreign_generation;
+  state.edits = buffer->edit_serial;
+  state.tick = update_tick;
+  state.window = window;
+  state.buffer = buffer;
+  state.point = window->is_selected ? buffer->pt : window->point;
+  state.width = window->width;
+  state.height = window->height;
+  state.scrolly = window->scrolly;
+  state.frames = (unsigned)live_frame_count();
+  state.selected = window->is_selected;
+  state.modified = buffer->modified;
+  state.read_only = buffer->read_only;
+
+  Expansion *entry = NULL, *oldest = &expansions[0];
+  for (size_t i = 0; i < EXPANSIONS && !entry; i++) {
+    if (expansions[i].state.window == window)
+      entry = &expansions[i];
+    else if (expansions[i].state.shown_at < oldest->state.shown_at)
+      oldest = &expansions[i];
+  }
+  if (!entry)
+    entry = oldest;
+  state.shown_at = entry->state.shown_at;
+  if (memcmp(&state, &entry->state, sizeof(state)) == 0 &&
+      now - state.shown_at < maximum_age &&
+      (!entry->line.shows_fps || entry->fps == modeline_fps_value()))
+    return &entry->line;
+  free_mode_line_text(&entry->line);
+  state.shown_at = now;
+  entry->state = state;
+  entry->fps = modeline_fps_value();
+  entry->line = format_mode_line(window);
+  return &entry->line;
+}
+
+ModeLineSpan *mode_line_span_at(Window *window, float x) {
+  ModeLineText *line = window_mode_line(window);
+  for (size_t i = 0; i < line->span_count; i++)
+    if (x >= line->spans[i].left && x < line->spans[i].right)
+      return &line->spans[i];
+  return NULL;
+}
+
+const char *mode_line_span_command(const ModeLineSpan *span,
+                                   const char *button) {
+  for (Lisp map = span ? span->map : LISP_NIL; lisp_is_pair(map);
+       map = lisp_cdr_borrowed(map)) {
+    Lisp binding = lisp_car_borrowed(map);
+    if (lisp_is_pair(binding) && named(lisp_car_borrowed(binding), button) &&
+        lisp_is_symbol(lisp_cdr_borrowed(binding)))
+      return lisp_symbol_name(lisp_cdr_borrowed(binding));
+  }
+  return NULL;
+}
+
+/* (format-mode-line FORMAT &optional FACE WINDOW BUFFER) */
+static Lisp lisp_format_mode_line(Lisp format, Lisp face, Lisp window,
+                                  Lisp buffer) {
+  (void)face; // Strings carry no properties
+  Window *shown = window_arg("format-mode-line", 3, window);
+  Buffer *text = LISP_UNBOUND_P(buffer) || lisp_is_false(buffer)
+                     ? shown->buffer
+                     : lisp_to_buffer(buffer);
+  ModeLineText line = expand(shown, text, format, true);
+  Lisp result = lisp_from_utf8_string(line.text ? line.text : "");
+  free_mode_line_text(&line);
+  return result;
+}
+
+static Lisp lisp_force_mode_line_update(Lisp all) {
+  (void)all;
+  force_mode_line_update();
+  return lisp_own(LISP_NIL);
+}
+
+void init_modeline_bindings(void) {
+  lisp_c_define_gsubr("format-mode-line", 1, 3, 0, lisp_format_mode_line);
+  lisp_c_define_gsubr("force-mode-line-update", 0, 1, 0,
+                      lisp_force_mode_line_update);
 }

@@ -1,4 +1,6 @@
-#include "lisp.h"
+#include "buffer.h"
+#include "condition.h"
+#include "lisp_internal.h"
 
 const char *test_last_runtime_callback_error;
 
@@ -35,3 +37,15 @@ void message_with_text_property(const char *text, Lisp prop, Lisp value) {
     (void)prop;
     (void)value;
 }
+
+/* There are no buffers and no control structures here. */
+void buffer_locals_enter(void) {}
+void buffer_locals_refresh(void) {}
+void buffer_locals_unload(void) {}
+
+ImagePrimitive condition_primitive(const char *name) {
+    (void)name;
+    return NULL;
+}
+
+char *condition_take_host_error(void) { return lisp_take_error(); }

@@ -1,4 +1,5 @@
 #include "minibuf.h"
+#include "vertico.h"
 #include "buffer.h"
 #include "buffer_edit.h"
 #include "completion.h"
@@ -70,12 +71,6 @@ static void truncate_completion_text_end(char **text, size_t max_chars);
 // Global completion state
 static Lisp completion_collection = NULL;
 static Lisp completion_predicate = NULL;
-static size_t vertico_rendered_start = 0;
-static bool vertico_candidates_rendered = false;
-static bool vertico_enabled = false;
-static Lisp vertico_render_function = NULL;
-static int vertico_selected_index = -1;
-static char *vertico_last_input = NULL;
 static bool vertico_profile_active = false;
 static double vertico_annotation_profile_ms = 0.0;
 static size_t vertico_annotation_profile_calls = 0;
@@ -86,6 +81,7 @@ static double vertico_symbol_profile_ms = 0.0;
 static double vertico_binding_read_profile_ms = 0.0;
 static double vertico_buffer_value_profile_ms = 0.0;
 static Lisp all_completions_internal(const char *input, Lisp collection);
+static bool is_exact_completion(const char *string, Lisp collection);
 static void insert_completion_into_minibuffer(const char *completion);
 
 static double vertico_profile_elapsed_ms(struct timespec start) {
@@ -116,6 +112,40 @@ static MinibufferCompletionDisplay completion_display =
  * only for the duration of that synchronous minibuffer read so the same
  * completion provider can still be called directly with default-directory. */
 static const char *file_name_completion_base_directory = NULL;
+/* Set by the caller for one read: whether input that matches no candidate may
+ * be submitted, as when naming a buffer to create, and the default value. */
+static bool completion_accepts_new_input = false;
+static const char *completion_default = NULL;
+
+void minibuffer_set_read_options(bool accept_new_input,
+                                 const char *default_value) {
+  completion_accepts_new_input = accept_new_input;
+  completion_default = default_value;
+}
+
+static Lisp completion_history = NULL;
+
+const MinibufferCompletion *minibuffer_completion(void) {
+  static MinibufferCompletion completion;
+  completion = (MinibufferCompletion){
+      .collection = completion_collection,
+      .history = completion_history,
+      .directory = file_name_completion_base_directory,
+      .initial = completion_default,
+      .requires_match =
+          !completion_accepts_new_input &&
+          !file_name_completion_base_directory &&
+          completion_display != MINIBUFFER_COMPLETION_EXPRESSION_MARGINALIA};
+  return &completion;
+}
+
+Lisp minibuffer_completion_matches(const char *input) {
+  return all_completions_internal(input, completion_collection);
+}
+
+bool minibuffer_completion_test(const char *input) {
+  return is_exact_completion(input, completion_collection);
+}
 
 static char *abbreviate_home_path(const char *path) {
   if (!path)
@@ -175,8 +205,9 @@ static Lisp file_name_completion_collection(const char *input) {
                            ? lisp_to_locale_string(default_directory)
                            : strdup("./");
   lisp_drop(&default_directory);
-  if (!default_text)
-    default_text = strdup("./");
+  char *expanded_default = expand_tilde(default_text ? default_text : "./");
+  free(default_text);
+  default_text = expanded_default ? expanded_default : strdup("./");
   const char *base_directory = file_name_completion_base_directory
                                    ? file_name_completion_base_directory
                                    : default_text;
@@ -367,9 +398,9 @@ static Lisp lisp_read_file_name(Lisp prompt, Lisp directory) {
       }
     }
   }
-  char *input = read_from_minibuffer_with_completion(
+  char *input = read_from_minibuffer_with_completion_display(
       prompt_text ? prompt_text : "File: ", initial_directory, completion,
-      LISP_NIL, history);
+      LISP_NIL, history, MINIBUFFER_COMPLETION_FILE_MARGINALIA);
   file_name_completion_base_directory = NULL;
   free(initial_directory);
   free(prompt_text);
@@ -839,11 +870,7 @@ void deactivate_minibuffer() {
     return;
   run_scheme_hook("minibuffer-exit-hook");
   selected_frame->wm.minibuffer_active = false;
-  vertico_candidates_rendered = false;
-  vertico_rendered_start = 0;
-  vertico_selected_index = -1;
-  free(vertico_last_input);
-  vertico_last_input = NULL;
+  vertico_reset();
 
   // Clear minibuffer content
   if (selected_frame->wm.minibuffer_window->buffer) {
@@ -860,8 +887,8 @@ void deactivate_minibuffer() {
   }
 
   // Force minibuffer to recalculate and reset to single line height
+  selected_frame->wm.minibuffer_grown_height = 0.0f;
   selected_frame->wm.minibuffer_window->height = selected_frame->line_height;
-  selected_frame->wm.last_minibuffer_height = -1.0f;
   wm_recalculate_layout();
 
   selected_frame->wm.minibuffer_window->is_selected = false;
@@ -903,8 +930,7 @@ char *get_minibuffer_contents() {
   size_t total_len = rope_char_length(mb->rope);
   if (total_len == 0)
     return strdup("");
-  size_t input_end =
-      vertico_candidates_rendered ? vertico_rendered_start : total_len;
+  size_t input_end = vertico_input_end(total_len);
 
   // Find where the prompt ends (last char with field property + 1)
   size_t prompt_end = 0;
@@ -939,240 +965,23 @@ char *get_minibuffer_contents() {
   return buffer;
 }
 
-static bool vertico_mode_active(void) {
-  return selected_frame && selected_frame->wm.minibuffer_active &&
-         vertico_enabled && lisp_is_true(completion_collection);
-}
-
-static void minibuffer_vertico_clear(void) {
-  if (!vertico_candidates_rendered || !selected_frame ||
-      !selected_frame->wm.minibuffer_window)
-    return;
-
-  Buffer *mb = selected_frame->wm.minibuffer_window->buffer;
-  size_t total = rope_char_length(mb->rope);
-  if (vertico_rendered_start < total) {
-    remove_text_properties(mb, vertico_rendered_start, total);
-    mb->rope = rope_delete_chars(mb->rope, vertico_rendered_start,
-                                 total - vertico_rendered_start);
+/* The minibuffer input that choosing CANDIDATE stands for.  File names are
+ * completed one directory at a time and listed without the directory already
+ * typed, so that part of INPUT is kept.  Takes ownership of CANDIDATE. */
+static char *completion_full_input(const char *input, char *candidate) {
+  const char *slash = strrchr(input, '/');
+  if (!candidate || !file_name_completion_base_directory || !slash)
+    return candidate;
+  size_t directory = (size_t)(slash - input) + 1;
+  if (strncmp(candidate, input, directory) == 0)
+    return candidate;
+  char *full = malloc(directory + strlen(candidate) + 1);
+  if (full) {
+    memcpy(full, input, directory);
+    strcpy(full + directory, candidate);
   }
-  vertico_candidates_rendered = false;
-  if (mb->pt > vertico_rendered_start)
-    mb->pt = vertico_rendered_start;
-  selected_frame->wm.minibuffer_window->point = mb->pt;
-  vertico_rendered_start = 0;
-
-  Font *font = get_face_font(get_face(FACE_DEFAULT));
-  selected_frame->wm.minibuffer_window->height = font->ascent + font->descent;
-  selected_frame->wm.last_minibuffer_height = -1.0f;
-  wm_recalculate_layout();
-}
-
-static void minibuffer_vertico_render(void) {
-  if (!vertico_mode_active() || !lisp_is_procedure(vertico_render_function))
-    return;
-
-  bool profile = getenv("GLEMAX_PROFILE_COMPLETION_RENDER") != NULL;
-  struct timespec profile_start = {0}, profile_now = {0}, profile_matches = {0};
-  struct timespec profile_callback_done = {0};
-  if (profile)
-    clock_gettime(CLOCK_MONOTONIC, &profile_start);
-
-  minibuffer_vertico_clear();
-  char *input = get_minibuffer_contents();
-  if (!input)
-    input = strdup("");
-  if (!vertico_last_input || strcmp(vertico_last_input, input) != 0) {
-    static Lisp preselect_variable;
-    static Lisp prompt_symbol;
-    lisp_cached_symbol(&preselect_variable, "vertico-preselect");
-    lisp_cached_symbol(&prompt_symbol, "prompt");
-    Lisp preselect = lisp_variable_ref(preselect_variable);
-    bool prompt_selected = lisp_is_eq(preselect, prompt_symbol);
-    lisp_drop(&preselect);
-    free(vertico_last_input);
-    vertico_last_input = strdup(input);
-    vertico_selected_index = prompt_selected ? -1 : 0;
-  }
-
-  Lisp matches = all_completions_internal(input, completion_collection);
-  if (profile)
-    clock_gettime(CLOCK_MONOTONIC, &profile_matches);
-  int total = (int)lisp_length(matches);
-  if (total == 0) {
-    vertico_selected_index = -1;
-    lisp_drop(&matches);
-    free(input);
-    return;
-  }
-  if (vertico_selected_index >= total)
-    vertico_selected_index = total - 1;
-
-  Buffer *mb = selected_frame->wm.minibuffer_window->buffer;
-  size_t input_end = rope_char_length(mb->rope);
-  vertico_rendered_start = input_end;
-  vertico_candidates_rendered = true;
-  mb->rope = rope_insert_chars(mb->rope, input_end, "\n", 1);
-
-  Lisp input_value = lisp_from_locale_string(input);
-  Lisp state =
-      lisp_list_4(input_value, matches, lisp_from_int(vertico_selected_index),
-                  lisp_from_int(total));
-  lisp_drop(&input_value);
-
-  Buffer *saved_buffer = current_buffer;
-  size_t saved_point = mb->pt;
-  current_buffer = mb;
-  mb->pt = input_end;
-  selected_frame->wm.minibuffer_window->point = input_end;
-  Lisp render_result = LISP_UNSPECIFIED;
-  vertico_annotation_profile_ms = 0.0;
-  vertico_annotation_profile_calls = 0;
-  vertico_variable_lookup_profile_ms = 0.0;
-  vertico_value_format_profile_ms = 0.0;
-  vertico_documentation_profile_ms = 0.0;
-  vertico_symbol_profile_ms = 0.0;
-  vertico_binding_read_profile_ms = 0.0;
-  vertico_buffer_value_profile_ms = 0.0;
-  vertico_profile_active = profile;
-  LISP_PROTECT(
-      vertico_render_frame,
-      { render_result = lisp_call_1(vertico_render_function, state); },
-      {
-        char *error = lisp_take_error();
-        fprintf(stderr, "minibuffer renderer error: %s\n",
-                error ? error : "unknown error");
-        free(error);
-      });
-  vertico_profile_active = false;
-  lisp_drop(&render_result);
-  lisp_drop(&state);
-  lisp_drop(&matches);
-  free(input);
-  current_buffer = saved_buffer;
-  mb->pt = saved_point;
-  selected_frame->wm.minibuffer_window->point = saved_point;
-  if (profile)
-    clock_gettime(CLOCK_MONOTONIC, &profile_callback_done);
-
-  size_t rendered_lines = 1;
-  size_t end = rope_char_length(mb->rope);
-  if (end > input_end) {
-    rope_iter_t iter;
-    rope_iter_init(&iter, mb->rope, input_end);
-    uint32_t ch;
-    while (rope_iter_next_char(&iter, &ch))
-      if (ch == '\n')
-        rendered_lines++;
-    rope_iter_destroy(&iter);
-  }
-  Font *font = get_face_font(get_face(FACE_DEFAULT));
-  bool resize = lisp_get_bool("vertico-resize", true);
-  selected_frame->wm.minibuffer_window->height =
-      (float)(resize ? rendered_lines : 1) * (font->ascent + font->descent);
-  selected_frame->wm.last_minibuffer_height = -1.0f;
-  wm_recalculate_layout();
-
-  if (profile) {
-    clock_gettime(CLOCK_MONOTONIC, &profile_now);
-    fprintf(
-        stderr,
-        "vertico-render candidates=%d match_ms=%.3f callback_ms=%.3f "
-        "annotation_calls=%zu annotation_ms=%.3f layout_ms=%.3f "
-        "variable_lookup_ms=%.3f value_format_ms=%.3f "
-        "documentation_ms=%.3f symbol_ms=%.3f binding_read_ms=%.3f "
-        "buffer_value_ms=%.3f "
-        "callback-layout_ms=%.3f total_ms=%.3f\n",
-        total,
-        (double)(profile_matches.tv_sec - profile_start.tv_sec) * 1000.0 +
-            (double)(profile_matches.tv_nsec - profile_start.tv_nsec) /
-                1000000.0,
-        (double)(profile_callback_done.tv_sec - profile_matches.tv_sec) *
-                1000.0 +
-            (double)(profile_callback_done.tv_nsec - profile_matches.tv_nsec) /
-                1000000.0,
-        vertico_annotation_profile_calls, vertico_annotation_profile_ms,
-        (double)(profile_now.tv_sec - profile_callback_done.tv_sec) * 1000.0 +
-            (double)(profile_now.tv_nsec - profile_callback_done.tv_nsec) /
-                1000000.0,
-        vertico_variable_lookup_profile_ms, vertico_value_format_profile_ms,
-        vertico_documentation_profile_ms, vertico_symbol_profile_ms,
-        vertico_binding_read_profile_ms, vertico_buffer_value_profile_ms,
-        (double)(profile_now.tv_sec - profile_matches.tv_sec) * 1000.0 +
-            (double)(profile_now.tv_nsec - profile_matches.tv_nsec) / 1000000.0,
-        (double)(profile_now.tv_sec - profile_start.tv_sec) * 1000.0 +
-            (double)(profile_now.tv_nsec - profile_start.tv_nsec) / 1000000.0);
-  }
-}
-
-static char *minibuffer_vertico_candidate(void) {
-  if (!vertico_mode_active() || vertico_selected_index < 0)
-    return NULL;
-  char *input = get_minibuffer_contents();
-  if (!input)
-    input = strdup("");
-  Lisp matches = all_completions_internal(input, completion_collection);
-  free(input);
-  Lisp tail = matches;
-  for (int index = 0; index < vertico_selected_index && lisp_is_pair(tail);
-       index++) {
-    Lisp next = lisp_cdr(tail);
-    lisp_drop(&tail);
-    tail = next;
-  }
-  char *candidate = NULL;
-  if (lisp_is_pair(tail)) {
-    Lisp item = lisp_car(tail);
-    if (lisp_is_symbol(item)) {
-      Lisp string = lisp_symbol_to_string(item);
-      lisp_drop(&item);
-      item = string;
-    }
-    if (lisp_is_string(item))
-      candidate = lisp_to_locale_string(item);
-    lisp_drop(&item);
-  }
-  lisp_drop(&tail);
-  lisp_drop(&matches);
-  return candidate;
-}
-
-bool minibuffer_vertico_mouse_select_at_point(void) {
-  if (!vertico_mode_active() || !selected_frame ||
-      !selected_frame->wm.minibuffer_active ||
-      !selected_frame->wm.minibuffer_window)
-    return false;
-
-  Buffer *minibuffer = selected_frame->wm.minibuffer_window->buffer;
-  if (!minibuffer || current_buffer != minibuffer)
-    return false;
-
-  Lisp index_property = lisp_from_locale_symbol("vertico-index");
-  Lisp index_value =
-      get_text_property(minibuffer, minibuffer->pt, index_property);
-  lisp_drop(&index_property);
-  if (!lisp_is_integer(index_value)) {
-    lisp_drop(&index_value);
-    return false;
-  }
-  int index = lisp_to_int(index_value);
-  lisp_drop(&index_value);
-  if (index < 0)
-    return false;
-
-  char *input = get_minibuffer_contents();
-  if (!input)
-    input = strdup("");
-  Lisp matches = all_completions_internal(input, completion_collection);
-  free(input);
-  int total = (int)lisp_length(matches);
-  lisp_drop(&matches);
-  if (index >= total)
-    return false;
-
-  vertico_selected_index = (int)index;
-  minibuffer_vertico_render();
-  return true;
+  free(candidate);
+  return full;
 }
 
 /// Completion
@@ -1811,23 +1620,13 @@ static char *theme_completion_description(const char *name,
   bool loaded = theme_cache &&
                 lisp_is_true(lisp_member(symbol, theme_cache->enabled_themes));
   const char *status = loaded ? "Loaded" : "";
-  const char *description =
-      theme && theme->description ? theme->description : "Custom theme";
-  const char *suffixes[] = {".mon", "-theme.mon"};
-  char *path = NULL;
-  for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]) && !path; i++) {
-    size_t path_length =
-        strlen("./etc/themes/") + strlen(name) + strlen(suffixes[i]) + 1;
-    char *candidate = malloc(path_length);
-    if (candidate) {
-      snprintf(candidate, path_length, "./etc/themes/%s%s", name, suffixes[i]);
-      struct stat st;
-      if (stat(candidate, &st) == 0 && S_ISREG(st.st_mode))
-        path = candidate;
-      else
-        free(candidate);
-    }
-  }
+  char *path = theme_file(name);
+  char *file_description = NULL;
+  if (!theme && path)
+    file_description = theme_file_description(path);
+  const char *description = theme && theme->description ? theme->description
+                            : file_description          ? file_description
+                                                        : "Custom theme";
   if (!path)
     path = strdup("");
   if (!path) {
@@ -1836,6 +1635,7 @@ static char *theme_completion_description(const char *name,
   }
   truncate_completion_text(&path, 96);
   char *flat_description = strdup(description);
+  free(file_description);
   if (!flat_description) {
     free(path);
     lisp_drop(&symbol);
@@ -1863,6 +1663,176 @@ static char *theme_completion_description(const char *name,
   free(path);
   lisp_drop(&symbol);
   return row;
+}
+
+/* Marginalia limits a field to half the window. */
+static size_t annotation_field_width(void) {
+  size_t half = (size_t)(selected_frame->wm.minibuffer_window->width /
+                         selected_frame->column_width / 2);
+  return half < 80 ? half : 80;
+}
+
+/* The first line of a command's documentation. */
+static char *command_completion_description(const char *name,
+                                            VariableCompletionStyle *style) {
+  const char *text = glemax_monad_image_documentation(lisp_monad_image(), name);
+  char *documentation = NULL;
+  if (text && *text) {
+    documentation = strndup(text, strcspn(text, "\n"));
+  } else {
+    bool bound = false;
+    Lisp procedure = lisp_lookup(name, &bound);
+    if (bound && lisp_is_procedure(procedure)) {
+      static Lisp property;
+      Lisp doc = lisp_procedure_property(
+          procedure, lisp_cached_symbol(&property, "documentation"));
+      documentation = lisp_is_string(doc) ? lisp_to_locale_string(doc) : NULL;
+      if (documentation)
+        documentation[strcspn(documentation, "\n")] = '\0';
+      lisp_drop(&doc);
+    }
+    lisp_drop(&procedure);
+  }
+  if (!documentation)
+    return strdup("");
+  truncate_completion_text_end(&documentation, annotation_field_width());
+  style->documentation_face = completion_face_id_or("marginalia-documentation",
+                                                    FACE_COMPLETIONS_ANNOTATIONS);
+  style->documentation_chars =
+      completion_char_count(documentation, strlen(documentation));
+  return documentation;
+}
+
+static void format_file_size(char *out, size_t capacity, off_t bytes) {
+  static const char suffixes[] = " kMGTPE";
+  double size = (double)bytes;
+  size_t unit = 0;
+  while (size >= 1024.0 && suffixes[unit + 1]) {
+    size /= 1024.0;
+    unit++;
+  }
+  if (!unit)
+    snprintf(out, capacity, "%d", (int)size);
+  else
+    snprintf(out, capacity, size < 10.0 ? "%.1f%c" : "%.0f%c", size,
+             suffixes[unit]);
+}
+
+/* Recent times are relative, as Marginalia shows them. */
+static void format_file_time(char *out, size_t capacity, time_t time_value) {
+  time_t now = time(NULL);
+  double age = difftime(now, time_value);
+  if (age >= 0 && age < 2 * 24 * 60 * 60) {
+    static const struct {
+      int seconds;
+      const char *name;
+    } units[] = {{86400, "day"}, {3600, "hour"}, {60, "min"}, {1, "sec"}};
+    for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
+      int count = (int)age / units[i].seconds;
+      if (count || units[i].seconds == 1) {
+        snprintf(out, capacity, "%d %s%s ago", count, units[i].name,
+                 count == 1 ? "" : "s");
+        return;
+      }
+    }
+  }
+  struct tm then, today;
+  localtime_r(&time_value, &then);
+  localtime_r(&now, &today);
+  strftime(out, capacity,
+           then.tm_year == today.tm_year ? "%b %d %H:%M" : "%Y %b %d", &then);
+}
+
+static void file_mode_string(char out[11], mode_t mode) {
+  out[0] = S_ISDIR(mode) ? 'd' : S_ISLNK(mode) ? 'l' : '-';
+  for (int bit = 0; bit < 9; bit++)
+    out[bit + 1] = mode & (0400u >> bit) ? "rwx"[bit % 3] : '-';
+  out[10] = '\0';
+}
+
+/* Permissions, size and modification time. */
+static char *file_completion_description(const char *name,
+                                         VariableCompletionStyle *style) {
+  char *input = get_minibuffer_contents();
+  char *full = completion_full_input(input ? input : "", strdup(name));
+  char *path = full ? expand_tilde(full) : NULL;
+  struct stat status;
+  char *description = NULL;
+  if (path && lstat(path, &status) == 0) {
+    char mode[11], size[16], date[32];
+    file_mode_string(mode, status.st_mode);
+    format_file_size(size, sizeof(size), status.st_size);
+    format_file_time(date, sizeof(date), status.st_mtime);
+    if (asprintf(&description, "%s  %7s  %12s", mode, size, date) < 0)
+      description = NULL;
+    style->type_face = completion_face_id_or("marginalia-file-priv-read",
+                                             FACE_FONT_LOCK_TYPE);
+    style->type_chars = 10;
+    style->value_face =
+        completion_face_id_or("marginalia-size", FACE_FONT_LOCK_NUMBER);
+    style->value_start = 12;
+    style->value_chars = 7;
+    style->documentation_face =
+        completion_face_id_or("marginalia-date", FACE_FONT_LOCK_KEYWORD);
+    style->documentation_start = 21;
+    style->documentation_chars =
+        description ? strlen(description) - 21 : 0;
+  }
+  free(path);
+  free(full);
+  free(input);
+  return description;
+}
+
+/* Modification status, major mode and visited file. */
+static char *buffer_completion_description(const char *name,
+                                           VariableCompletionStyle *style) {
+  Buffer *buffer = get_buffer(name);
+  if (!buffer)
+    return NULL;
+  static Lisp variable;
+  Lisp mode = buffer_local_value(lisp_cached_symbol(&variable, "major-mode"),
+                                 buffer);
+  char size[16];
+  format_file_size(size, sizeof(size), (off_t)rope_byte_length(buffer->rope));
+  char *file =
+      buffer->filename ? abbreviate_home_path(buffer->filename) : strdup("");
+  if (file)
+    truncate_completion_text(&file, annotation_field_width() / 2);
+  char *description = NULL;
+  if (asprintf(&description, "%s%s %7s  %-20.20s  %s",
+               buffer->modified ? "*" : " ", buffer->read_only ? "%" : " ",
+               size, lisp_is_symbol(mode) ? lisp_symbol_name(mode) : "",
+               file ? file : "") < 0)
+    description = NULL;
+  style->type_face =
+      completion_face_id_or("marginalia-size", FACE_FONT_LOCK_NUMBER);
+  style->type_chars = 10;
+  style->value_face =
+      completion_face_id_or("marginalia-mode", FACE_FONT_LOCK_KEYWORD);
+  style->value_start = 12;
+  style->value_chars = 20;
+  style->documentation_face = completion_face_id_or(
+      "marginalia-file-name", FACE_COMPLETIONS_ANNOTATIONS);
+  style->documentation_start = 34;
+  style->documentation_chars = file ? completion_char_count(file, strlen(file)) : 0;
+  free(file);
+  return description;
+}
+
+/* First key sequence that runs the command NAME, as in `where-is-internal'. */
+static const char *command_key(const char *name) {
+  KeyChordMap *saved = selected_frame->wm.previous_window
+                           ? selected_frame->wm.previous_window->buffer->keymap
+                           : NULL;
+  KeyChordMap *maps[] = {saved, &keymap};
+  for (size_t m = 0; m < sizeof(maps) / sizeof(maps[0]); m++)
+    for (size_t i = 0; maps[m] && i < maps[m]->count; i++) {
+      const KeyChordBinding *binding = &maps[m]->bindings[i];
+      if (binding->command_name && strcmp(binding->command_name, name) == 0)
+        return binding->notation;
+    }
+  return NULL;
 }
 
 static void display_completions(Lisp completions, const char *input) {
@@ -2451,14 +2421,14 @@ void minibuffer_complete() {
   if (!selected_frame->wm.minibuffer_active)
     return;
 
-  if (vertico_mode_active() && vertico_selected_index >= 0) {
-    char *candidate = minibuffer_vertico_candidate();
-    if (candidate) {
-      minibuffer_vertico_clear();
-      insert_completion_into_minibuffer(candidate);
-      free(candidate);
-      return;
+  if (vertico_active()) {
+    char *input = vertico_insertion();
+    if (input) {
+      vertico_clear();
+      insert_completion_into_minibuffer(input);
+      free(input);
     }
+    return;
   }
 
   if (lisp_is_false(completion_collection)) {
@@ -2648,49 +2618,34 @@ void minibuffer_complete() {
   free(input);
 }
 
+/* Submit INPUT, which is taken over, if the reader accepts it. */
+static void minibuffer_submit(char *input) {
+  if (!input)
+    input = strdup("");
+  const MinibufferCompletion *completion = minibuffer_completion();
+  /* Empty input lets the caller apply its default. */
+  if (*input && lisp_is_true(completion->collection) &&
+      completion->requires_match && !minibuffer_completion_test(input)) {
+    message("Match required");
+    free(input);
+    return;
+  }
+  free(minibuffer_result);
+  minibuffer_result = input;
+  minibuffer_exit_requested = true;
+  minibuffer_abort_requested = false;
+}
+
 void minibuffer_complete_and_exit() {
   if (!selected_frame->wm.minibuffer_active)
     return;
+  char *candidate = vertico_active() ? vertico_candidate() : NULL;
+  minibuffer_submit(candidate ? candidate : get_minibuffer_contents());
+}
 
-  if (vertico_mode_active() && vertico_selected_index >= 0) {
-    char *candidate = minibuffer_vertico_candidate();
-    if (candidate) {
-      minibuffer_result = candidate;
-      minibuffer_exit_requested = true;
-      minibuffer_abort_requested = false;
-      return;
-    }
-  }
-
-  if (lisp_is_false(completion_collection)) {
-    minibuffer_result = get_minibuffer_contents();
-    minibuffer_exit_requested = true;
-    minibuffer_abort_requested = false;
-    return;
-  }
-
-  char *input = get_minibuffer_contents();
-  if (!input)
-    input = strdup("");
-
-  // Empty input — exit with empty string so caller can apply its default
-  if (*input == '\0') {
-    minibuffer_result = input;
-    minibuffer_exit_requested = true;
-    minibuffer_abort_requested = false;
-    return;
-  }
-
-  bool exact_match = is_exact_completion(input, completion_collection);
-  if (exact_match ||
-      completion_display == MINIBUFFER_COMPLETION_EXPRESSION_MARGINALIA) {
-    minibuffer_result = input;
-    minibuffer_exit_requested = true;
-    minibuffer_abort_requested = false;
-  } else {
-    message("No match");
-    free(input);
-  }
+static void minibuffer_exit_input(void) {
+  if (selected_frame->wm.minibuffer_active)
+    minibuffer_submit(get_minibuffer_contents());
 }
 
 static char *batch_read_from_stdin(const char *prompt,
@@ -2713,6 +2668,7 @@ char *read_from_minibuffer_with_completion_display(
   completion_predicate = predicate;
   MinibufferCompletionDisplay previous_display = completion_display;
   completion_display = display;
+  completion_history = hist;
 
   // Read from minibuffer with history
   char *result =
@@ -2723,6 +2679,7 @@ char *read_from_minibuffer_with_completion_display(
   // Clear completion state
   completion_collection = LISP_NIL;
   completion_predicate = LISP_NIL;
+  completion_history = NULL;
   completion_display = previous_display;
 
   return result;
@@ -2891,21 +2848,23 @@ void execute_extended_command() {
     message("M-x is unavailable in batch mode");
     return;
   }
-  bool had_prefix = prefix_arg_is_set();
-  int arg = get_prefix_arg();
-  bool raw_prefix = get_raw_prefix_arg();
+  PrefixArg argument = prefix_arg();
 
   /* M-x consumes the prefix used to invoke it, but passes that prefix once
    * to the selected command.  Repeating the selected command |ARG| times is
    * observably different for virtually every non-idempotent command. */
-  clear_prefix_arg();
-  set_raw_prefix_arg(false);
-
   char prompt[64];
-  if (had_prefix)
-    snprintf(prompt, sizeof(prompt), "%d M-x ", arg);
+  if (argument.kind == PREFIX_REPEAT && argument.value == 4)
+    snprintf(prompt, sizeof(prompt), "C-u M-x ");
+  else if (argument.kind == PREFIX_REPEAT)
+    snprintf(prompt, sizeof(prompt), "(%d) M-x ", argument.value);
+  else if (argument.kind == PREFIX_MINUS)
+    snprintf(prompt, sizeof(prompt), "- M-x ");
+  else if (argument.kind == PREFIX_NUMBER)
+    snprintf(prompt, sizeof(prompt), "%d M-x ", argument.value);
   else
     snprintf(prompt, sizeof(prompt), "M-x ");
+  clear_prefix_arg();
 
   /* M-x completion comes from the native definition index.  Do not ask
    * the embedded image to enumerate a legacy module obarray: those
@@ -2913,8 +2872,9 @@ void execute_extended_command() {
   Lisp commands = lisp_command_names();
 
   Lisp hist = lisp_from_locale_symbol("extended-command-history");
-  char *input = read_from_minibuffer_with_completion(prompt, NULL, commands,
-                                                     LISP_NIL, hist);
+  char *input = read_from_minibuffer_with_completion_display(
+      prompt, NULL, commands, LISP_NIL, hist,
+      MINIBUFFER_COMPLETION_COMMAND_MARGINALIA);
   lisp_drop(&commands);
   if (!input)
     return;
@@ -2939,14 +2899,10 @@ void execute_extended_command() {
       return;
     }
 
-    if (had_prefix) {
-      set_prefix_arg(arg);
-      set_raw_prefix_arg(raw_prefix);
-    }
+    prefix_arg_set(argument);
     call_interactively(command_func);
     lisp_drop(&command_func);
     clear_prefix_arg();
-    set_raw_prefix_arg(false);
 
     // Find key binding for this command
     const char *found_notation = NULL;
@@ -3179,8 +3135,16 @@ static Buffer *find_file(const char *filename) {
   // Resolve to absolute path
   char absolute_path[PATH_MAX];
   if (realpath(full_path, absolute_path) == NULL) {
-    // File doesn't exist yet (new file) — use full_path as-is
-    snprintf(absolute_path, PATH_MAX, "%s", full_path);
+    // A new file: resolve the directory it will be created in.
+    char *slash = strrchr(full_path, '/');
+    char directory[PATH_MAX];
+    *slash = '\0';
+    bool resolved = realpath(*full_path ? full_path : "/", directory) != NULL;
+    *slash = '/';
+    if (!resolved || snprintf(absolute_path, PATH_MAX, "%s%s",
+                              strcmp(directory, "/") == 0 ? "" : directory,
+                              slash) >= PATH_MAX)
+      snprintf(absolute_path, PATH_MAX, "%s", full_path);
   }
 
   // If it's a directory, hand off to dired
@@ -3244,6 +3208,8 @@ static Buffer *find_file(const char *filename) {
 
   // Set filename
   buf->filename = strdup(absolute_path);
+
+  update_vc_mode(buf);
 
   // Set default-directory to the file's directory (with trailing slash)
   char *dir = get_directory_from_path(absolute_path);
@@ -3835,6 +3801,12 @@ static void highlight_completion_at_point(Buffer *buf, size_t point) {
 static void insert_completion_into_minibuffer(const char *completion) {
   if (!selected_frame->wm.minibuffer_active)
     return;
+  char *input = get_minibuffer_contents();
+  char *full = completion_full_input(input, strdup(completion));
+  free(input);
+  if (!full)
+    return;
+  completion = full;
 
   Buffer *mb = selected_frame->wm.minibuffer_window->buffer;
 
@@ -3863,31 +3835,13 @@ static void insert_completion_into_minibuffer(const char *completion) {
   mb->rope = rope_insert_chars(mb->rope, prompt_end, completion, comp_len);
   mb->pt = prompt_end + comp_len;
   selected_frame->wm.minibuffer_window->point = mb->pt;
+  free(full);
 }
 
 static void minibuffer_next_completion(int n) {
-  if (vertico_mode_active()) {
-    char *input = get_minibuffer_contents();
-    if (!input)
-      input = strdup("");
-    Lisp matches = all_completions_internal(input, completion_collection);
-    free(input);
-    int total = (int)lisp_length(matches);
-    lisp_drop(&matches);
-    if (total > 0) {
-      int next = vertico_selected_index + n;
-      if (lisp_get_bool("vertico-cycle", false)) {
-        next %= total;
-        if (next < 0)
-          next += total;
-      } else if (next < 0) {
-        next = 0;
-      } else if (next >= total) {
-        next = total - 1;
-      }
-      vertico_selected_index = next;
-      minibuffer_vertico_render();
-    }
+  if (vertico_active()) {
+    vertico_next(n);
+    vertico_render();
     return;
   }
 
@@ -3955,13 +3909,8 @@ static void minibuffer_previous_completion(int n) {
 }
 
 static void minibuffer_choose_completion() {
-  if (vertico_mode_active()) {
-    char *candidate = minibuffer_vertico_candidate();
-    if (!candidate)
-      return;
-    minibuffer_result = candidate;
-    minibuffer_exit_requested = true;
-    minibuffer_abort_requested = false;
+  if (vertico_active()) {
+    minibuffer_exit_input();
     return;
   }
 
@@ -4275,7 +4224,7 @@ static Lisp lisp_minibuffer_choose_completion(void) {
 }
 
 static Lisp lisp_minibuffer_vertico_clear(void) {
-  minibuffer_vertico_clear();
+  vertico_clear();
   return LISP_UNSPECIFIED;
 }
 
@@ -4287,7 +4236,7 @@ static Lisp lisp_minibuffer_contents(void) {
 }
 
 static Lisp lisp_minibuffer_vertico_render(void) {
-  minibuffer_vertico_render();
+  vertico_render();
   return LISP_UNSPECIFIED;
 }
 
@@ -4295,13 +4244,31 @@ static Lisp lisp_minibuffer_set_completion_render_function(Lisp function) {
   if (!lisp_is_false(function) && !lisp_is_procedure(function))
     lisp_wrong_type_arg("minibuffer-set-completion-render-function", 1,
                         function);
-  if (vertico_render_function)
-    lisp_drop(&vertico_render_function);
-  vertico_render_function = lisp_is_false(function) ? NULL : lisp_own(function);
-  vertico_enabled = vertico_render_function != NULL;
-  if (!vertico_enabled)
-    minibuffer_vertico_clear();
-  return lisp_from_bool(vertico_enabled);
+  return lisp_from_bool(vertico_set_renderer(function));
+}
+
+static Lisp lisp_minibuffer_exit_input(void) {
+  minibuffer_exit_input();
+  return LISP_UNSPECIFIED;
+}
+
+static Lisp lisp_minibuffer_fitting_lines(void) {
+  return lisp_from_int(minibuffer_fitting_lines());
+}
+
+static Lisp lisp_minibuffer_completion_index(void) {
+  return lisp_from_int(vertico_index());
+}
+
+static Lisp lisp_minibuffer_completion_total(void) {
+  return lisp_from_int(vertico_total());
+}
+
+static Lisp lisp_minibuffer_completion_goto(Lisp index) {
+  if (!lisp_is_integer(index))
+    lisp_wrong_type_arg("minibuffer-completion-goto", 1, index);
+  vertico_goto(lisp_to_int(index));
+  return LISP_UNSPECIFIED;
 }
 
 static MinibufferCompletionDisplay
@@ -4320,6 +4287,12 @@ minibuffer_annotation_display(Lisp style_value) {
     return MINIBUFFER_COMPLETION_EXPRESSION_MARGINALIA;
   if (strcmp(style, "library") == 0)
     return MINIBUFFER_COMPLETION_LIBRARY_MARGINALIA;
+  if (strcmp(style, "command") == 0)
+    return MINIBUFFER_COMPLETION_COMMAND_MARGINALIA;
+  if (strcmp(style, "file") == 0)
+    return MINIBUFFER_COMPLETION_FILE_MARGINALIA;
+  if (strcmp(style, "buffer") == 0)
+    return MINIBUFFER_COMPLETION_BUFFER_MARGINALIA;
   if (strcmp(style, "theme") == 0)
     return MINIBUFFER_COMPLETION_THEME_MARGINALIA;
   lisp_errorf("minibuffer-completion-annotation",
@@ -4398,6 +4371,27 @@ static Lisp lisp_minibuffer_completion_annotation(Lisp candidate_value,
     documentation_chars = variable_style.documentation_chars;
     path_face = variable_style.path_face;
   }
+  if (display == MINIBUFFER_COMPLETION_COMMAND_MARGINALIA ||
+      display == MINIBUFFER_COMPLETION_FILE_MARGINALIA ||
+      display == MINIBUFFER_COMPLETION_BUFFER_MARGINALIA) {
+    description =
+        display == MINIBUFFER_COMPLETION_COMMAND_MARGINALIA
+            ? command_completion_description(candidate, &variable_style)
+        : display == MINIBUFFER_COMPLETION_FILE_MARGINALIA
+            ? file_completion_description(candidate, &variable_style)
+            : buffer_completion_description(candidate, &variable_style);
+    type_face = variable_style.type_face;
+    value_face = variable_style.value_face;
+    value_start = variable_style.value_start;
+    documentation_face = variable_style.documentation_face;
+    type_chars = variable_style.type_chars;
+    value_chars = variable_style.value_chars;
+    documentation_start = variable_style.documentation_start;
+    documentation_chars = variable_style.documentation_chars;
+  }
+  const char *key = display == MINIBUFFER_COMPLETION_COMMAND_MARGINALIA
+                        ? command_key(candidate)
+                        : NULL;
   free(candidate);
   if (!description) {
     if (vertico_profile_active)
@@ -4411,7 +4405,8 @@ static Lisp lisp_minibuffer_completion_annotation(Lisp candidate_value,
       lisp_from_int(documentation_face), lisp_from_size_t(type_chars),
       lisp_from_size_t(value_chars), lisp_from_size_t(documentation_start),
       lisp_from_size_t(documentation_chars), lisp_from_size_t(value_start),
-      lisp_from_int(path_face), NULL);
+      lisp_from_int(path_face), lisp_from_locale_string(key ? key : ""),
+      NULL);
   lisp_drop(&text);
   free(description);
   if (vertico_profile_active)
@@ -4584,6 +4579,16 @@ void init_minibuf_bindings(void) {
                       lisp_minibuffer_vertico_render);
   lisp_c_define_gsubr("minibuffer-set-completion-render-function", 1, 0, 0,
                       lisp_minibuffer_set_completion_render_function);
+  lisp_c_define_gsubr("minibuffer-exit-input", 0, 0, 0,
+                      lisp_minibuffer_exit_input);
+  lisp_c_define_gsubr("minibuffer-fitting-lines", 0, 0, 0,
+                      lisp_minibuffer_fitting_lines);
+  lisp_c_define_gsubr("minibuffer-completion-index", 0, 0, 0,
+                      lisp_minibuffer_completion_index);
+  lisp_c_define_gsubr("minibuffer-completion-total", 0, 0, 0,
+                      lisp_minibuffer_completion_total);
+  lisp_c_define_gsubr("minibuffer-completion-goto", 1, 0, 0,
+                      lisp_minibuffer_completion_goto);
   lisp_c_define_gsubr("minibuffer-completion-annotation", 1, 1, 0,
                       lisp_minibuffer_completion_annotation);
   lisp_c_define_gsubr("previous-history-element", 0, 1, 0,

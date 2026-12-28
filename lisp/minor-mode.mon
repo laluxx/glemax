@@ -5,6 +5,11 @@
 
 (define minor-mode-table '())
 
+(define minor-mode-alist '()
+  "Alist saying how to show minor modes in the mode line.
+Each element looks like (MODE CONSTRUCT); CONSTRUCT is included in the mode
+line while MODE is on.  See `mode-line-format'.")
+
 (define (minor-mode-symbol name)
   (string->symbol name))
 
@@ -23,7 +28,12 @@
 
 (define (register-minor-mode [mode-symbol : Symbol] info)
   "Register a minor mode with its metadata."
-  (setq minor-mode-table (acons mode-symbol info minor-mode-table)))
+  (setq minor-mode-table (acons mode-symbol info minor-mode-table))
+  (let ([lighter (minor-mode-info-lighter info)])
+    (when (and (String? lighter) (not (string=? lighter ""))
+               (not (assq mode-symbol minor-mode-alist)))
+      (setq minor-mode-alist
+            (cons (list mode-symbol lighter) minor-mode-alist)))))
 
 (define (get-minor-mode-info [mode-symbol : Symbol])
   "Get metadata for a minor mode."
@@ -55,26 +65,26 @@
   (begin
     (if global?
         (module-define! (current-module) mode-symbol t)
-        (setq mode-symbol t))
+        (setq-impl mode-symbol t))
     (unless global?
       (enable-minor-mode mode-symbol (current-buffer)))
     ;; Native mode declarations run their body from the generated mode
     ;; procedure; a legacy raw body is intentionally not re-evaluated here.
     (when (and info (minor-mode-info-enable-hook info))
       (let ([hook (minor-mode-info-enable-hook info)])
-        (when (Fn? hook) (hook))))))
+        (when (Fn? hook) (funcall hook))))))
 
 (define (minor-mode-disable [mode-symbol : Symbol] info global?)
   "Disable a minor mode."
   (begin
     (if global?
         (module-define! (current-module) mode-symbol f)
-        (setq mode-symbol f))
+        (setq-impl mode-symbol f))
     (unless global?
       (disable-minor-mode mode-symbol (current-buffer)))
     (when (and info (minor-mode-info-disable-hook info))
       (let ([hook (minor-mode-info-disable-hook info)])
-        (when (Fn? hook) (hook))))))
+        (when (Fn? hook) (funcall hook))))))
 
 
 (define (minor-mode-toggle [mode-symbol : Symbol] arg body)

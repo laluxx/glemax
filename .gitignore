@@ -26,3 +26,5 @@ tests/render/__pycache__/
 history
 font
 .before
+.cache/
+/glemax.img*

@@ -37,7 +37,7 @@
    name
    (syntax-lambda
     arguments
-    (syntax-list-tail (quote (begin . body))))))
+    (syntax-list-tail (syntax-list-tail (quote (begin . body)))))))
 
 ;; The initializer and docstring lower to DEFINE's native variable
 ;; declaration form.  The module compiler therefore sees the same binding as
@@ -100,6 +100,22 @@
 (define (min-int left right)
   (if (< left right) left right))
 
+(define (nthcdr count values)
+  "Take cdr COUNT times on VALUES and return the result."
+  (while (and (> count 0) (pair? values))
+    (set! values (cdr values))
+    (set! count (- count 1)))
+  values)
+
+(define (seq-take values count)
+  "Return the first COUNT elements of VALUES, or all of them if there are fewer."
+  (let ([taken '()])
+    (while (and (> count 0) (pair? values))
+      (set! taken (cons (car values) taken))
+      (set! values (cdr values))
+      (set! count (- count 1)))
+    (reverse taken)))
+
 (define (delq item values)
   (cond
    [(nil? values) '()]
@@ -110,6 +126,18 @@
   "variable-documentation var
 Return the documentation property associated with `var'."
   (object-property var 'documentation))
+
+(define global-map (current-global-map)
+  "Default global keymap mapping Emacs keyboard input into commands.")
+
+(define case-replace t
+  "Non-nil means `query-replace' should preserve case in replacements.")
+
+(define sentence-end-double-space t
+  "Non-nil means a single space does not end a sentence.")
+
+(define comment-column 32
+  "Column to indent right-margin comments to.")
 
 (define ctl-x-map (make-sparse-keymap)
   "Keymap for C-x prefix commands.")

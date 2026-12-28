@@ -23,8 +23,6 @@ paren_fast_skips=$(printf '%s\n' "$output" | \
   sed -n 's/.*show_paren_fast_skips=\([0-9][0-9]*\).*/\1/p')
 goal_fast_updates=$(printf '%s\n' "$output" | \
   sed -n 's/.*goal_cache_fast_updates=\([0-9][0-9]*\).*/\1/p')
-prefix_fast_reads=$(printf '%s\n' "$output" | \
-  sed -n 's/.*prefix_cache_fast_reads=\([0-9][0-9]*\).*/\1/p')
 newline_fast_updates=$(printf '%s\n' "$output" | \
   sed -n 's/.*newline_cache_fast_updates=\([0-9][0-9]*\).*/\1/p')
 post_self_insert_fast_skips=$(printf '%s\n' "$output" | \
@@ -72,12 +70,6 @@ fi
 if [ -z "$goal_fast_updates" ] || [ "$goal_fast_updates" -lt 90 ]; then
     printf '%s\n' "$output" >&2
     printf '%s\n' 'goal-column bookkeeping rebuilt the buffer-local image state during typing' >&2
-    exit 1
-fi
-
-if [ -z "$prefix_fast_reads" ] || [ "$prefix_fast_reads" -lt 90 ]; then
-    printf '%s\n' "$output" >&2
-    printf '%s\n' 'prefix argument reads crossed the dynamic binding layer during typing' >&2
     exit 1
 fi
 

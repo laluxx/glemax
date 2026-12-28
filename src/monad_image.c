@@ -1,4 +1,9 @@
+/* dl_iterate_phdr */
+#define _GNU_SOURCE
+
 #include "monad_image.h"
+#include "condition.h"
+#include "interpret.h"
 
 #include "lisp_internal.h"
 #include "live_eval.h"
@@ -9,11 +14,14 @@
 
 #include "lisp.h"
 #include <ctype.h>
+#include <elf.h>
+#include <link.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct PublishedPrimitive PublishedPrimitive;
 
@@ -37,6 +45,7 @@ struct PublishedPrimitive {
   int required;
   int optional;
   int rest;
+  ImagePrimitive direct; // Works on runtime values, if not NULL
   PublishedPrimitive *next;
 };
 
@@ -61,6 +70,8 @@ struct GlemaxMonadImage {
    * being loaded; mark it stale and refresh on the first docs/completion
    * query instead. */
   bool documentation_dirty;
+  bool started; /* the baked operations have all been replayed */
+  char *interpreter_error;
 };
 
 static GlemaxMonadImage *active_image;
@@ -268,145 +279,176 @@ static Lisp image_value_for_opaque(void *opaque) {
   return NULL;
 }
 
+static MonadControlBinding *
+image_binding_snapshot(MonadLiveEvaluator *evaluator, uint32_t *count) {
+  if (!evaluator || !count)
+    return NULL;
+  binding_enumeration_count++;
+  *count = 0;
+  uint32_t capacity = MONAD_CONTROL_BINDING_MAX;
+  MonadControlBinding *records = NULL;
+  for (;;) {
+    size_t bytes = (size_t)capacity * sizeof(*records);
+    if (capacity && bytes / sizeof(*records) != (size_t)capacity) {
+      free(records);
+      return NULL;
+    }
+    MonadControlBinding *grown = realloc(records, bytes);
+    if (!grown) {
+      free(records);
+      return NULL;
+    }
+    records = grown;
+    uint32_t snapshot_count = 0;
+    bool truncated = false;
+    if (!monad_live_evaluator_bindings(evaluator, records, capacity,
+                                       &snapshot_count, &truncated)) {
+      free(records);
+      return NULL;
+    }
+    if (!truncated) {
+      *count = snapshot_count;
+      return records;
+    }
+    if (capacity > UINT32_MAX / 2) {
+      free(records);
+      return NULL;
+    }
+    capacity *= 2;
+  }
+}
+
 /* Documentation is compiler-owned binding metadata.  Glemax keeps only a
  * small presentation cache so the existing marginalia/object-space code can
  * query it without learning MonadC's internal environment representation. */
 static bool image_sync_documentation(GlemaxMonadImage *image) {
   if (!image || !image->evaluator)
     return false;
+  uint32_t count = 0;
   MonadControlBinding *records =
-      calloc(MONAD_CONTROL_BINDING_MAX, sizeof(*records));
+      image_binding_snapshot(image->evaluator, &count);
   if (!records)
     return false;
-  uint32_t count = 0;
-  bool truncated = false;
   char **type_names = NULL;
   size_t type_name_count = 0, type_name_capacity = 0;
-  bool ok = monad_live_evaluator_bindings(
-      image->evaluator, records, MONAD_CONTROL_BINDING_MAX, &count, &truncated);
-  if (ok) {
-    image_free_documentation(image);
-    for (uint32_t i = 0; i < count; ++i) {
-      if (!records[i].doc[0])
-        continue;
-      MonadDocumentation *entry = calloc(1, sizeof(*entry));
-      if (!entry) {
-        ok = false;
-        break;
-      }
-      entry->name = strdup(records[i].name);
-      entry->text = strdup(records[i].doc);
-      if (!entry->name || !entry->text) {
-        free(entry->name);
-        free(entry->text);
-        free(entry);
-        ok = false;
-        break;
-      }
-      entry->next = image->documentation;
-      image->documentation = entry;
+  bool ok = true;
+  image_free_documentation(image);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!records[i].doc[0])
+      continue;
+    MonadDocumentation *entry = calloc(1, sizeof(*entry));
+    if (!entry) {
+      ok = false;
+      break;
     }
-    if (truncated)
+    entry->name = strdup(records[i].name);
+    entry->text = strdup(records[i].doc);
+    if (!entry->name || !entry->text) {
+      free(entry->name);
+      free(entry->text);
+      free(entry);
+      ok = false;
+      break;
+    }
+    entry->next = image->documentation;
+    image->documentation = entry;
+  }
+  if (ok) {
+    for (MonadDocumentation *entry = image->documentation; entry;
+         entry = entry->next)
+      image->documentation_count++;
+    image->documentation_names =
+        image->documentation_count ? calloc(image->documentation_count,
+                                            sizeof(*image->documentation_names))
+                                   : NULL;
+    if (image->documentation_count && !image->documentation_names)
       ok = false;
     else {
+      size_t index = 0;
       for (MonadDocumentation *entry = image->documentation; entry;
            entry = entry->next)
-        image->documentation_count++;
-      image->documentation_names =
-          image->documentation_count
-              ? calloc(image->documentation_count,
-                       sizeof(*image->documentation_names))
+        image->documentation_names[index++] = entry->name;
+      size_t function_count = 0;
+      for (uint32_t i = 0; i < count; i++)
+        if (records[i].kind == MONAD_CONTROL_BINDING_FUNCTION &&
+            !(records[i].name[0] == '_' && records[i].name[1] == '_'))
+          function_count++;
+      image->function_names =
+          function_count
+              ? calloc(function_count, sizeof(*image->function_names))
               : NULL;
-      if (image->documentation_count && !image->documentation_names)
+      if (function_count && !image->function_names)
         ok = false;
       else {
-        size_t index = 0;
-        for (MonadDocumentation *entry = image->documentation; entry;
-             entry = entry->next)
-          image->documentation_names[index++] = entry->name;
-        size_t function_count = 0;
-        for (uint32_t i = 0; i < count; i++)
-          if (records[i].kind == MONAD_CONTROL_BINDING_FUNCTION &&
-              !(records[i].name[0] == '_' && records[i].name[1] == '_'))
-            function_count++;
-        image->function_names =
-            function_count
-                ? calloc(function_count, sizeof(*image->function_names))
-                : NULL;
-        if (function_count && !image->function_names)
-          ok = false;
-        else {
-          for (uint32_t i = 0; i < count; i++) {
-            if (records[i].kind != MONAD_CONTROL_BINDING_FUNCTION ||
-                (records[i].name[0] == '_' && records[i].name[1] == '_'))
-              continue;
-            char *name = strdup(records[i].name);
-            if (!name) {
-              ok = false;
-              break;
-            }
-            image->function_names[image->function_count++] = name;
-          }
-          if (ok && image->function_count > 1)
-            qsort(image->function_names, image->function_count,
-                  sizeof(*image->function_names), image_type_name_compare);
-          size_t variable_count = 0;
-          for (uint32_t i = 0; i < count; i++)
-            if (records[i].kind == MONAD_CONTROL_BINDING_VAR &&
-                !(records[i].name[0] == '_' && records[i].name[1] == '_'))
-              variable_count++;
-          image->variable_names =
-              variable_count
-                  ? calloc(variable_count, sizeof(*image->variable_names))
-                  : NULL;
-          if (variable_count && !image->variable_names)
+        for (uint32_t i = 0; i < count; i++) {
+          if (records[i].kind != MONAD_CONTROL_BINDING_FUNCTION ||
+              (records[i].name[0] == '_' && records[i].name[1] == '_'))
+            continue;
+          char *name = strdup(records[i].name);
+          if (!name) {
             ok = false;
-          for (uint32_t i = 0; ok && i < count; i++) {
-            if (records[i].kind != MONAD_CONTROL_BINDING_VAR ||
-                (records[i].name[0] == '_' && records[i].name[1] == '_'))
+            break;
+          }
+          image->function_names[image->function_count++] = name;
+        }
+        if (ok && image->function_count > 1)
+          qsort(image->function_names, image->function_count,
+                sizeof(*image->function_names), image_type_name_compare);
+        size_t variable_count = 0;
+        for (uint32_t i = 0; i < count; i++)
+          if (records[i].kind == MONAD_CONTROL_BINDING_VAR &&
+              !(records[i].name[0] == '_' && records[i].name[1] == '_'))
+            variable_count++;
+        image->variable_names =
+            variable_count
+                ? calloc(variable_count, sizeof(*image->variable_names))
+                : NULL;
+        if (variable_count && !image->variable_names)
+          ok = false;
+        for (uint32_t i = 0; ok && i < count; i++) {
+          if (records[i].kind != MONAD_CONTROL_BINDING_VAR ||
+              (records[i].name[0] == '_' && records[i].name[1] == '_'))
+            continue;
+          char *name = strdup(records[i].name);
+          if (!name) {
+            ok = false;
+            break;
+          }
+          image->variable_names[image->variable_count++] = name;
+        }
+        for (uint32_t i = 0; ok && i < count; i++) {
+          if ((records[i].kind == MONAD_CONTROL_BINDING_TYPE ||
+               records[i].kind == MONAD_CONTROL_BINDING_CONSTRUCTOR) &&
+              !image_type_name_add(&type_names, &type_name_count,
+                                   &type_name_capacity, records[i].name,
+                                   strlen(records[i].name))) {
+            ok = false;
+            break;
+          }
+          if (!image_type_names_add_signature(&type_names, &type_name_count,
+                                              &type_name_capacity,
+                                              records[i].type)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          if (type_name_count > 1)
+            qsort(type_names, type_name_count, sizeof(*type_names),
+                  image_type_name_compare);
+          size_t unique = 0;
+          for (size_t i = 0; i < type_name_count; i++) {
+            if (unique && strcmp(type_names[unique - 1], type_names[i]) == 0) {
+              free(type_names[i]);
               continue;
-            char *name = strdup(records[i].name);
-            if (!name) {
-              ok = false;
-              break;
             }
-            image->variable_names[image->variable_count++] = name;
+            type_names[unique++] = type_names[i];
           }
-          for (uint32_t i = 0; ok && i < count; i++) {
-            if ((records[i].kind == MONAD_CONTROL_BINDING_TYPE ||
-                 records[i].kind == MONAD_CONTROL_BINDING_CONSTRUCTOR) &&
-                !image_type_name_add(&type_names, &type_name_count,
-                                     &type_name_capacity, records[i].name,
-                                     strlen(records[i].name))) {
-              ok = false;
-              break;
-            }
-            if (!image_type_names_add_signature(&type_names, &type_name_count,
-                                                &type_name_capacity,
-                                                records[i].type)) {
-              ok = false;
-              break;
-            }
-          }
-          if (ok) {
-            if (type_name_count > 1)
-              qsort(type_names, type_name_count, sizeof(*type_names),
-                    image_type_name_compare);
-            size_t unique = 0;
-            for (size_t i = 0; i < type_name_count; i++) {
-              if (unique &&
-                  strcmp(type_names[unique - 1], type_names[i]) == 0) {
-                free(type_names[i]);
-                continue;
-              }
-              type_names[unique++] = type_names[i];
-            }
-            image->type_names = type_names;
-            image->type_name_count = unique;
-            type_names = NULL;
-            image->documentation_dirty = false;
-            image->documentation_generation++;
-          }
+          image->type_names = type_names;
+          image->type_name_count = unique;
+          type_names = NULL;
+          image->documentation_dirty = false;
+          image->documentation_generation++;
         }
       }
     }
@@ -429,7 +471,15 @@ static bool image_ensure_documentation(const GlemaxMonadImage *image) {
 /* The live evaluator invokes imported closure-ABI functions with a null
  * environment.  The runtime's call identity lets us recover the published
  * primitive here without allocating one native trampoline per command. */
+static monad_status_t
+call_runtime_closure(monad_object_space_t *space, size_t argc,
+                     monad_value_t *const *argv, monad_value_t **result,
+                     void *context, monad_error_t *error);
 static monad_value_t *wrap_runtime_closure(RuntimeValue *closure);
+static RuntimeValue *published_primitive_call(void *environment, int argc,
+                                              RuntimeValue **argv);
+static RuntimeValue *call_primitive_named(const char *name, int argc,
+                                          RuntimeValue **argv);
 static RuntimeValue *lisp_to_runtime(Lisp value, unsigned depth);
 
 static Lisp runtime_to_lisp(RuntimeValue *value, unsigned depth) {
@@ -598,17 +648,27 @@ static RuntimeValue *lisp_to_runtime(Lisp value, unsigned depth) {
     return rt_value_float(lisp_c_double(value));
   if (lisp_is_string(value))
     return rt_value_string(lisp_c_string(value));
+  if (lisp_is_keyword(value)) {
+    const char *name = lisp_symbol_name(value);
+    return rt_value_keyword(name && name[0] == ':' ? name + 1 : name);
+  }
   if (lisp_is_symbol(value))
     return rt_value_symbol(lisp_symbol_name(value));
   if (lisp_is_procedure(value)) {
+    monad_error_t error = {0};
+    monad_dynamic_native_fn function;
+    void *context;
+    if (monad_value_procedure_target(value, &function, &context, &error) ==
+            MONAD_OK &&
+        function == call_runtime_closure)
+      return context; // A Monad function comes back as itself
     MonadImageValue *kept = image_keep_value(active_image, value);
     if (!kept)
       return rt_value_nil();
     const char *name = NULL;
     size_t minimum = 0, maximum = 0;
-    monad_error_t error = {0};
     (void)monad_value_procedure_info(value, &name, &minimum, &maximum, &error);
-    int arity = maximum != SIZE_MAX ? (int)maximum : (int)minimum;
+    int arity = maximum != SIZE_MAX ? (int)maximum : -(int)minimum - 1;
     return rt_value_closure_with_context_named(
         (void *)call_lisp_procedure, kept, arity,
         name && *name ? name : "<lisp-procedure>");
@@ -663,11 +723,15 @@ bool glemax_monad_image_binding_value(GlemaxMonadImage *image, const char *name,
                                       Lisp *value) {
   if (!image || !image->evaluator || !name || !*name || !value)
     return false;
+  buffer_locals_enter();
   RuntimeValue *runtime_value = NULL;
   if (!monad_live_evaluator_binding_value(image->evaluator, name,
-                                          &runtime_value) ||
-      !runtime_value)
+                                          &runtime_value))
     return false;
+  if (!runtime_value) { // A cell holds nil as a null pointer
+    *value = lisp_own(LISP_NIL);
+    return true;
+  }
   Lisp converted = runtime_to_lisp(runtime_value, 0);
   if (!converted)
     return false;
@@ -715,30 +779,93 @@ bool glemax_monad_image_binding_scalar(GlemaxMonadImage *image,
   return ok;
 }
 
+/* The contents of a cell holding nil, which is a null pointer there. */
+static const char nil_identity;
+
+const void *glemax_monad_image_binding_identity(GlemaxMonadImage *image,
+                                                const char *name) {
+  RuntimeValue *value = NULL;
+  return image && image->evaluator &&
+                 monad_live_evaluator_binding_value(image->evaluator, name,
+                                                    &value)
+             ? value ? (const void *)value : &nil_identity
+             : NULL;
+}
+
+bool glemax_monad_image_binding_restore(GlemaxMonadImage *image,
+                                        const char *name,
+                                        const void *identity) {
+  const void *address = NULL;
+  size_t size = 0;
+  int kind = 0;
+  if (!identity ||
+      !glemax_monad_image_binding_scalar(image, name, &address, &size, &kind) ||
+      kind != MONAD_LIVE_SCALAR_BOXED || size != sizeof(identity))
+    return false;
+  if (identity == &nil_identity)
+    identity = NULL;
+  memcpy((void *)(uintptr_t)address, &identity, sizeof(identity));
+  return true;
+}
+
+bool glemax_monad_image_cell_number(const void *address, size_t size, int kind,
+                                    double *number) {
+  union {
+    int64_t integer;
+    uint64_t natural;
+    float single;
+    double real;
+    RuntimeValue *value;
+  } cell = {0};
+  if (!address || size > sizeof(cell))
+    return false;
+  memcpy(&cell, address, size);
+  switch (kind) {
+  case MONAD_LIVE_SCALAR_SIGNED:
+    *number = (double)cell.integer;
+    return size == sizeof(cell.integer);
+  case MONAD_LIVE_SCALAR_UNSIGNED:
+    *number = (double)cell.natural;
+    return size == sizeof(cell.natural);
+  case MONAD_LIVE_SCALAR_F32:
+    *number = cell.single;
+    return true;
+  case MONAD_LIVE_SCALAR_F64:
+    *number = cell.real;
+    return true;
+  case MONAD_LIVE_SCALAR_BOXED:
+    if (cell.natural < 0x10000) { // A small integer stands for itself
+      *number = (double)cell.natural;
+      return cell.value != NULL;
+    }
+    if (cell.value->type == RT_INT)
+      *number = (double)cell.value->data.int_val;
+    else if (cell.value->type == RT_FLOAT)
+      *number = cell.value->data.float_val;
+    else
+      return false;
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool glemax_monad_image_cell_true(const void *address, size_t size, int kind) {
+  if (!address)
+    return false;
+  if (kind == MONAD_LIVE_SCALAR_BOXED && size == sizeof(RuntimeValue *)) {
+    RuntimeValue *value;
+    memcpy(&value, address, sizeof(value));
+    return value && rt_value_lisp_truthy(value);
+  }
+  return kind != MONAD_LIVE_SCALAR_BOOL || *(const unsigned char *)address != 0;
+}
+
 bool glemax_monad_image_binding_exists(GlemaxMonadImage *image,
                                        const char *name) {
   if (!image || !image->evaluator || !name || !*name)
     return false;
-  binding_enumeration_count++;
-  MonadControlBinding *records =
-      calloc(MONAD_CONTROL_BINDING_MAX, sizeof(*records));
-  if (!records)
-    return false;
-  uint32_t count = 0;
-  bool truncated = false;
-  bool ok = monad_live_evaluator_bindings(
-      image->evaluator, records, MONAD_CONTROL_BINDING_MAX, &count, &truncated);
-  bool found = false;
-  if (ok) {
-    for (uint32_t i = 0; i < count; ++i) {
-      if (strcmp(records[i].name, name) == 0) {
-        found = true;
-        break;
-      }
-    }
-  }
-  free(records);
-  return found;
+  return monad_live_evaluator_has_binding(image->evaluator, name);
 }
 
 bool glemax_monad_image_binding_is_bound_fast(GlemaxMonadImage *image,
@@ -746,8 +873,7 @@ bool glemax_monad_image_binding_is_bound_fast(GlemaxMonadImage *image,
   if (!image || !image->evaluator || !name || !*name)
     return false;
   RuntimeValue *value = NULL;
-  return monad_live_evaluator_binding_value(image->evaluator, name, &value) &&
-         value != NULL;
+  return monad_live_evaluator_binding_value(image->evaluator, name, &value);
 }
 
 void glemax_monad_image_reset_binding_enumeration_count(void) {
@@ -808,6 +934,7 @@ call_runtime_closure(monad_object_space_t *space, size_t argc,
   for (size_t i = 0; i < argc; ++i)
     runtime_args[i] = lisp_to_runtime(argv[i], 0);
 
+  buffer_locals_enter();
   RuntimeValue *returned = NULL;
   if (!monad_live_evaluator_call_closure_guarded(active_image->evaluator,
                                                  closure, (int)argc,
@@ -849,13 +976,27 @@ call_runtime_closure(monad_object_space_t *space, size_t argc,
 static monad_value_t *wrap_runtime_closure(RuntimeValue *closure) {
   if (!closure || closure->type != RT_CLOSURE || !closure->data.closure_val)
     return NULL;
+  /* A host procedure that went through the image comes back as itself, with
+   * its optional arguments. */
+  const RuntimeClosure *function = closure->data.closure_val;
+  if (function->fn_ptr == (void *)call_lisp_procedure && function->opaque_env)
+    return lisp_own(((MonadImageValue *)function->opaque_env)->value);
+  if (function->fn_ptr == (void *)published_primitive_call && function->name) {
+    Lisp primitive = lisp_host_primitive(function->name);
+    if (primitive)
+      return primitive;
+  }
+  rt_closure_retain(closure);
   monad_dynamic_procedure_descriptor_t descriptor;
   monad_dynamic_procedure_descriptor_init(&descriptor);
-  descriptor.name = closure->data.closure_val->name
-                        ? closure->data.closure_val->name
-                        : "<monad-closure>";
-  descriptor.minimum_arity = (size_t)closure->data.closure_val->arity;
-  descriptor.maximum_arity = (size_t)closure->data.closure_val->arity;
+  /* An anonymous function has no name: commands are looked up by name, so a
+   * shared placeholder would make every anonymous binding run the same one. */
+  descriptor.name =
+      closure->data.closure_val->name ? closure->data.closure_val->name : "";
+  bool rest = function->arity < 0;
+  descriptor.minimum_arity =
+      rest ? (size_t)(-function->arity - 1) : (size_t)function->arity;
+  descriptor.maximum_arity = rest ? SIZE_MAX : (size_t)function->arity;
   descriptor.function = call_runtime_closure;
   descriptor.context = closure;
   monad_value_t *procedure = NULL;
@@ -867,7 +1008,42 @@ static monad_value_t *wrap_runtime_closure(RuntimeValue *closure) {
   return procedure;
 }
 
-static RuntimeValue *published_primitive_call(void *environment, int argc,
+bool monad_image_same_procedure(Lisp a, Lisp b) {
+  monad_dynamic_native_fn left, right;
+  void *left_context, *right_context;
+  monad_error_t error = {0};
+  return monad_value_procedure_target(a, &left, &left_context, &error) ==
+             MONAD_OK &&
+         monad_value_procedure_target(b, &right, &right_context, &error) ==
+             MONAD_OK &&
+         left == call_runtime_closure && right == left &&
+         rt_lisp_equal_p(left_context, right_context);
+}
+
+/* Signal an error in compiled code.  FAILURE is released. */
+static void raise_host_error(char *failure) {
+  char diagnostic[4096];
+  snprintf(diagnostic, sizeof(diagnostic), "%s", failure);
+  free(failure);
+  monad_live_evaluator_raise_language_error(diagnostic);
+}
+
+bool image_call(RuntimeValue *closure, int argc, RuntimeValue **argv,
+                RuntimeValue **result) {
+  return active_image && monad_live_evaluator_call_closure_guarded(
+                             active_image->evaluator, closure, argc, argv,
+                             result);
+}
+
+Lisp image_value_to_lisp(RuntimeValue *value) {
+  return runtime_to_lisp(value, 0);
+}
+
+RuntimeValue *image_value_from_lisp(Lisp value) {
+  return lisp_to_runtime(value, 0);
+}
+
+static RuntimeValue *call_published_primitive(void *environment, int argc,
                                               RuntimeValue **argv) {
   if (active_image)
     ++active_image->primitive_call_count;
@@ -947,6 +1123,17 @@ static RuntimeValue *published_primitive_call(void *environment, int argc,
     return kept ? rt_value_opaque(kept) : rt_value_nil();
   }
 
+  if (primitive->direct) {
+    RuntimeValue *volatile value = NULL;
+    char *volatile message = NULL;
+    LISP_PROTECT(
+        frame, { value = primitive->direct(argc, argv); },
+        { message = condition_take_host_error(); });
+    if (message)
+      raise_host_error(message);
+    return value;
+  }
+
   size_t count = argc > 0 ? (size_t)argc : 0;
   Lisp *arguments = count ? calloc(count, sizeof(*arguments)) : NULL;
   if (count && !arguments)
@@ -954,12 +1141,6 @@ static RuntimeValue *published_primitive_call(void *environment, int argc,
   for (size_t i = 0; i < count; ++i)
     arguments[i] = runtime_to_lisp(argv[i], 0);
 
-  /* Monad represents a variadic foreign procedure with one typed list
-   * parameter for its rest arguments.  The editor's compatibility
-   * callbacks, however, use the traditional `(required ...rest)` ABI and
-   * expect the plist/items to be individual arguments.  Normalize that
-   * representation once at the image boundary so every variadic C
-   * primitive gets the same Scheme calling convention. */
   size_t argument_count = count;
   /* The compiler currently materializes omitted optional arguments as nil
    * in the closure ABI.  Preserve the legacy primitive contract for the
@@ -970,41 +1151,6 @@ static RuntimeValue *published_primitive_call(void *environment, int argc,
       arguments[primitive->required] &&
       lisp_nil_p(arguments[primitive->required]))
     argument_count = (size_t)primitive->required;
-  /* A typed rest parameter is normally one RuntimeList value, but a
-   * one-argument call such as `(run-hooks 'post-command-hook)' arrives as
-   * the atom itself.  Only flatten an actual list; preserving atoms here is
-   * what lets zero-required variadic editor primitives see their first
-   * argument instead of silently receiving an empty rest list. */
-  if (primitive->rest && count == (size_t)primitive->required + 1 &&
-      lisp_is_cons(arguments[primitive->required])) {
-    LispVec rest = {0};
-    lisp_list_to_vec(arguments[primitive->required], &rest);
-    lisp_drop(&arguments[primitive->required]);
-
-    size_t flattened_count = (size_t)primitive->required + rest.count;
-    Lisp *flattened =
-        flattened_count ? calloc(flattened_count, sizeof(*flattened)) : NULL;
-    if (flattened_count && !flattened) {
-      lisp_vec_free(&rest);
-      for (size_t i = 0; i < count; ++i)
-        lisp_drop(&arguments[i]);
-      free(arguments);
-      return rt_value_nil();
-    }
-    for (size_t i = 0; i < (size_t)primitive->required; ++i) {
-      flattened[i] = arguments[i];
-      arguments[i] = NULL;
-    }
-    for (size_t i = 0; i < rest.count; ++i) {
-      flattened[(size_t)primitive->required + i] = rest.items[i];
-      rest.items[i] = NULL;
-    }
-    lisp_vec_free(&rest);
-    free(arguments);
-    arguments = flattened;
-    argument_count = flattened_count;
-  }
-
   Lisp result = LISP_NIL;
   char *failure = NULL;
   LISP_PROTECT(
@@ -1018,22 +1164,25 @@ static RuntimeValue *published_primitive_call(void *environment, int argc,
               primitive->procedure, primitive->required, primitive->optional,
               primitive->rest, argument_count, (const Lisp *)arguments);
       },
-      { failure = lisp_take_error(); });
+      { failure = condition_take_host_error(); });
   RuntimeValue *returned = failure ? NULL : lisp_to_runtime(result, 0);
   lisp_drop(&result);
   for (size_t i = 0; i < argument_count; ++i)
     lisp_drop(&arguments[i]);
   free(arguments);
   if (failure) {
-    /* Release every owned host argument before entering the compiler's
-     * language-error guard. A host longjmp must not skip its scope. */
-    char diagnostic[4096];
-    snprintf(diagnostic, sizeof(diagnostic), "%s", failure);
-    free(failure);
-    monad_live_evaluator_raise_language_error(diagnostic);
+    /* Every owned host argument has been released: this does not return. */
+    raise_host_error(failure);
     return rt_value_nil();
   }
   return returned;
+}
+
+static RuntimeValue *published_primitive_call(void *environment, int argc,
+                                              RuntimeValue **argv) {
+  RuntimeValue *result = call_published_primitive(environment, argc, argv);
+  buffer_locals_enter(); // The primitive may have changed buffers
+  return result;
 }
 
 static bool primitive_returns_int(const char *name) {
@@ -1078,12 +1227,13 @@ static bool primitive_returns_bool(const char *name) {
                                       "buffer?",
                                       "commandp",
                                       "eof-object?",
+                                      "fboundp",
                                       "file-directory?",
                                       "file-exists?",
                                       "input-port?",
                                       "keymap?",
                                       "local-variable-if-set?",
-                                      "local-variable?",
+                                      "local-variable?", "local-variable-p", "local-variable-if-set-p",
                                       "mark-active?",
                                       "minibuffer-window?",
                                       "minor-mode-active?",
@@ -1197,6 +1347,31 @@ bool glemax_monad_image_publish_i64_query(GlemaxMonadImage *image,
   return ok;
 }
 
+bool glemax_monad_image_publish_f64_query(GlemaxMonadImage *image,
+                                          const char *name,
+                                          double (*query)(void)) {
+  if (!image || !image->evaluator || !name || !*name || !query)
+    return false;
+  Type *type = type_fn_builtin(0, 0, false);
+  if (!type)
+    return false;
+  type_free(type->return_type);
+  type->return_type = type_float();
+  char *scheme = serialize_host_scheme(type, 0);
+  type_free(type);
+  if (!scheme)
+    return false;
+  char symbol[96];
+  snprintf(symbol, sizeof(symbol), "__glemax_native_query_%lu",
+           ++image->sequence);
+  bool ok = monad_live_evaluator_function(image->evaluator, name, symbol,
+                                          scheme, (void *)query, false);
+  free(scheme);
+  if (ok)
+    image_mark_documentation_dirty(image);
+  return ok;
+}
+
 void glemax_monad_image_reset_primitive_call_count(GlemaxMonadImage *image) {
   if (image)
     image->primitive_call_count = 0;
@@ -1207,11 +1382,109 @@ glemax_monad_image_primitive_call_count(const GlemaxMonadImage *image) {
   return image ? image->primitive_call_count : 0;
 }
 
-GlemaxMonadImage *glemax_monad_image_open(void) {
+/* The baked image holds addresses and layouts of one particular executable.
+ * The linker's build ID names that executable by content. */
+static int image_find_build_id(struct dl_phdr_info *info, size_t size,
+                               void *result) {
+  (void)size;
+  char *text = result;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const ElfW(Phdr) *segment = &info->dlpi_phdr[i];
+    if (segment->p_type != PT_NOTE)
+      continue;
+    const char *cursor = (const char *)(info->dlpi_addr + segment->p_vaddr);
+    const char *end = cursor + segment->p_memsz;
+    while (cursor + sizeof(ElfW(Nhdr)) <= end) {
+      ElfW(Nhdr) note;
+      memcpy(&note, cursor, sizeof(note));
+      const char *name = cursor + sizeof(note);
+      const unsigned char *value =
+          (const unsigned char *)name + ((note.n_namesz + 3u) & ~3u);
+      if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 &&
+          memcmp(name, "GNU", 4) == 0 && note.n_descsz <= 32) {
+        for (size_t j = 0; j < note.n_descsz; ++j)
+          snprintf(text + j * 2, 3, "%02x", value[j]);
+        return 1;
+      }
+      cursor = (const char *)value + ((note.n_descsz + 3u) & ~3u);
+    }
+  }
+  return 1; /* only the executable, which comes first, matters */
+}
+
+static const char *image_host_id(void) {
+  static char text[65];
+  if (!text[0])
+    dl_iterate_phdr(image_find_build_id, text);
+  return text;
+}
+
+bool glemax_monad_image_default_path(char *path, size_t capacity) {
+  const char *configured = getenv("GLEMAX_IMAGE");
+  if (configured && *configured)
+    return (size_t)snprintf(path, capacity, "%s", configured) < capacity;
+  char executable[4096];
+  ssize_t length =
+      readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+  if (length <= 0)
+    return false;
+  executable[length] = '\0';
+  return (size_t)snprintf(path, capacity, "%s.img", executable) < capacity;
+}
+
+bool glemax_monad_image_write(GlemaxMonadImage *image, const char *path) {
+  char default_path[4096];
+  if (!image || !*image_host_id())
+    return false;
+  if (!path) {
+    if (!glemax_monad_image_default_path(default_path, sizeof(default_path)))
+      return false;
+    path = default_path;
+  }
+  buffer_locals_unload();
+  return monad_live_evaluator_write_image(image->evaluator, path,
+                                          image_host_id());
+}
+
+bool glemax_monad_image_is_native(const GlemaxMonadImage *image) {
+  return image && monad_live_evaluator_is_native(image->evaluator);
+}
+
+void glemax_monad_image_prepare_compiler(GlemaxMonadImage *image) {
+  if (image)
+    monad_live_evaluator_prepare_compiler(image->evaluator);
+}
+
+static MonadLiveEvaluator *image_create_evaluator(GlemaxMonadImageMode mode,
+                                                  const char *path) {
+  if (lisp_monad_core_disabled())
+    return monad_live_evaluator_create_without_core();
+  if (mode == GLEMAX_MONAD_IMAGE_RECORD)
+    return monad_live_evaluator_create_recording();
+  char default_path[4096];
+  if (!path && glemax_monad_image_default_path(default_path,
+                                               sizeof(default_path)))
+    path = default_path;
+  MonadLiveEvaluator *evaluator =
+      mode == GLEMAX_MONAD_IMAGE_USE && path && *image_host_id()
+          ? monad_live_evaluator_create_from_image(path, image_host_id())
+          : NULL;
+  return evaluator ? evaluator : monad_live_evaluator_create();
+}
+
+GlemaxMonadImage *glemax_monad_image_open(GlemaxMonadImageMode mode,
+                                          const char *path) {
   GlemaxMonadImage *image = calloc(1, sizeof(*image));
   if (!image)
     return NULL;
-  image->evaluator = monad_live_evaluator_create();
+  image->evaluator = image_create_evaluator(mode, path);
+  if (!image->evaluator && !lisp_monad_core_disabled()) {
+    lisp_set_monad_core_disabled(true);
+    fprintf(stderr,
+            "glemax: Monad core initialization failed; starting without "
+            "Monad core modules\n");
+    image->evaluator = monad_live_evaluator_create_without_core();
+  }
   if (!image->evaluator) {
     free(image);
     return NULL;
@@ -1222,6 +1495,7 @@ GlemaxMonadImage *glemax_monad_image_open(void) {
   image_quarantined_callback_fn = NULL;
   image_quarantined_lisp_callback = NULL;
   active_image = image;
+  rt_lisp_call_primitive = call_primitive_named;
   return image;
 }
 
@@ -1377,10 +1651,89 @@ bool glemax_monad_image_definition_info(GlemaxMonadImage *image,
   return image;
 }
 
+void glemax_monad_image_started(GlemaxMonadImage *image) {
+  if (image)
+    image->started = true;
+}
+
+/* Evaluate SOURCE without the compiler while that would have to be rebuilt
+ * from the baked image. */
+static InterpretStatus image_interpret(GlemaxMonadImage *image,
+                                       const char *source, bool print) {
+  free(image->interpreter_error);
+  image->interpreter_error = NULL;
+  if (!image->started || !glemax_monad_image_is_native(image))
+    return INTERPRET_UNSUPPORTED;
+  InterpretStatus status =
+      interpret_source(image, source, print, &image->interpreter_error);
+  if (status == INTERPRET_FAILED)
+    fprintf(stderr, "%s\n", image->interpreter_error);
+  return status;
+}
+
+/* Text of the expressions inside a top-level sequence. */
+typedef struct TopLevelSequence {
+  const char *at;
+  const char *source;
+  const char *end;
+  bool elisp;
+} TopLevelSequence;
+
+static bool top_level_sequence_open(TopLevelSequence *sequence,
+                                    const char *source, const char *form,
+                                    const char *end, bool elisp);
+static bool top_level_sequence_next(TopLevelSequence *sequence,
+                                    const char **begin, const char **end);
+
+static char *command_registration(const char *form, bool elisp);
+
+/* Record how the command defined by FORM, if it is one, reads arguments. */
+static bool register_command(GlemaxMonadImage *image, const char *path,
+                             const char *form, bool elisp) {
+  char *registration = command_registration(form, elisp);
+  bool ok = !registration ||
+            monad_live_evaluator_run_named_quiet(image->evaluator,
+                                                 registration, path);
+  free(registration);
+  return ok;
+}
+
+static const char *skip_blank(const char *at, const char *end);
+static bool define_setq_targets(GlemaxMonadImage *image, const char *file,
+                                const char *form, const char *end, bool elisp);
+
+/* Evaluate SOURCE, whose last expression shows its value unless QUIET. */
+static bool image_eval_source(GlemaxMonadImage *image, const char *source,
+                              bool quiet) {
+  buffer_locals_refresh();
+  TopLevelSequence sequence;
+  if (!top_level_sequence_open(&sequence, source, source,
+                               source + strlen(source), false))
+    return define_setq_targets(image, NULL, skip_blank(source, source + strlen(source)),
+                               source + strlen(source), false) &&
+           (quiet ? monad_live_evaluator_run_quiet(image->evaluator, source)
+                  : monad_live_evaluator_run(image->evaluator, source)) &&
+           register_command(image, "<input>", source, false);
+  const char *begin, *end;
+  bool more = top_level_sequence_next(&sequence, &begin, &end);
+  while (more) {
+    char *form = strndup(begin, (size_t)(end - begin));
+    more = top_level_sequence_next(&sequence, &begin, &end);
+    bool ok = form && image_eval_source(image, form, quiet || more);
+    free(form);
+    if (!ok)
+      return false;
+  }
+  return true;
+}
+
 bool glemax_monad_image_eval(GlemaxMonadImage *image, const char *source) {
   if (!image || !image->evaluator || !source)
     return false;
-  bool ok = monad_live_evaluator_run(image->evaluator, source);
+  InterpretStatus status = image_interpret(image, source, true);
+  if (status != INTERPRET_UNSUPPORTED)
+    return status == INTERPRET_OK;
+  bool ok = image_eval_source(image, source, false);
   if (ok)
     image_mark_documentation_dirty(image);
   return ok;
@@ -1390,13 +1743,18 @@ bool glemax_monad_image_eval_quiet(GlemaxMonadImage *image,
                                    const char *source) {
   if (!image || !image->evaluator || !source)
     return false;
-  bool ok = monad_live_evaluator_run_quiet(image->evaluator, source);
+  InterpretStatus status = image_interpret(image, source, false);
+  if (status != INTERPRET_UNSUPPORTED)
+    return status == INTERPRET_OK;
+  bool ok = image_eval_source(image, source, true);
   if (ok)
     image_mark_documentation_dirty(image);
   return ok;
 }
 
 const char *glemax_monad_image_last_diagnostic(const GlemaxMonadImage *image) {
+  if (image && image->interpreter_error)
+    return image->interpreter_error;
   return image && image->evaluator
              ? monad_live_evaluator_last_diagnostic(image->evaluator)
              : NULL;
@@ -1423,7 +1781,7 @@ static void image_report_failure(const char *path, const char *form,
 
   size_t needed = (size_t)snprintf(
       NULL, 0,
-      "Monad module load failed\n"
+      "Monad diagnostic: module load failed\n"
       "  file: %s\n"
       "  form: %s\n"
       "  status: failed\n"
@@ -1435,7 +1793,7 @@ static void image_report_failure(const char *path, const char *form,
   if (!report)
     return;
   snprintf(report, needed + 1,
-           "Monad module load failed\n"
+           "Monad diagnostic: module load failed\n"
            "  file: %s\n"
            "  form: %s\n"
            "  status: failed\n"
@@ -1457,9 +1815,179 @@ static void image_report_failure(const char *path, const char *form,
   free(report);
 }
 
+/// Elisp character literals
+
+/* Emacs modifier bits of a character: ?\\M-x is an integer above Unicode. */
+enum {
+  ELISP_META = 1 << 27,
+  ELISP_CONTROL = 1 << 26,
+  ELISP_SHIFT = 1 << 25,
+  ELISP_HYPER = 1 << 24,
+  ELISP_SUPER = 1 << 23,
+  ELISP_ALT = 1 << 22,
+};
+
+static long elisp_control_character(long character) {
+  long modifiers = character & ~0x3fffffL, base = character & 0x3fffffL;
+  if (base == '?')
+    return modifiers | 127;
+  if ((base >= '@' && base <= '_') || (base >= 'a' && base <= 'z'))
+    return modifiers | (base & 31);
+  return character | ELISP_CONTROL;
+}
+
+static const char *decode_utf8(const char *at, const char *end, long *out) {
+  unsigned char lead = (unsigned char)*at;
+  int extra = lead >= 0xf0 ? 3 : lead >= 0xe0 ? 2 : lead >= 0xc0 ? 1 : 0;
+  long value = extra ? lead & (0x3f >> extra) : lead;
+  for (at++; extra > 0 && at < end && ((unsigned char)*at & 0xc0) == 0x80;
+       extra--, at++)
+    value = value << 6 | ((unsigned char)*at & 0x3f);
+  *out = value;
+  return at;
+}
+
+static int digit_value(char c) {
+  return c >= '0' && c <= '9'   ? c - '0'
+         : c >= 'a' && c <= 'f' ? c - 'a' + 10
+         : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                : 99;
+}
+
+/* Read the character after `?' at AT, as `read' does.  Returns its end, or
+ * NULL when the escape is incomplete. */
+static const char *read_elisp_character(const char *at, const char *end,
+                                        long *out) {
+  if (at >= end)
+    return NULL;
+  if (*at != '\\')
+    return decode_utf8(at, end, out);
+  if (++at >= end)
+    return NULL;
+  char escape = *at;
+  static const struct {
+    char name;
+    long bit;
+  } modifiers[] = {{'M', ELISP_META},  {'S', ELISP_SHIFT}, {'H', ELISP_HYPER},
+                   {'s', ELISP_SUPER}, {'A', ELISP_ALT},   {'C', 0}};
+  if (at + 1 < end && at[1] == '-')
+    for (size_t i = 0; i < sizeof(modifiers) / sizeof(*modifiers); i++)
+      if (escape == modifiers[i].name) {
+        const char *after = read_elisp_character(at + 2, end, out);
+        if (after)
+          *out = modifiers[i].bit ? *out | modifiers[i].bit
+                                  : elisp_control_character(*out);
+        return after;
+      }
+  if (escape == '^') {
+    const char *after = read_elisp_character(at + 1, end, out);
+    if (after)
+      *out = elisp_control_character(*out);
+    return after;
+  }
+  int base = escape == 'x' || escape == 'u' || escape == 'U' ? 16
+             : escape >= '0' && escape <= '7'                ? 8
+                                                             : 0;
+  if (base) {
+    int limit = base == 8 ? 3 : escape == 'u' ? 4 : escape == 'U' ? 8 : 16;
+    if (base == 16)
+      at++;
+    const char *digits = at;
+    long value = 0;
+    while (at < end && at - digits < limit && digit_value(*at) < base)
+      value = value * base + digit_value(*at++);
+    *out = value;
+    return at == digits ? NULL : at;
+  }
+  static const char names[] = "abtnvfres d";
+  static const char values[] = {7, 8, 9, 10, 11, 12, 13, 27, 32, 32, 127};
+  const char *name = strchr(names, escape);
+  if (name && *name) {
+    *out = values[name - names];
+    return at + 1;
+  }
+  return decode_utf8(at, end, out);
+}
+
+static bool path_is_elisp(const char *path) {
+  size_t length = path ? strlen(path) : 0;
+  return length >= 3 && strcmp(path + length - 3, ".el") == 0;
+}
+
+static bool elisp_character_starts_at(const char *at, const char *source,
+                                      const char *end) {
+  return *at == '?' && at + 1 < end && !isspace((unsigned char)at[1]) &&
+         (at == source || isspace((unsigned char)at[-1]) ||
+          strchr("([,'`)\"", at[-1]));
+}
+
+/* Copy of an Elisp form with its character literals written as the integers
+ * they denote.  Number and literal occupy the same columns where they fit. */
+static char *expand_elisp_characters(const char *form) {
+  const char *end = form + strlen(form);
+  char *expanded = malloc((size_t)(end - form) * 6 + 1), *to = expanded;
+  if (!expanded)
+    return NULL;
+  bool in_string = false;
+  for (const char *at = form; at < end;) {
+    long character;
+    const char *after;
+    if (in_string) {
+      if (*at == '\\' && at + 1 < end)
+        *to++ = *at++;
+      else if (*at == '"')
+        in_string = false;
+      *to++ = *at++;
+    } else if (*at == ';') {
+      while (at < end && *at != '\n')
+        *to++ = *at++;
+    } else if (elisp_character_starts_at(at, form, end) &&
+               (after = read_elisp_character(at + 1, end, &character))) {
+      to += sprintf(to, "%-*ld", (int)(after - at), character);
+      if (after < end && !isspace((unsigned char)*after) && *after != ')')
+        *to++ = ' ';
+      at = after;
+    } else {
+      in_string = *at == '"';
+      *to++ = *at++;
+    }
+  }
+  *to = '\0';
+  return expanded;
+}
+
+static RuntimeValue *call_primitive_named(const char *name, int argc,
+                                          RuntimeValue **argv) {
+  for (PublishedPrimitive *primitive = active_image ? active_image->primitives
+                                                    : NULL;
+       primitive; primitive = primitive->next)
+    if (strcmp(primitive->name, name) == 0)
+      return published_primitive_call(primitive, argc, argv);
+  return rt_value_nil();
+}
+
+/* Position of the scanner in a module file. */
+typedef struct SourcePosition {
+  const char *start;
+  const char *at;
+  size_t line;
+  size_t column;
+} SourcePosition;
+
+static void source_position_advance(SourcePosition *position, const char *to) {
+  for (; position->at < to; ++position->at) {
+    if (*position->at == '\n') {
+      position->line++;
+      position->column = 0;
+    } else {
+      position->column++;
+    }
+  }
+}
+
 static bool eval_monad_file_form(GlemaxMonadImage *image, const char *path,
-                                 const char *source, const char *begin,
-                                 const char *end) {
+                                 SourcePosition *position, const char *begin,
+                                 const char *end, bool report) {
   while (begin < end &&
          (*begin == ' ' || *begin == '\t' || *begin == '\r' || *begin == '\n'))
     begin++;
@@ -1469,17 +1997,24 @@ static bool eval_monad_file_form(GlemaxMonadImage *image, const char *path,
   if (begin == end)
     return true;
 
-  /* The compiler owns source locations. Submit the real line/column
-   * origin as whitespace so its parser records file coordinates, rather
-   * than patching reflected locations in the editor after compilation. */
-  size_t lines = 0, column = 0;
-  for (const char *scan = source; scan < begin; scan++) {
-    if (*scan == '\n') {
-      lines++;
-      column = 0;
-    } else
-      column++;
+  TopLevelSequence sequence;
+  if (top_level_sequence_open(&sequence, begin, begin, end,
+                              path_is_elisp(path))) {
+    const char *inner, *inner_end;
+    while (top_level_sequence_next(&sequence, &inner, &inner_end))
+      if (!eval_monad_file_form(image, path, position, inner, inner_end,
+                                report))
+        return false;
+    return true;
   }
+
+  if (!define_setq_targets(image, position->start, begin, end,
+                           path_is_elisp(path)))
+    return false;
+  /* The compiler owns source locations.  Submit the form's real line and
+   * column as leading whitespace, so its parser records file coordinates. */
+  source_position_advance(position, begin);
+  size_t lines = position->line, column = position->column;
   size_t prefix = lines + column;
   size_t length = (size_t)(end - begin);
   if (prefix > SIZE_MAX - length - 1)
@@ -1494,6 +2029,13 @@ static bool eval_monad_file_form(GlemaxMonadImage *image, const char *path,
   memset(form + lines, ' ', column);
   memcpy(form + prefix, begin, length);
   form[prefix + length] = '\0';
+  if (path_is_elisp(path)) {
+    char *expanded = expand_elisp_characters(form);
+    free(form);
+    if (!expanded)
+      return false;
+    form = expanded;
+  }
   bool profile_form = getenv("GLEMAX_MODULE_FORM_TIMINGS") != NULL;
   struct timespec started = {0};
   if (profile_form) {
@@ -1511,7 +2053,9 @@ static bool eval_monad_file_form(GlemaxMonadImage *image, const char *path,
     fprintf(stderr, "[glemax-form] end %s:%zu elapsed=%.3fs %s\n",
             path ? path : "<image>", lines + 1, elapsed, ok ? "ok" : "failed");
   }
-  if (!ok) {
+  ok = ok && register_command(image, path ? path : "<image>", form,
+                              path_is_elisp(path));
+  if (!ok && report) {
     const char *detail = monad_live_evaluator_last_diagnostic(image->evaluator);
     image_report_failure(path, form, detail);
     lisp_report_runtime_callback_error(path, detail);
@@ -1520,100 +2064,318 @@ static bool eval_monad_file_form(GlemaxMonadImage *image, const char *path,
   return ok;
 }
 
-/* Monad's interactive reader accepts one complete form per REPL submission.
- * Files, however, are images and may contain several forms.  Split ordinary
- * parenthesized forms by balanced delimiters and Wisp-style declaration
- * forms at blank lines.  This lets native theme files retain their pleasant
- * top-level layout instead of requiring an artificial (begin ...). */
+/* Skip a character literal starting at AT, so that a delimiter or quote it
+ * names is not taken for structure: '(' and '\\'' in Monad, #\( in Scheme,
+ * ?( and ?\( in Elisp.  Returns AT when no literal starts there. */
+static const char *skip_character_literal(const char *at, const char *source,
+                                          const char *end, bool elisp) {
+  if (*at == '\'') {
+    if (at + 3 < end && at[1] == '\\' && at[3] == '\'')
+      return at + 4;
+    if (at + 2 < end && at[1] != '\\' && at[1] != '\'' && at[2] == '\'')
+      return at + 3;
+  } else if (*at == '#' && at + 2 < end && at[1] == '\\') {
+    return at + 3;
+  } else if ((elisp || (*at == '?' && at + 1 < end && at[1] == '\\')) &&
+             elisp_character_starts_at(at, source, end)) {
+    long character;
+    const char *after = read_elisp_character(at + 1, end, &character);
+    return after ? after : at;
+  }
+  return at;
+}
+
+/* End of the balanced form opening at BEGIN, or NULL when it is unclosed. */
+static const char *skip_parenthesized_form(const char *begin,
+                                           const char *source, const char *end,
+                                           bool elisp) {
+  size_t depth = 0;
+  for (const char *at = begin; at < end;) {
+    const char *after = skip_character_literal(at, source, end, elisp);
+    if (after != at) {
+      at = after;
+    } else if (*at == ';') {
+      while (at < end && *at != '\n')
+        at++;
+    } else if (*at == '"') {
+      for (at++; at < end && *at != '"'; at++)
+        if (*at == '\\' && at + 1 < end)
+          at++;
+      if (at < end)
+        at++;
+    } else {
+      if (*at == '(')
+        depth++;
+      else if (*at == ')' && depth > 0 && --depth == 0)
+        return at + 1;
+      at++;
+    }
+  }
+  return NULL;
+}
+
+/* First significant character at or after AT. */
+static const char *skip_blank(const char *at, const char *end) {
+  while (at < end) {
+    if (isspace((unsigned char)*at)) {
+      at++;
+    } else if (*at == ';') {
+      while (at < end && *at != '\n')
+        at++;
+    } else {
+      break;
+    }
+  }
+  return at;
+}
+
+/* End of the expression at BEGIN, or NULL when its syntax is not one that can
+ * be delimited without the reader. */
+static const char *expression_end(const char *begin, const char *source,
+                                  const char *end, bool elisp) {
+  const char *at = skip_character_literal(begin, source, end, elisp);
+  if (at != begin)
+    return at;
+  while (at < end && strchr("'`,@#", *at))
+    at++;
+  if (at == end)
+    return NULL;
+  if (*at == '(')
+    return skip_parenthesized_form(at, source, end, elisp);
+  if (*at == '"') {
+    for (at++; at < end && *at != '"'; at++)
+      if (*at == '\\' && at + 1 < end)
+        at++;
+    return at < end ? at + 1 : NULL;
+  }
+  const char *atom = at;
+  while (at < end && !isspace((unsigned char)*at) && !strchr("()[]{}\";", *at))
+    at++;
+  return at == atom || (at < end && strchr("[{", *at)) ? NULL : at;
+}
+
+static bool top_level_sequence_next(TopLevelSequence *sequence,
+                                    const char **begin, const char **end) {
+  const char *at = skip_blank(sequence->at, sequence->end);
+  if (at == sequence->end)
+    return false;
+  const char *after =
+      expression_end(at, sequence->source, sequence->end, sequence->elisp);
+  if (!after)
+    return false;
+  *begin = at;
+  *end = sequence->at = after;
+  return true;
+}
+
+/* As in Emacs, the forms of a top-level `progn' are themselves top-level.
+ * That matters when it holds definitions: compiled as one expression they
+ * would be local to it.  Succeeds only for such a sequence. */
+static bool top_level_sequence_open(TopLevelSequence *sequence,
+                                    const char *source, const char *form,
+                                    const char *end, bool elisp) {
+  form = skip_blank(form, end);
+  if (form == end || *form != '(')
+    return false;
+  const char *close = skip_parenthesized_form(form, source, end, elisp);
+  if (!close || skip_blank(close, end) != end)
+    return false;
+  const char *head = form + 1, *body = head;
+  while (body < close && (isalpha((unsigned char)*body)))
+    body++;
+  size_t length = (size_t)(body - head);
+  if (length != 5 || !isspace((unsigned char)*body) ||
+      (strncmp(head, "begin", 5) != 0 && strncmp(head, "progn", 5) != 0))
+    return false;
+
+  *sequence = (TopLevelSequence){
+      .at = body, .source = source, .end = close - 1, .elisp = elisp};
+  bool defines = false;
+  TopLevelSequence scan = *sequence, nested;
+  const char *begin, *after;
+  while (top_level_sequence_next(&scan, &begin, &after))
+    defines = defines || strncmp(begin, "(def", 4) == 0 ||
+              strncmp(begin, "(setq ", 6) == 0 ||
+              (*begin == '(' && top_level_sequence_open(&nested, source, begin,
+                                                        after, elisp));
+  return defines && skip_blank(scan.at, scan.end) == scan.end;
+}
+
+/* Whether an earlier form of the FILE that FORM is in defines NAME.  A file is
+ * compiled as a whole, so the image may not know about it yet. */
+static bool defined_before(const char *file, const char *form,
+                           const char *name) {
+  size_t length = strlen(name);
+  for (const char *at = file; (at = strstr(at, name)) && at < form;
+       at += length) {
+    const char *line = at;
+    while (line > file && line[-1] != '\n' && line[-1] != '(')
+      line--;
+    bool whole = isspace((unsigned char)at[length]) || at[length] == ')';
+    if (whole && line > file && line[-1] == '(' &&
+        (strncmp(line, "def", 3) == 0 || strncmp(line, "setq ", 5) == 0) &&
+        strcspn(line, " \t") + strspn(line + strcspn(line, " \t"), " \t") ==
+            (size_t)(at - line))
+      return true;
+  }
+  return false;
+}
+
+/* A top-level (setq NAME VALUE ...) makes the variables that don't exist yet:
+ * code compiled later has to find them. */
+static bool define_setq_targets(GlemaxMonadImage *image, const char *file,
+                                const char *form, const char *end, bool elisp) {
+  if (end - form < 6 || strncmp(form, "(setq", 5) != 0 ||
+      !isspace((unsigned char)form[5]))
+    return true;
+  const char *close = expression_end(form, form, end, elisp);
+  for (const char *at = form + 5; close && at;) {
+    at = skip_blank(at, close);
+    size_t length = strcspn(at, " \t\r\n()\"';");
+    if (!length || length > 200 || at + length >= close)
+      break;
+    char name[201], definition[240];
+    memcpy(name, at, length);
+    name[length] = '\0';
+    if (!glemax_monad_image_binding_exists(image, name) &&
+        !(file && defined_before(file, form, name))) {
+      snprintf(definition, sizeof(definition), "(define %s nil)", name);
+      if (!monad_live_evaluator_run_quiet(image->evaluator, definition))
+        return false;
+    }
+    at = expression_end(skip_blank(at + length, close), form, close, elisp);
+  }
+  return true;
+}
+
+/* The form that records the `interactive' clause of the definition FORM, or
+ * NULL when it has none.  An expression there computes the arguments, and only
+ * for an interactive call, so it is recorded as a procedure. */
+static char *command_registration(const char *form, bool elisp) {
+  const char *end = form + strlen(form);
+  const char *at = skip_blank(form, end);
+  bool defun = strncmp(at, "(defun ", 7) == 0;
+  if (!defun && strncmp(at, "(define (", 9) != 0)
+    return NULL;
+  const char *name = skip_blank(at + (defun ? 7 : 9), end);
+  size_t name_length = strcspn(name, " \t\n()");
+  const char *signature =
+      defun ? skip_blank(name + name_length, end) : strchr(at + 1, '(');
+  if (!name_length || !signature || *signature != '(')
+    return NULL;
+  at = skip_parenthesized_form(signature, form, end, elisp);
+  for (; at; at = expression_end(at, form, end, elisp)) {
+    at = skip_blank(at, end);
+    if (strncmp(at, "(interactive", 12) == 0 &&
+        (at[12] == ')' || isspace((unsigned char)at[12])))
+      break;
+    if (*at != '"' && strncmp(at, "(declare ", 9) != 0)
+      return NULL;
+  }
+  const char *close = at ? expression_end(at, form, end, elisp) : NULL;
+  if (!close)
+    return NULL;
+  const char *spec = skip_blank(at + 12, close), *spec_end = close - 1;
+  bool literal = spec == spec_end || *spec == '"';
+  char *registration = NULL;
+  if (asprintf(&registration, "(set-procedure-property! %.*s "
+                              "'interactive-spec %s%.*s%s)",
+               (int)name_length, name, literal ? "" : "(lambda () ",
+               spec == spec_end ? 2 : (int)(spec_end - spec),
+               spec == spec_end ? "\"\"" : spec, literal ? "" : ")") < 0)
+    return NULL;
+  return registration;
+}
+
+/* End of the top-level form at BEGIN, its first significant character.
+ *
+ * A parenthesized form ends at its closing delimiter, so any number of them
+ * may share a line.  Text after it that opens no new form continues the
+ * expression in infix notation, up to the end of the line.  A Wisp form has no
+ * delimiters and extends to the next blank line. */
+static const char *top_level_form_end(const char *begin, const char *source,
+                                      const char *end, bool elisp) {
+  if (*begin == '(') {
+    const char *close = skip_parenthesized_form(begin, source, end, elisp);
+    if (!close)
+      return end;
+    const char *next = close;
+    while (next < end && (*next == ' ' || *next == '\t' || *next == '\r'))
+      next++;
+    if (next == end || *next == '\n' || *next == ';' ||
+        (*next == '(' && (elisp || next != close)))
+      return close;
+    const char *line_end = memchr(next, '\n', (size_t)(end - next));
+    return line_end ? line_end : end;
+  }
+  for (const char *line = begin;;) {
+    const char *line_end = memchr(line, '\n', (size_t)(end - line));
+    if (!line_end)
+      return end;
+    line = line_end + 1;
+    const char *first = line;
+    while (first < end && (*first == ' ' || *first == '\t' || *first == '\r'))
+      first++;
+    if (first == end || *first == '\n' || *first == ';')
+      return line;
+  }
+}
+
+/* The evaluator accepts one complete form per submission; a module file holds
+ * any number of them. */
+static bool eval_monad_file_forms(GlemaxMonadImage *image, const char *path,
+                                  const char *source, bool report) {
+  SourcePosition position = {.start = source, .at = source};
+  const char *end = source + strlen(source);
+  bool elisp = path_is_elisp(path);
+
+  for (const char *at = source; at < end;) {
+    if (isspace((unsigned char)*at)) {
+      at++;
+    } else if (*at == ';') {
+      while (at < end && *at != '\n')
+        at++;
+    } else {
+      const char *form_end = top_level_form_end(at, source, end, elisp);
+      if (!eval_monad_file_form(image, path, &position, at, form_end, report))
+        return false;
+      at = form_end;
+    }
+  }
+  return true;
+}
+
+/* Compiling a file as one unit is much faster, but nothing in it runs until
+ * all of it compiles.  Loading must behave as if each form were evaluated
+ * before the next is read, so when that attempt fails without having run,
+ * the forms are evaluated one by one. */
+static bool eval_monad_file_batch(GlemaxMonadImage *image, const char *path,
+                                  const char *source, bool *finished) {
+  MonadLiveEvaluator *evaluator = image->evaluator;
+  const char *setting = getenv("GLEMAX_BATCH_MODULES");
+  *finished = false;
+  if ((setting && strcmp(setting, "0") == 0) ||
+      !monad_live_evaluator_batch_begin(evaluator))
+    return false;
+  monad_live_evaluator_hold_diagnostics(evaluator);
+  bool compiled = eval_monad_file_forms(image, path, source, false);
+  image_mark_documentation_dirty(image); // The forms may ask what is defined
+  bool ok = monad_live_evaluator_batch_end(evaluator, compiled);
+  *finished = ok || (compiled && monad_live_evaluator_batch_ran(evaluator));
+  monad_live_evaluator_release_diagnostics(evaluator, *finished);
+  return ok;
+}
+
 static bool eval_monad_file_source(GlemaxMonadImage *image, const char *path,
                                    const char *source) {
-  bool use_batch = !getenv("GLEMAX_BATCH_MODULES") ||
-                   strcmp(getenv("GLEMAX_BATCH_MODULES"), "0") != 0;
-  bool batch = use_batch && monad_live_evaluator_batch_begin(image->evaluator);
-  const char *form_begin = NULL;
-  const char *line = source;
-  size_t depth = 0;
-  bool parenthesized = false;
-  bool in_string = false;
-  bool escaped = false;
-
-  for (;;) {
-    const char *line_end = strchr(line, '\n');
-    if (!line_end)
-      line_end = line + strlen(line);
-    const char *first = line;
-    while (first < line_end &&
-           (*first == ' ' || *first == '\t' || *first == '\r'))
-      first++;
-    bool blank = first == line_end || *first == ';';
-
-    if (!form_begin) {
-      if (!blank) {
-        form_begin = line;
-        parenthesized = *first == '(';
-        depth = 0;
-        in_string = false;
-        escaped = false;
-      }
-    } else if (!parenthesized && blank) {
-      if (!eval_monad_file_form(image, path, source, form_begin, line)) {
-        if (batch)
-          (void)monad_live_evaluator_batch_end(image->evaluator, false);
-        return false;
-      }
-      form_begin = NULL;
-    }
-
-    if (form_begin && parenthesized) {
-      for (const char *p = line; p < line_end; p++) {
-        if (in_string) {
-          if (escaped)
-            escaped = false;
-          else if (*p == '\\')
-            escaped = true;
-          else if (*p == '"')
-            in_string = false;
-          continue;
-        }
-        if (*p == ';')
-          break;
-        if (*p == '"')
-          in_string = true;
-        else if (*p == '(')
-          depth++;
-        else if (*p == ')' && depth > 0)
-          depth--;
-      }
-      if (depth == 0 && !in_string) {
-        if (!eval_monad_file_form(image, path, source, form_begin, line_end)) {
-          if (batch)
-            (void)monad_live_evaluator_batch_end(image->evaluator, false);
-          return false;
-        }
-        form_begin = NULL;
-      }
-    }
-
-    if (*line_end == '\0')
-      break;
-    line = line_end + 1;
-  }
-
-  bool ok = !form_begin ||
-            eval_monad_file_form(image, path, source, form_begin, line);
-  if (!ok && batch)
-    (void)monad_live_evaluator_batch_end(image->evaluator, false);
-  else if (batch)
-    ok = monad_live_evaluator_batch_end(image->evaluator, true);
-  /* Documentation is a property of the completed live image, not of each
-   * individual top-level form.  Synchronising the complete binding table
-   * after every form made startup quadratic in the number of definitions:
-   * each form allocated and copied the whole table again.  A module is the
-   * atomic loading unit for Glemax, so publish its reflection metadata once
-   * after the final form.  Failed modules still retain the previous image
-   * metadata and continue through the normal diagnostic path. */
-  if (ok)
-    image_mark_documentation_dirty(image);
+  bool finished;
+  bool ok = eval_monad_file_batch(image, path, source, &finished);
+  if (!finished)
+    ok = eval_monad_file_forms(image, path, source, true);
+  /* Reflection metadata is published once per module: copying the binding
+   * table after every form would be quadratic.  A module that failed may have
+   * defined something before that. */
+  image_mark_documentation_dirty(image);
   return ok;
 }
 
@@ -1647,7 +2409,12 @@ bool glemax_monad_image_load_file(GlemaxMonadImage *image, const char *path) {
   bool ok = read_count == (size_t)size && fclose(file) == 0;
   if (ok) {
     source[size] = '\0';
-    ok = eval_monad_file_source(image, path, source);
+    InterpretStatus status = image_interpret(image, source, false);
+    ok = status == INTERPRET_UNSUPPORTED
+             ? eval_monad_file_source(image, path, source)
+             : status == INTERPRET_OK;
+    if (status == INTERPRET_FAILED)
+      image_report_failure(path, NULL, image->interpreter_error);
   } else {
     image_report_failure(path, NULL, "could not read the module file");
   }
@@ -1670,6 +2437,7 @@ bool glemax_monad_image_publish_primitive(GlemaxMonadImage *image,
   primitive->required = required;
   primitive->optional = optional;
   primitive->rest = rest;
+  primitive->direct = condition_primitive(name);
   if (!primitive->name) {
     free(primitive);
     return false;

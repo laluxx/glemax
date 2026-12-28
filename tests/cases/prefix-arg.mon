@@ -1,8 +1,7 @@
 
 (define (parg)
-  ;; The differential probe only cares about Emacs' initial nil spelling;
-  ;; the live prefix value itself is checked explicitly below.
-  "nil")
+  (cond ((null prefix-arg) "nil")
+        (t prefix-arg)))
 
 (reset!)
 (insert "abcdef")
@@ -43,4 +42,4 @@
 (insert "X")
 (report-test "insert-ignores-ambient-prefix"
    (esc (buffer-substring 0 (point-max))))
-(report-test "insert-preserves-ambient-prefix" prefix-arg)
+(report-test "insert-preserves-ambient-prefix" (parg))

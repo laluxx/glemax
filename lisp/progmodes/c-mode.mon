@@ -179,5 +179,7 @@
   "Major mode for editing C code."
   (use-local-map c-mode-map)
   (setq tab-width 4)
+  (setq comment-start "/* ")
+  (setq comment-end " */")
   (c-mode-setup-treesitter)
   (run-hooks 'prog-mode-hook))

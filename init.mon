@@ -1,9 +1,3 @@
-(define (string-length value)
-  (count value))
-
-(define (string-ref value index)
-  (Char (__rt_string_byte value index)))
-
 (define (region-beginning)
   (if (< (point) (mark)) (point) (mark)))
 
@@ -236,10 +230,6 @@
 
 (setup-self-insert-keys)
 
-(define post-self-insert-hook '())
-(define pre-command-hook '())
-(define post-command-hook '())
-
 ;; lisp/paren.mon owns invalidation and the delayed callback.  The host runs
 ;; the native scanner through its post-command fast path; installing the raw
 ;; bridge alias here would call back into itself through the image adapter.
@@ -328,9 +318,6 @@ when the buffer extends beyond the visible portion.")
 
 
 
-
-(define raw-prefix-arg f
-  "The raw prefix argument supplied to the current command.")
 
 (define (file-name-directory path)
   "Return the directory part of PATH, or f if none."
@@ -769,7 +756,6 @@ a t value in your init file, non pixelwise resizing doesn't work on wayland.")
 (set-default! 'default-directory startup-default-directory)
 (setq-impl 'default-directory startup-default-directory)
 (make-variable-buffer-local 'fringe-indicator-alist)
-(make-variable-buffer-local 'mode-line-format)
 
 
 
@@ -783,7 +769,7 @@ a t value in your init file, non pixelwise resizing doesn't work on wayland.")
               (let ([ch (char-before (point))])
                 (or (= ch 32) (= ch 9))))
     (delete-backward-char))
-  (when (not raw-prefix-arg)
+  (when (not current-prefix-arg)
     (while (and (not (eob?))
                 (let ([ch (char-after (point))])
                   (or (= ch 32) (= ch 9))))
@@ -813,7 +799,7 @@ A non f setting overrides the variable `line-move-visual', which see.")
 
 
 (define (set-goal-column)
-  (if raw-prefix-arg
+  (if current-prefix-arg
       (begin
         (setq-impl 'goal-column f)
         (message "No goal column")
@@ -846,11 +832,6 @@ When truncating is off, long lines are folded."
              (if current-val "disabled" "enabled")))
   t)
 (keymap-global-set "C-x x l" (lambda () (toggle-lerp-scroll)))
-
-(define mode-line-format " -:%+%*-  %b%F   %p   L%l  %ts"
-  "Mode-line format; %ts shows the buffer's text-scale adjustment.")
-(define mode-line-show-frame-number t
-  "When non-nil, show a frame number when multiple frames are open.")
 
 (define text-scale-mode-amount 0
   "Current text scale adjustment for the selected buffer.")
@@ -1069,6 +1050,7 @@ INTERVAL-LENGTH specifies how many characters each face segment should be."
 (primitive-load "lisp/rainbow-mode.mon")
 (primitive-load "lisp/rainbow-delimiters.mon")
 (primitive-load "lisp/diredfl.mon")
+(primitive-load "lisp/info.mon")
 (primitive-load "lisp/live-markers.mon")
 (primitive-load "lisp/hl-todo.mon")
 (define (enable-rainbow-delimiters-in-prog-mode)
@@ -1114,6 +1096,21 @@ INTERVAL-LENGTH specifies how many characters each face segment should be."
 (set-procedure-property! scratch-buffer 'interactive-spec "")
 (set-procedure-property! eval-print-last-sexp 'interactive-spec "P")
 
+(defface 'marginalia-key
+  '((t (:inherit font-lock-keyword-face)))
+  "Face used to highlight keys in completion annotations.")
+(defface 'marginalia-size
+  '((t (:inherit marginalia-number)))
+  "Face used to highlight sizes in completion annotations.")
+(defface 'marginalia-date
+  '((t (:inherit marginalia-key)))
+  "Face used to highlight dates in completion annotations.")
+(defface 'marginalia-mode
+  '((t (:inherit marginalia-key)))
+  "Face used to highlight buffer major modes in completion annotations.")
+(defface 'marginalia-file-priv-read
+  '((t (:inherit font-lock-type-face)))
+  "Face used to highlight the permissions of a file.")
 (defface 'marginalia-type
   '((t (:foreground "#ef6787")))
   "Face used to highlight types.")
@@ -1160,6 +1157,8 @@ INTERVAL-LENGTH specifies how many characters each face segment should be."
 
 (setq frame-resize-pixelwise t)
 (rainbow-delimiters-mode 1)
+(setq vertico-count 20)
+(setq completion-styles '(orderless basic))
 (vertico-mode 1)
 
 

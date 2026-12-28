@@ -25,7 +25,7 @@ jobs:
             libfontconfig-dev libfreetype-dev \
             libtree-sitter-dev \
             libcglm-dev libmeshoptimizer-dev \
-            llvm-dev libclang-dev libgmp-dev \
+            llvm-dev libclang-dev libgmp-dev zlib1g-dev \
             emacs-nox
 
       # miniz is not packaged in Ubuntu 24.04; it is a single-file C library.

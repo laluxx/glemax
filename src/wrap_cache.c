@@ -1,0 +1,167 @@
+/* Where the lines of a buffer continue on another screen line.
+ *
+ * The breaks of a line depend on nothing outside it, so an edit recomputes
+ * those of the lines it touched and moves the later ones along. */
+#include "buffer.h"
+#include "faces.h"
+#include "trace.h"
+#include "wrap_index.h"
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  size_t *positions;
+  size_t count;
+  size_t capacity;
+} Breaks;
+
+static bool add_break(Breaks *breaks, size_t position) {
+  if (breaks->count == breaks->capacity) {
+    size_t capacity = breaks->capacity ? breaks->capacity * 2 : 256;
+    size_t *grown = realloc(breaks->positions, capacity * sizeof(*grown));
+    if (!grown)
+      return false;
+    breaks->positions = grown;
+    breaks->capacity = capacity;
+  }
+  breaks->positions[breaks->count++] = position;
+  return true;
+}
+
+/* Add the breaks between START, the beginning of a line, and END. */
+static bool find_breaks(Buffer *buffer, Font *font, float width, size_t start,
+                        size_t end, Breaks *breaks) {
+  float ascii[128];
+  for (uint32_t c = ' '; c < 128; c++) {
+    Character *info = font_get_character(font, c);
+    ascii[c] = info ? info->ax : 0.0f;
+  }
+  float x = 0.0f;
+  uint32_t character;
+  rope_iter_t text;
+  rope_iter_init(&text, buffer->rope, start);
+  bool ok = true;
+  for (size_t at = start;
+       ok && at < end && rope_iter_next_char(&text, &character); at++) {
+    if (character == '\n') {
+      x = 0.0f;
+      continue;
+    }
+    float advance;
+    if (character >= ' ' && character < 128) {
+      advance = ascii[character];
+    } else {
+      Character *info = font_get_character(font, character);
+      advance = info ? info->ax : 0.0f;
+    }
+    if (x + advance > width) {
+      ok = add_break(breaks, at);
+      x = 0.0f;
+    }
+    x += advance;
+  }
+  rope_iter_destroy(&text);
+  return ok;
+}
+
+void wrap_cache_invalidate(Buffer *buffer) {
+  buffer->wrap_cache.valid = false;
+  buffer->wrap_cache.count = 0;
+}
+
+void wrap_cache_ensure(Buffer *buffer, float window_width, float max_x) {
+  TRACE_SCOPE(TRACE_WRAP_CACHE);
+  Face *face = get_face(FACE_DEFAULT);
+  Font *font = face ? get_buffer_face_font(buffer, face) : NULL;
+  WrapCache *cache = &buffer->wrap_cache;
+  if (!font || (cache->valid && cache->cached_window_width == window_width &&
+                cache->cached_font == font))
+    return;
+  Breaks breaks = {cache->wrap_positions, 0, cache->capacity};
+  cache->valid = find_breaks(buffer, font, max_x, 0,
+                             rope_char_length(buffer->rope), &breaks);
+  cache->wrap_positions = breaks.positions;
+  cache->capacity = breaks.capacity;
+  cache->count = cache->valid ? breaks.count : 0;
+  cache->cached_window_width = window_width;
+  cache->cached_font = font;
+}
+
+static size_t first_at_or_after(const WrapCache *cache, size_t position) {
+  size_t low = 0, high = cache->count;
+  while (low < high) {
+    size_t middle = low + (high - low) / 2;
+    if (cache->wrap_positions[middle] < position)
+      low = middle + 1;
+    else
+      high = middle;
+  }
+  return low;
+}
+
+void wrap_cache_apply_edit(Buffer *buffer, size_t position, size_t deleted,
+                           size_t inserted) {
+  WrapCache *cache = &buffer->wrap_cache;
+  if (!cache->valid)
+    return;
+  /* Fonts and faces may have changed since; do not use a stale pointer. */
+  Face *face = get_face(FACE_DEFAULT);
+  if (!face || get_buffer_face_font(buffer, face) != cache->cached_font) {
+    wrap_cache_invalidate(buffer);
+    return;
+  }
+  size_t start = line_at_char(buffer, position);
+  size_t end = next_line_at_char(buffer, position + inserted);
+  Breaks breaks = {0};
+  if (!find_breaks(buffer, cache->cached_font, cache->cached_window_width,
+                   start, end, &breaks)) {
+    free(breaks.positions);
+    wrap_cache_invalidate(buffer);
+    return;
+  }
+
+  size_t first = first_at_or_after(cache, start);
+  size_t after = first_at_or_after(cache, end - inserted + deleted);
+  size_t rest = cache->count - after;
+  size_t count = first + breaks.count + rest;
+  if (count > cache->capacity) {
+    size_t capacity = count + count / 2;
+    size_t *grown =
+        realloc(cache->wrap_positions, capacity * sizeof(*grown));
+    if (!grown) {
+      free(breaks.positions);
+      wrap_cache_invalidate(buffer);
+      return;
+    }
+    cache->wrap_positions = grown;
+    cache->capacity = capacity;
+  }
+  size_t *moved = cache->wrap_positions + first + breaks.count;
+  if (rest)
+    memmove(moved, cache->wrap_positions + after, rest * sizeof(*moved));
+  if (inserted != deleted)
+    for (size_t i = 0; i < rest; i++)
+      moved[i] = moved[i] - deleted + inserted;
+  if (breaks.count)
+    memcpy(cache->wrap_positions + first, breaks.positions,
+           breaks.count * sizeof(*breaks.positions));
+  cache->count = count;
+  free(breaks.positions);
+}
+
+/* The screen line of POSITION, counting from 0. */
+size_t wrap_cache_visual_line_at(Buffer *buffer, size_t position) {
+  const WrapCache *cache = &buffer->wrap_cache;
+  newline_cache_ensure(buffer);
+  return wrap_index_visual_line_at(
+      buffer->newline_cache.newline_positions, buffer->newline_cache.count,
+      cache->wrap_positions, cache->valid ? cache->count : 0, position);
+}
+
+size_t wrap_cache_line_start_at(Buffer *buffer, size_t visual_line) {
+  const WrapCache *cache = &buffer->wrap_cache;
+  newline_cache_ensure(buffer);
+  return wrap_index_line_start(
+      buffer->newline_cache.newline_positions, buffer->newline_cache.count,
+      cache->wrap_positions, cache->valid ? cache->count : 0, visual_line);
+}

@@ -45,7 +45,7 @@
   (set-window-buffer wrap-window buf)
   (set-buffer buf)
   (select-window wrap-window)
-  (goto-char (point-max))
+  (goto-char 0)
   (keychord-process-key "C-v")
   (window-start wrap-window))
 

@@ -2,10 +2,12 @@
  * value helpers, global environment, definition index, property registry,
  * the error protocol, printing, and the reader. */
 
+#include "buffer.h"
 #include "lisp_internal.h"
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -23,6 +25,7 @@ extern char *realpath(const char *restrict path, char *restrict resolved_path);
 
 GlemaxMonadHost editor_monad_host;
 static bool batch_mode;
+static bool monad_core_disabled;
 static GlemaxMonadImage *editor_monad_image;
 static const char *current_loading_source;
 static void die(const char *what, monad_error_t *error);
@@ -66,6 +69,9 @@ typedef struct ImageLookupCacheEntry {
   char *name;
   Lisp value; /* retained converted value, NIL for a miss */
   bool found;
+  const void *cell; // Where compiled code assigns the variable, if known
+  size_t cell_size;
+  uint64_t cell_contents;
   uint64_t generation;
   struct ImageLookupCacheEntry *next;
 } ImageLookupCacheEntry;
@@ -105,7 +111,9 @@ static ImageLookupCacheEntry *image_lookup_cache_find(const char *name) {
       &image_lookup_cache[image_lookup_cache_bucket(name)];
   while (*link) {
     ImageLookupCacheEntry *entry = *link;
-    if (entry->generation != image_lookup_cache_generation) {
+    if (entry->generation != image_lookup_cache_generation ||
+        (entry->cell &&
+         memcmp(entry->cell, &entry->cell_contents, entry->cell_size) != 0)) {
       *link = entry->next;
       free(entry->name);
       lisp_unref(&entry->value);
@@ -130,6 +138,14 @@ image_lookup_cache_insert(const char *name, Lisp value, bool found) {
   lisp_ref(&entry->value, value);
   entry->found = found;
   entry->generation = image_lookup_cache_generation;
+  int kind = 0;
+  if (found && glemax_monad_image_binding_scalar(editor_monad_image, name,
+                                                 &entry->cell,
+                                                 &entry->cell_size, &kind) &&
+      entry->cell_size <= sizeof(entry->cell_contents))
+    memcpy(&entry->cell_contents, entry->cell, entry->cell_size);
+  else
+    entry->cell = NULL;
   size_t bucket = image_lookup_cache_bucket(name);
   entry->next = image_lookup_cache[bucket];
   image_lookup_cache[bucket] = entry;
@@ -151,6 +167,10 @@ bool lisp_batch_mode(void) { return batch_mode; }
 GlemaxMonadImage *lisp_monad_image(void) { return editor_monad_image; }
 bool lisp_core_is_booted(void) {
   return editor_monad_image != NULL && editor_monad_host.space != NULL;
+}
+bool lisp_monad_core_disabled(void) { return monad_core_disabled; }
+void lisp_set_monad_core_disabled(bool disabled) {
+  monad_core_disabled = disabled;
 }
 
 static void die(const char *what, monad_error_t *error) {
@@ -269,7 +289,11 @@ bool lisp_true_p(Lisp v) {
   }
   return monad_value_is_true(v);
 }
-bool lisp_nil_p(Lisp v) { return !v || monad_value_kind(v) == MONAD_VALUE_NIL; }
+/* False is another name for nil, which Monad code returns as a boolean. */
+bool lisp_nil_p(Lisp v) {
+  return !v || monad_value_kind(v) == MONAD_VALUE_NIL ||
+         (monad_value_kind(v) == MONAD_VALUE_BOOL && !monad_value_is_true(v));
+}
 bool lisp_is_int(Lisp v) { return v && monad_value_kind(v) == MONAD_VALUE_I64; }
 bool lisp_is_float(Lisp v) {
   return v && monad_value_kind(v) == MONAD_VALUE_F64;
@@ -409,9 +433,31 @@ size_t lisp_string_length(Lisp v) {
   return 0;
 }
 
+static bool named_symbol(Lisp value, const char *name) {
+  return lisp_is_symbol(value) && strcmp(lisp_symbol_name(value), name) == 0;
+}
+
+/* nil and t are the same objects whether they come from an evaluated
+ * expression, a predicate or quoted data. */
+static bool is_nil_object(Lisp value) {
+  return lisp_nil_p(value) || named_symbol(value, "nil");
+}
+
+static bool is_true_object(Lisp value) {
+  return (monad_value_kind(value) == MONAD_VALUE_BOOL &&
+          monad_value_is_true(value)) ||
+         named_symbol(value, "t");
+}
+
 bool lisp_eq(Lisp a, Lisp b) {
   if (a == b)
     return true;
+  bool left_nil = is_nil_object(a), right_nil = is_nil_object(b);
+  if (left_nil || right_nil)
+    return left_nil && right_nil;
+  bool left_true = is_true_object(a), right_true = is_true_object(b);
+  if (left_true || right_true)
+    return left_true && right_true;
   /* Monad values do not currently intern symbols by pointer identity.  The
    * Scheme `eq?`/`memq` surface nevertheless has symbol identity semantics:
    * two symbols with the same name denote the same interned symbol.  Keep
@@ -420,6 +466,8 @@ bool lisp_eq(Lisp a, Lisp b) {
    * particular allocation. */
   if (a && b && lisp_is_symbol(a) && lisp_is_symbol(b))
     return strcmp(lisp_symbol_name(a), lisp_symbol_name(b)) == 0;
+  if (lisp_is_procedure(a) && lisp_is_procedure(b))
+    return monad_image_same_procedure(a, b);
   /* Fixnum-style semantics: distinct integer/float allocations with the
    * same payload compare as the same object, which scripts that memq over
    * number lists expect. */
@@ -442,6 +490,14 @@ bool lisp_eq(Lisp a, Lisp b) {
 }
 
 bool lisp_equal(Lisp a, Lisp b) {
+  while (lisp_is_cons(a) && lisp_is_cons(b)) {
+    if (!lisp_equal(lisp_car_borrowed(a), lisp_car_borrowed(b)))
+      return false;
+    a = lisp_cdr_borrowed(a);
+    b = lisp_cdr_borrowed(b);
+  }
+  if (lisp_eq(a, b))
+    return true;
   int equal = 0;
   monad_error_t error = {0};
   if (monad_value_equal(a, b, &equal, &error) != MONAD_OK)
@@ -511,6 +567,10 @@ static void throw_impl(const char *key, Lisp data, char *message_owned) {
 
 void lisp_throw(const char *key, Lisp data) { throw_impl(key, data, NULL); }
 
+void lisp_throw_with_message(const char *key, Lisp data, char *message) {
+  throw_impl(key, data, message);
+}
+
 void lisp_errorf(const char *subr, const char *fmt, ...) {
   char formatted[1024];
   va_list args;
@@ -535,7 +595,7 @@ char *lisp_error_message(void) {
   if (lisp_throw_key && strcmp(lisp_throw_key, "misc-error") == 0 &&
       lisp_is_cons(lisp_throw_data)) {
     Lisp rest = lisp_cdr(lisp_throw_data);
-    Lisp msg = lisp_is_cons(rest) ? lisp_car(rest) : lisp_own(lisp_throw_data);
+    Lisp msg = lisp_car(lisp_is_cons(rest) ? rest : lisp_throw_data);
     char *rendered = lisp_is_string(msg)
                          ? lisp_display_to_string(msg)
                          : lisp_write_to_string(lisp_throw_data);
@@ -636,6 +696,16 @@ static DefEntry *def_find(const char *name) {
   return NULL;
 }
 
+bool lisp_is_host_primitive(const char *name) {
+  DefEntry *entry = def_find(name);
+  return entry && entry->procedure;
+}
+
+Lisp lisp_host_primitive(const char *name) {
+  DefEntry *entry = def_find(name);
+  return entry && entry->procedure ? lisp_own(entry->procedure) : NULL;
+}
+
 static DefEntry *def_intern(const char *name) {
   DefEntry *existing = def_find(name);
   if (existing)
@@ -682,7 +752,7 @@ void lisp_mark_interactive_procedure(Lisp procedure, const char *name) {
     return;
   Lisp property = lisp_from_locale_symbol("interactive-spec");
   Lisp current = lisp_procedure_property(procedure, property);
-  if (!lisp_is_string(current)) {
+  if (!lisp_is_string(current) && !lisp_is_procedure(current)) {
     Lisp empty = lisp_from_locale_string("");
     lisp_set_procedure_property_x(procedure, property, empty);
     lisp_drop(&empty);
@@ -987,24 +1057,30 @@ Lisp lisp_lookup(const char *name, bool *found) {
   }
 
   monad_dynamic_binding_t *binding = global_find(name);
-  if (!binding) {
+  /* Once the image has a variable of this name, that is the variable: C also
+   * assigns to it there. */
+  if (!binding || !(definition && definition->procedure)) {
+    buffer_locals_enter();
     ImageLookupCacheEntry *cached = image_lookup_cache_find(name);
     if (!cached) {
-      Lisp image_value = lisp_own(LISP_NIL);
+      Lisp image_value = NULL;
       bool image_found = glemax_monad_image_binding_value(editor_monad_image,
                                                           name, &image_value);
-      if (!image_found) {
-        lisp_drop(&image_value);
+      if (!image_found)
         image_value = lisp_own(LISP_NIL);
+      if (binding)
+        image_found = image_found && !lisp_is_procedure(image_value);
+      else if (!image_found)
         image_found =
             glemax_monad_image_binding_exists(editor_monad_image, name);
-      }
       cached = image_lookup_cache_insert(name, image_value, image_found);
       lisp_drop(&image_value);
     }
-    if (found)
-      *found = cached->found;
-    return cached->found ? lisp_own(cached->value) : lisp_bool(0);
+    if (!binding || cached->found) {
+      if (found)
+        *found = cached->found;
+      return cached->found ? lisp_own(cached->value) : lisp_bool(0);
+    }
   }
   Lisp value = NULL;
   monad_error_t error = {0};
@@ -1212,19 +1288,29 @@ void lisp_sb_printf(StrBuf *sb, const char *fmt, ...) {
   free(big);
 }
 
-static void format_double(StrBuf *sb, double value) {
-  char buffer[64];
-  for (int precision = 15; precision <= 17; precision++) {
-    snprintf(buffer, sizeof(buffer), "%.*g", precision, value);
-    if (strtod(buffer, NULL) == value)
+/* The shortest text that reads as the float VALUE again. */
+void lisp_format_float(double value, char text[40]) {
+  if (isnan(value) || isinf(value)) {
+    strcpy(text, isnan(value) ? "0.0e+NaN" : value < 0 ? "-1.0e+INF"
+                                                       : "1.0e+INF");
+    return;
+  }
+  for (int precision = 1; precision <= 17; precision++) {
+    snprintf(text, 32, "%.*g", precision, value);
+    if (strtod(text, NULL) == value)
       break;
   }
-  lisp_sb_append(sb, buffer);
+  /* 1000.0 rather than 1e+03, as far as Emacs does. */
+  if (strchr(text, 'e') && fabs(value) >= 1 && fabs(value) < 1e16)
+    snprintf(text, 32, "%.0f", value);
+  if (!strpbrk(text, ".e"))
+    strcat(text, ".0");
 }
+
 
 void lisp_write_repr(Lisp v, StrBuf *sb, bool display, int depth) {
   if (!v || monad_value_kind(v) == MONAD_VALUE_NIL) {
-    lisp_sb_append(sb, "()");
+    lisp_sb_append(sb, "nil");
     return;
   }
   if (depth > 200) {
@@ -1245,7 +1331,9 @@ void lisp_write_repr(Lisp v, StrBuf *sb, bool display, int depth) {
   case MONAD_VALUE_F64: {
     double number = 0;
     monad_value_as_f64(v, &number, &error);
-    format_double(sb, number);
+    char text[40];
+    lisp_format_float(number, text);
+    lisp_sb_append(sb, text);
     return;
   }
   case MONAD_VALUE_STRING: {
@@ -1421,6 +1509,9 @@ LispPort *lisp_port_from_lisp(Lisp v) {
 }
 
 LispPort *lisp_current_output_port(void) { return current_output_port; }
+bool lisp_output_redirected(void) {
+  return current_output_port && current_output_port != &standard_output_port;
+}
 void lisp_set_current_output_port(LispPort *port) {
   current_output_port = port;
 }
@@ -1581,6 +1672,17 @@ static void skip_atmosphere(Reader *r);
 static int reader_getc(Reader *r);
 static void reader_ungetc(Reader *r, int c);
 
+Lisp reader_read(Reader *reader, bool *eof) {
+  skip_atmosphere(reader);
+  int next = reader_getc(reader);
+  *eof = next == EOF;
+  if (next == EOF)
+    return lisp_own(LISP_NIL);
+  reader_ungetc(reader, next);
+  Lisp datum = read_datum(reader);
+  return datum ? datum : lisp_own(LISP_NIL);
+}
+
 Lisp lisp_read_datum_from_port(Lisp value, bool *eof) {
   LispPort *port = lisp_port_from_lisp(value);
   if (!port || port->closed || !port->input) {
@@ -1590,18 +1692,11 @@ Lisp lisp_read_datum_from_port(Lisp value, bool *eof) {
   }
   Reader reader;
   reader_init_port(&reader, port);
-  skip_atmosphere(&reader);
-  int next = reader_getc(&reader);
-  if (next == EOF) {
-    if (eof)
-      *eof = true;
-    return lisp_own(LISP_NIL);
-  }
-  reader_ungetc(&reader, next);
-  Lisp result = read_datum(&reader);
+  bool end = false;
+  Lisp result = reader_read(&reader, &end);
   if (eof)
-    *eof = false;
-  return result ? result : lisp_own(LISP_NIL);
+    *eof = end;
+  return result;
 }
 
 Lisp lisp_read_line_from_port(Lisp value, bool *eof) {
@@ -1786,7 +1881,8 @@ static Lisp read_symbol_token(Reader *r, int first) {
     }
     lisp_sb_append_n(&sb, (char[]){(char)c}, 1);
   }
-  Lisp result = lisp_symbol(sb.data);
+  Lisp result = strcmp(sb.data, "nil") == 0 ? lisp_own(LISP_NIL)
+                                            : lisp_symbol(sb.data);
   lisp_sb_free(&sb);
   return result;
 }
@@ -1935,6 +2031,48 @@ static Lisp read_list(Reader *r, int closer) {
   return result;
 }
 
+/* ?a, ?\n, ?\C-a and so on; or a symbol that starts with a question mark. */
+static Lisp read_character(Reader *r) {
+  char text[5];
+  size_t size = 0;
+  int c = reader_getc(r);
+  if (c == '\\') {
+    static const char names[] = "ntrbfves", codes[] = "\n\t\r\b\f\v\033 ";
+    int escape = reader_getc(r), next = reader_getc(r);
+    if (escape == 'C' && next == '-')
+      return lisp_int(reader_getc(r) & 0x1F);
+    if (escape == '^' && next != EOF)
+      return lisp_int(next == '?' ? 127 : next & 0x1F);
+    reader_ungetc(r, next);
+    const char *name = escape > 0 ? strchr(names, escape) : NULL;
+    return lisp_int(name && *name ? codes[name - names] : escape);
+  }
+  if (c == EOF || (delimiter(c) && c != '(' && c != ')')) {
+    reader_ungetc(r, c);
+    return lisp_symbol("?");
+  }
+  text[size++] = (char)c;
+  int next = reader_getc(r);
+  while (size < 4 && next != EOF && (next & 0xC0) == 0x80) {
+    text[size++] = (char)next;
+    next = reader_getc(r);
+  }
+  reader_ungetc(r, next);
+  if (!delimiter(next) && next != '\'') {
+    char name[256] = "?";
+    memcpy(name + 1, text, size++);
+    while (size < sizeof(name) - 1 && !delimiter(next = reader_getc(r)))
+      name[size++] = (char)next;
+    reader_ungetc(r, next);
+    return lisp_symbol(name);
+  }
+  int64_t code = size > 1 ? (unsigned char)text[0] & (0x7F >> size)
+                          : (unsigned char)text[0];
+  for (size_t i = 1; i < size; i++)
+    code = code << 6 | (text[i] & 0x3F);
+  return lisp_int(code);
+}
+
 static Lisp read_datum(Reader *r) {
   skip_atmosphere(r);
   int c = reader_getc(r);
@@ -1981,6 +2119,8 @@ static Lisp read_datum(Reader *r) {
     return read_string_literal(r);
   case '#':
     return read_hash(r);
+  case '?':
+    return read_character(r);
   default:
     if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.')
       return read_number_or_symbol(r, c);
@@ -2017,10 +2157,17 @@ bool lisp_reader_at_eof(Reader *r) {
 
 /* ── Runtime boot and shutdown ─────────────────────────────────────────── */
 
+static bool recording_image;
+
+void lisp_core_record_image(void) { recording_image = true; }
+bool lisp_core_recording_image(void) { return recording_image; }
+
 void lisp_core_boot(bool batch) {
   bool profile = getenv("GLEMAX_PROFILE_STARTUP") != NULL;
   double phase_start = profile ? core_boot_monotonic_seconds() : 0.0;
   batch_mode = batch;
+  const char *disable_core = getenv("GLEMAX_DISABLE_MONAD_CORE");
+  monad_core_disabled = disable_core && strcmp(disable_core, "1") == 0;
   monad_error_t error = {0};
   if (!glemax_monad_open(&editor_monad_host, &error))
     die("could not open the Monad runtime", &error);
@@ -2030,7 +2177,12 @@ void lisp_core_boot(bool batch) {
             (now - phase_start) * 1000.0);
     phase_start = now;
   }
-  editor_monad_image = glemax_monad_image_open();
+  const char *no_image = getenv("GLEMAX_NO_IMAGE");
+  GlemaxMonadImageMode mode = recording_image ? GLEMAX_MONAD_IMAGE_RECORD
+                              : no_image && *no_image && *no_image != '0'
+                                  ? GLEMAX_MONAD_IMAGE_COMPILE
+                                  : GLEMAX_MONAD_IMAGE_USE;
+  editor_monad_image = glemax_monad_image_open(mode, NULL);
   if (!editor_monad_image)
     die("could not create the embedded Monad image", NULL);
   if (profile) {

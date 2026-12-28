@@ -300,6 +300,87 @@
                                        (+ line-start at 1) face))
                   (set! index (+ index 1)))))))))))
 
+(define (diredfl--style-name line-start line name-start directory)
+  (let* ([name-with-tag (substring line name-start)]
+         [arrow (dired--symlink-arrow-position name-with-tag)]
+         [source-end (if arrow arrow (string-length name-with-tag))]
+         [tagged (and (> source-end 0)
+                      (char=? (string-ref name-with-tag (- source-end 1))
+                              (Char 42)))]
+         [bare-end (if tagged (- source-end 1) source-end)]
+         [basename (substring name-with-tag 0 bare-end)]
+         [full-name-end (+ name-start source-end)]
+         [ignored (diredfl--ignored-suffix basename)]
+         [compressed (diredfl--matching-suffix
+                      basename diredfl-compressed-extensions)])
+    (diredfl--add-face
+     (+ line-start name-start)
+     (+ line-start (+ name-start bare-end))
+     (if (and compressed (not diredfl-ignore-compressed-flag))
+         'diredfl-compressed-file-name
+         'diredfl-file-name))
+    (when (and ignored (not directory))
+      (diredfl--add-face (+ line-start name-start)
+                         (+ line-start (+ name-start bare-end))
+                         'diredfl-ignored-file-name))
+    (when arrow
+      (diredfl--add-face (+ line-start name-start)
+                         (+ line-start (+ name-start arrow))
+                         'diredfl-symlink))
+    (when (and (> bare-end 0) compressed)
+      (diredfl--add-face
+       (+ line-start name-start (- bare-end (string-length compressed)))
+       (+ line-start name-start bare-end)
+       'diredfl-compressed-file-suffix))
+    (when (and (> bare-end 0) (not compressed))
+      (let ([dot (string-rindex basename (Char 46))])
+        (when (and (>= dot 0) (> dot 0)
+                   (not (string-contains? (substring basename dot) "/")))
+          (diredfl--add-face (+ line-start name-start dot)
+                             (+ line-start name-start bare-end)
+                             'diredfl-file-suffix))))
+    (when tagged
+      (diredfl--add-face (+ line-start name-start bare-end)
+                         (+ line-start full-name-end)
+                         'diredfl-executable-tag))))
+
+(define (diredfl--style-number-and-date-fields line-start line mark-fields extras)
+  (let ([field mark-fields])
+    (while (< field (+ mark-fields extras))
+      (let ([start (diredfl--field-start line field)])
+        (when start
+          (diredfl--add-face (+ line-start start)
+                             (+ line-start (diredfl--field-end line start))
+                             'diredfl-number)))
+      (set! field (+ field 1))))
+  (let ([field (+ mark-fields extras 1)])
+    (while (<= field (+ mark-fields extras 7))
+      (let ([start (diredfl--field-start line field)])
+        (when start
+          (let ([end (diredfl--field-end line start)])
+            (cond
+             [(or (= field (+ mark-fields extras 1))
+                  (= field (+ mark-fields extras 4)))
+              (diredfl--add-face (+ line-start start) (+ line-start end)
+                                 'diredfl-number)]
+             [(and (>= field (+ mark-fields extras 5))
+                   (<= field (+ mark-fields extras 7)))
+              (diredfl--add-face (+ line-start start) (+ line-start end)
+                                 'diredfl-date-time)]))))
+      (set! field (+ field 1)))))
+
+(define (diredfl--style-row-marks line-start line length name-start)
+  (let ([flag (string-ref line 0)])
+    (cond
+     [(char=? flag (Char 68))
+      (diredfl--add-face line-start (+ line-start 1) 'diredfl-deletion)
+      (diredfl--add-face (+ line-start name-start) (+ line-start length)
+                         'diredfl-deletion-file-name)]
+     [(not (char=? flag (Char 32)))
+      (diredfl--add-face line-start (+ line-start length)
+                         'diredfl-flag-mark-line)
+      (diredfl--add-face line-start (+ line-start 1) 'diredfl-flag-mark)])))
+
 (define (diredfl--style-row line-start line)
   "Apply the Diredfl rules to one rendered listing row."
   (let* ([length (string-length line)]
@@ -309,98 +390,28 @@
          [mark-fields (dired--entry-mark-field-count line)]
          [name-start (dired--skip-fields line (+ 8 extras mark-fields))])
     (when (and (> length 1) name-start (< name-start length))
-      (let* ([name-with-tag (substring line name-start)]
-             [arrow (dired--symlink-arrow-position name-with-tag)]
-             [source-end (if arrow arrow (string-length name-with-tag))]
-             [tagged (and (> source-end 0)
-                          (char=? (string-ref name-with-tag (- source-end 1))
-                                  (Char 42)))]
-             [bare-end (if tagged (- source-end 1) source-end)]
-             [basename (substring name-with-tag 0 bare-end)]
-             [full-name-end (+ name-start source-end)]
-             [ignored (diredfl--ignored-suffix basename)]
-             [compressed (diredfl--matching-suffix
-                          basename diredfl-compressed-extensions)]
-             [mode-start (diredfl--field-start line (+ extras mark-fields))]
+      (let* ([mode-start (diredfl--field-start line (+ extras mark-fields))]
              [directory (and mode-start
                              (char=? (string-ref line mode-start)
-                                     (Char 100)))]
-             [flag (string-ref line 0)])
-        ;; Base filename styling; specific suffixes and type faces overlay it.
-        (diredfl--add-face (+ line-start name-start)
-                           (+ line-start (+ name-start bare-end))
-                           (if (and compressed
-                                    (not diredfl-ignore-compressed-flag))
-                               'diredfl-compressed-file-name
-                               'diredfl-file-name))
-        (when (and ignored (not directory))
-          (diredfl--add-face (+ line-start name-start)
-                             (+ line-start (+ name-start bare-end))
-                             'diredfl-ignored-file-name))
+                                     (Char 100)))])
+        (diredfl--style-name line-start line name-start directory)
         (when directory
-          (diredfl--add-face (+ line-start name-start)
-                             (+ line-start (+ name-start bare-end))
-                             'diredfl-dir-name))
-        (when arrow
-          (diredfl--add-face (+ line-start name-start)
-                             (+ line-start (+ name-start arrow))
-                             'diredfl-symlink))
-        (when (and (> bare-end 0) compressed)
-          (diredfl--add-face
-           (+ line-start name-start (- bare-end (string-length compressed)))
-           (+ line-start name-start bare-end)
-           'diredfl-compressed-file-suffix))
-        (when (and (> bare-end 0) (not compressed))
-          (let ([dot (string-rindex basename (Char 46))])
-            (when (and (>= dot 0) (> dot 0)
-                       (not (string-contains? (substring basename dot) "/")))
-              (diredfl--add-face (+ line-start name-start dot)
-                                 (+ line-start name-start bare-end)
-                                 'diredfl-file-suffix))))
-        (when tagged
-          (diredfl--add-face (+ line-start name-start bare-end)
-                             (+ line-start full-name-end)
-                             'diredfl-executable-tag))
-        ;; Numeric and date fields are relative to the optional marker column.
-        (let ([field mark-fields])
-          (while (< field (+ mark-fields extras))
-            (let ([start (diredfl--field-start line field)])
-              (when start
-                (diredfl--add-face (+ line-start start)
-                                   (+ line-start
-                                      (diredfl--field-end line start))
-                                   'diredfl-number)))
-            (set! field (+ field 1))))
-        (let ([field (+ mark-fields extras 1)])
-          (while (<= field (+ mark-fields extras 7))
-            (let ([start (diredfl--field-start line field)])
-              (when start
-                (let ([end (diredfl--field-end line start)])
-                  (cond
-                   [(or (= field (+ mark-fields extras 1))
-                        (= field (+ mark-fields extras 4)))
-                    (diredfl--add-face (+ line-start start)
-                                       (+ line-start end)
-                                       'diredfl-number)]
-                   [(and (>= field (+ mark-fields extras 5))
-                         (<= field (+ mark-fields extras 7)))
-                    (diredfl--add-face (+ line-start start)
-                                       (+ line-start end)
-                                       'diredfl-date-time)]))))
-            (set! field (+ field 1))))
+          (let* ([name-with-tag (substring line name-start)]
+                 [arrow (dired--symlink-arrow-position name-with-tag)]
+                 [source-end (if arrow arrow (string-length name-with-tag))]
+                 [bare-end (if (and (> source-end 0)
+                                    (char=? (string-ref name-with-tag
+                                                        (- source-end 1))
+                                            (Char 42)))
+                               (- source-end 1)
+                               source-end)])
+            (diredfl--add-face (+ line-start name-start)
+                               (+ line-start (+ name-start bare-end))
+                               'diredfl-dir-name)))
+        (diredfl--style-number-and-date-fields
+         line-start line mark-fields extras)
         (diredfl--style-permissions line line-start)
-        ;; Marks affect the entire row, while D uses separate filename/flag faces.
-        (cond
-         [(char=? flag (Char 68))
-          (diredfl--add-face line-start (+ line-start 1) 'diredfl-deletion)
-          (diredfl--add-face (+ line-start name-start)
-                             (+ line-start length)
-                             'diredfl-deletion-file-name)]
-         [(not (char=? flag (Char 32)))
-          (diredfl--add-face line-start (+ line-start length)
-                             'diredfl-flag-mark-line)
-          (diredfl--add-face line-start (+ line-start 1)
-                             'diredfl-flag-mark)])))))
+        (diredfl--style-row-marks line-start line length name-start)))))
 
 (define (diredfl-refresh)
   "Refresh Diredfl's fontification in the current Dired buffer."

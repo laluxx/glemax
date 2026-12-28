@@ -7,11 +7,11 @@ engine="$root/../obsidian"
 grep -Eq 'obs_poll_events\(\);' "$root/src/main.c"
 grep -Eq 'obs_set_editor_enabled\(false\);' "$root/src/main.c"
 grep -Eq 'glemax_render_frames_once\(\)' "$root/src/minibuf.c"
-grep -Eq 'obs_set_editor_enabled\(bool enabled\)' "$engine/window.c"
-grep -Eq 'if \(s_editor_enabled\)' "$engine/window.c"
-grep -Eq 'obs_editor_enabled\(\)' "$engine/input.c"
-grep -Eq 'faceData0\[4\]' "$engine/renderer.h"
-grep -Eq 'character_ex\(' "$engine/font.h"
+grep -Eq 'obs_set_editor_enabled\(bool enabled\)' "$engine/src/platform/window.c"
+grep -Eq 'if \(s_editor_enabled\)' "$engine/src/platform/window.c"
+grep -Eq 'obs_editor_enabled\(\)' "$engine/src/platform/input.c"
+grep -Eq 'faceData0\[4\]' "$engine/src/graphics/renderer.h"
+grep -Eq 'character_ex\(' "$engine/src/graphics/font.h"
 grep -Eq 'fragFaceData0' "$engine/shaders/2D.frag"
 grep -Eq 'fragFaceEventData' "$engine/shaders/2D.frag"
 grep -Eq 'shader_params' "$root/src/faces.h"
@@ -28,7 +28,7 @@ grep -Eq 'ModeLineSpan' "$root/src/modeline.h"
 grep -Eq 'FACE_SUCCESS' "$root/src/modeline.c"
 grep -Eq 'FACE_WARNING' "$root/src/modeline.c"
 grep -Eq 'FACE_ERROR' "$root/src/modeline.c"
-grep -Eq 'mode-line-format " -:%\+%\*-  %b%F   %p   L%l  %ts"' "$root/init.mon"
+grep -q 'define mode-line-format' "$root/lisp/bindings.mon"
 if grep -Eq 'mode-line-fps|:shader 4' "$root/init.mon"; then
     echo "FPS must use the existing success/warning/error faces" >&2
     exit 1
@@ -59,7 +59,7 @@ grep -Eq 'Font \*font = get_buffer_face_font\(buffer, default_face\)' "$root/src
 grep -Eq 'Font \*modeline_font = get_face_font\(default_face\)' "$root/src/wm.c"
 grep -Eq 'float column_width = space \? space->ax' "$root/src/wm.c"
 grep -Eq 'text-scale-wheel-amount' "$root/src/faces.c"
-grep -Eq 'str\[i \+ 1\] == .s.' "$root/src/modeline.c"
+grep -Eq '"ts"' "$root/src/modeline.c"
 grep -Eq 'lisp_c_define_gsubr\("select-window"' "$root/src/lisp.c"
 grep -Eq 'log_to_messages' "$root/src/minibuf.c"
 grep -Eq 'Cwm fjord bank glyphs vext quiz' "$root/src/minibuf.c"
@@ -99,16 +99,16 @@ grep -Eq 'wrap_cache_line_start_at\(buffer, target_visual_line\)' "$root/src/buf
 grep -Eq 'cursor_in_view' "$root/src/buffer.c"
 grep -Eq 'cursor_y \+ cursor_height >= window_bottom' "$root/src/buffer.c"
 grep -Eq 'renderer2D_set_clip_rect' "$root/src/buffer.c"
-grep -Eq 'clipRect' "$engine/renderer.h"
-grep -Eq 'extern Vertex2D \*vertices2D' "$engine/renderer.h"
-grep -Eq 'renderer2D_reserve\(uint32_t additional_vertices\)' "$engine/renderer.h"
-renderer_upload_body=$(sed -n '/^void renderer2D_upload(/,/^}/p' "$engine/renderer.c")
+grep -Eq 'clipRect' "$engine/src/graphics/renderer.h"
+grep -Eq 'extern Vertex2D \*vertices2D' "$engine/src/graphics/renderer.h"
+grep -Eq 'renderer2D_reserve\(uint32_t additional_vertices\)' "$engine/src/graphics/renderer.h"
+renderer_upload_body=$(sed -n '/^void renderer2D_upload(/,/^}/p' "$engine/src/graphics/renderer.c")
 if printf '%s\n' "$renderer_upload_body" | grep -Eq 'memcpy|vkCmdCopyBuffer'; then
     echo "2D renderer must not copy the prepared frame payload during upload" >&2
     exit 1
 fi
 grep -Eq 'fragClipRect' "$engine/shaders/2D.frag"
-grep -Eq 'location[[:space:]]*=[[:space:]]*13' "$engine/vulkan_setup.c"
+grep -Eq 'location[[:space:]]*=[[:space:]]*13' "$engine/src/graphics/vulkan_setup.c"
 grep -Eq 'set-transient-map' "$root/init.mon"
 grep -Eq 'keymap-set-overriding map' "$root/init.mon"
 grep -Eq 'keymap-set-overriding' "$root/src/lisp.c"

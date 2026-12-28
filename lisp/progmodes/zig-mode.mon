@@ -289,6 +289,8 @@
   "A major mode for the Zig programming language."
   (use-local-map zig-mode-map)
   (setq tab-width 4)
+  (setq comment-start "// ")
+  (setq comment-end "")
   (zig-mode-setup-treesitter)
   (run-hooks 'prog-mode-hook)
   (message "Zig mode enabled"))

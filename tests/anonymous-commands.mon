@@ -1,0 +1,25 @@
+;; Each key runs the anonymous function it was given, not one that some other
+;; key was given.
+(define anonymous-runs nil)
+(keymap-global-set "C-c 1" (lambda () (interactive) (setq anonymous-runs (cons 'first anonymous-runs))))
+(keymap-global-set "C-c 2" (lambda () (interactive) (setq anonymous-runs (cons 'second anonymous-runs))))
+(keymap-global-set "C-c 3" (lambda () (setq anonymous-runs (cons 'third anonymous-runs))))
+(define anonymous-map (make-sparse-keymap))
+(define-key anonymous-map "x" (lambda () (interactive) (setq anonymous-runs (cons 'local anonymous-runs))))
+(use-local-map anonymous-map)
+(define (anonymous-press keys)
+  (dolist (key keys) (keychord-process-key key)))
+(anonymous-press (list "C-c" "1" "C-c" "2" "C-c" "3" "x" "C-c" "1"))
+(unless (equal? (reverse anonymous-runs) '(first second third local first))
+  (error "keys ran the wrong anonymous commands: ~s" (reverse anonymous-runs)))
+
+;; `newline' ends a line of output that goes elsewhere, and edits the buffer
+;; otherwise.
+(set-buffer (get-buffer-create "*newline*"))
+(with-output-to-file "/dev/null" (lambda () (display "a") (newline) (display "b")))
+(unless (= (buffer-size) 0)
+  (error "newline edited the buffer while output was redirected"))
+(newline)
+(unless (= (buffer-size) 1)
+  (error "newline did not edit the buffer"))
+(display "ok: anonymous commands and newline\n")

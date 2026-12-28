@@ -1157,7 +1157,7 @@ static Lisp lisp_set_buffer_undo_list(Lisp list) {
 
   undo_enable(current_buffer);
   undo_list_from_lisp(current_buffer, list);
-  return list;
+  return lisp_own(list);
 }
 
 /// INITIALIZATION

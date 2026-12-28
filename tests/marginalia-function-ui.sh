@@ -50,10 +50,10 @@ sleep 10
 xdotool key --clearmodifiers ctrl+h
 xdotool key --clearmodifiers f
 sleep 0.3
-xdotool key --clearmodifiers Tab
-sleep 1
-xdotool key --clearmodifiers ctrl+x o
-sleep 0.2
+# Replace the text that the setup hook of the C-h v test inserts.
+xdotool key --clearmodifiers ctrl+a ctrl+k
+xdotool type --delay 20 marginalia-ui-
+sleep 0.5
 xdotool key --clearmodifiers ctrl+c w
 
 for _ in $(seq 1 100); do

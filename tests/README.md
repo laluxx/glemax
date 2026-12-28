@@ -132,6 +132,7 @@ interval semantics, nested-list motion, message text properties,
 *Messages* cursor motion, append-stable history position, forward/backward
 page cursor semantics and canonical `window-start` movement while output
 arrives, and scroll-boundary stability,
+including page-scroll overlap when `next-screen-context-lines` changes,
 which-key popup rendering with concise summaries, idle-timer dispatch, and
 interactive mode toggling, interactive text-scale arguments and transient-map
 cancellation on movement, C-x x t fallthrough, or other non-scale input, buffer-local
@@ -232,9 +233,13 @@ The migration parity test checks that Dired movement and action keys plus
 `C-x C-j` survived the `.scm` to `.mon` port, and that the original text-mode
 `C-c 1` and `C-c 2` bindings remain available.
 The all-module integration
-driver loads the 27 shipped modules in dependency order, then runs its
+driver loads all 43 shipped modules in dependency order, then runs its
 behavior assertions from a Monad fixture; the shell layer checks process
 status, source inventory, and success markers.
+
+`tests/monad-core-fallback.sh` verifies the default native-only startup path:
+Glemax starts a batch image and evaluates a form without importing Monad core
+or attempting shipped libraries/user configuration.
 
 Runs each test case under both glemax and GNU Emacs and diffs the
 results. Glemax is meant to be bug-compatible with Emacs, so the
@@ -316,6 +321,16 @@ fractional touchpad offsets and direction changes. `make test-gui` also runs
 `tests/mouse-wheel-scroll.sh`, which sends physical X11 wheel events and
 compares the canonical viewport start; it skips on native Wayland when the
 window cannot be targeted through xdotool.
+
+`tests/mode-line-mouse.sh` clicks the line number in the mode line of a window
+that was never resized, and expects column numbers to appear.
+
+These cases are compared with Emacs one by one: `cases/fns` (everyday Elisp
+functions), `cases/search` (regular expressions, match data, replacing) and
+`cases/editing` (kills, whitespace, lines, case, filling, comments). The
+following check one feature each: `global-set-key.mon`, `temp-buffers.mon`,
+`prefix-argument.mon`, `interactive-spec.mon`, `anonymous-commands.mon`,
+`wrap-cache-edits.mon` and `treesit-delimiter-edits.mon`.
 
 `make test-gui` runs `tests/mouse-drag-profile.sh` through XWayland on Wayland.
 It sends a bounded 120-event drag across a 5,000-line buffer, checks that the
@@ -543,53 +558,15 @@ offsets. But it does bound the README's "100% behavioral compatibility"
 claim, and it is worth stating explicitly rather than leaving to be
 discovered.
 
-## Remaining: `length` is list-only, not polymorphic
+## Remaining: names that differ or are missing
 
-**Found while writing `smoke`; not covered by a dedicated case yet.**
-
-In Elisp, `length` accepts strings, lists, vectors and buffers. In glemax
-it is Guile's `length`, which takes lists only:
-
-```
-$ glemax --batch --eval '(display (length "hello"))'
-ERROR: In procedure length: Wrong type argument in position 1: "hello"
-$ emacs --batch -Q --eval '(princ (length "hello"))'
-5
-```
-
-`(length "string")` is idiomatic in ported Elisp, so this fails loudly on
-first use rather than subtly. `string-length` is the glemax spelling.
-
-**Impact:** low, but it is a systematic difference in the standard
-library's type discipline, not a missing function, and it will recur
-across a whole port rather than at one call site. Worth deciding
-deliberately: either wrap the primitives, or document the divergence
-loudly in the README's compatibility section.
-
-## Remaining: 14 editing builtins are not bound
-
-**`tests/cases/api-present.mon`** probes 82 names. 20 assertions differ.
-Of those, 6 are the documented renames (`bobp`/`eobp`/`bolp`/`eolp` →
-`bob?`/`eob?`/`bol?`/`eol?`, `set-face-foreground`/`-background` →
-`...!`), leaving **14 glemax has not implemented**:
-
-```
-forward-word-strictly   backward-word-strictly   transpose-lines
-indent-region           upcase-region            downcase-region
-sort-lines              join-line                fill-paragraph
-indent-for-tab-command  yank-pop                 rename-buffer
-search-forward          re-search-forward
-```
-
-Three names read `no` on *both* sides and so are not counted above:
-`beginning-of-paragraph` and `end-of-paragraph` are not functions in
-Emacs either, and `define-face` is a macro, which the `fboundp` probe
-cannot see. If macro coverage matters later, the probe needs to check
-`macroboundp` too.
-
-`search-forward` / `re-search-forward` are the notable ones. Glemax has
-`isearch-forward` (interactive), but no non-interactive search primitive
-— and that is hard to do without from Scheme.
+`tests/cases/api-present.mon` probes 82 names. `search-forward`,
+`re-search-forward`, `yank-pop`, `sort-lines`, `fill-paragraph`,
+`upcase-region`, `join-line`, `rename-buffer` and the rest of the editing
+commands in `src/editing.c` and `src/search.c` exist now. Not implemented:
+`forward-word-strictly`, `backward-word-strictly`, `indent-region` and
+`indent-for-tab-command`; and, outside that probe, narrowing, keyboard macros,
+registers, bookmarks and `occur`.
 
 ## Harness notes, in case they look like glemax bugs
 
@@ -600,6 +577,8 @@ cannot see. If macro coverage matters later, the probe needs to check
   every assertion so a late failure still shows the earlier passes.
 - glemax rejects `set!` with "Use setq, not set!".
 - `princ` is not bound; use `display`.
+- `prin1` style output (`%S`) writes a newline inside a string as `\n`; Emacs
+  writes it raw.
 - `load` needs an absolute path.
 
 ## Monad frame bindings

@@ -1,0 +1,2027 @@
+;;; info.mon --- Info manual browser -*- mode: monad -*-
+
+;; This module implements basic navigation over plain and gzip-compressed Info
+;; files.  Node parsing uses on-disk Info headers; the visited file buffer is
+;; the source of truth for navigation.
+
+(define Info-history-stack '() "History stack for Info node navigation.")
+(define Info-history-forward-list '() "Forward history stack.")
+(define Info-history-list '() "Visited Info nodes.")
+(define Info-minibuf-history '() "History of Info node-name minibuffer input.")
+(define Info-search-history '() "History of Info search expressions.")
+(define Info-search-case-fold t
+  "Case-fold setting used by the most recent Info search.")
+;; User options and hooks.  Unsupported options remain explicitly declared,
+;; but are documented as inactive until their rendering/search APIs exist.
+(define completion-ignore-case f
+  "Whether completion candidates are compared case-insensitively.")
+(define Info-history-skip-intermediate-nodes t
+  "Whether internal node visits are excluded from history.")
+(define Info-enable-active-nodes nil
+  "Whether Info nodes may execute embedded Lisp code.")
+(define Info-documentlanguage nil
+  "Document language recorded by Texinfo.")
+(define Info-fontify-visited-nodes t
+  "Whether visited cross-references use a distinct face.")
+(define Info-fontify-maximum-menu-size 400000
+  "Largest node to fontify; nil disables fontification and t removes the limit.")
+(define Info-use-header-line t
+  "Whether Info navigation links belong in a fixed header line.")
+(define Info-default-directory-list nil
+  "Default directories searched for Info manuals.")
+(define Info-additional-directory-list '()
+  "Additional directories searched after `Info-directory-list'.")
+(define Info-url-alist
+  (list
+   (cons
+    '("auth" "autotype" "bovine" "calc" "ccmode" "cl" "dbus" "dired-x"
+      "ebrowse" "ede" "ediff" "edt" "efaq" "efaq-w32" "eglot" "eieio"
+      "eintr" "elisp" "emacs" "emacs-gnutls" "emacs-mime" "epa" "erc"
+      "ert" "eshell" "eudc" "eww" "flymake" "forms" "gnus"
+      "htmlfontify" "idlwave" "ido" "info" "mairix-el" "message"
+      "mh-e" "modus-themes" "newsticker" "nxml-mode" "octave-mode"
+      "org" "pcl-cvs" "pgg" "rcirc" "reftex" "remember" "sasl" "sc"
+      "semantic" "ses" "sieve" "smtpmail" "speedbar" "srecode"
+      "todo-mode" "tramp" "transient" "url" "use-package" "vhdl-mode"
+      "viper" "vtable" "widget" "wisent" "woman")
+    "https://www.gnu.org/software/emacs/manual/html_node/%m/%e")))
+(define Info-scroll-prefer-subnodes nil
+  "Whether scrolling into a visible menu enters its subnodes.")
+(define Info-hide-note-references t
+  "Whether Info hides cross-reference annotations.")
+(define Info-refill-paragraphs nil
+  "Whether paragraphs with hidden references are refilled.")
+(define Info-breadcrumbs-depth 4
+  "Maximum number of ancestor nodes shown as breadcrumbs.")
+(define Info-search-whitespace-regexp "\\s-+"
+  "Regexp matching whitespace in Info searches.")
+(define Info-isearch-search t
+  "Whether isearch traverses multiple Info nodes.")
+(define Info-mode-hook '(turn-on-font-lock)
+  "Hook run when entering Info mode.")
+(define Info-selection-hook '()
+  "Hook run after selecting an Info node.")
+(define Info-warn-on-index-alternatives-wrap t
+  "Whether index navigation warns when wrapping.")
+
+;; Info semantic faces.
+(defface 'info-node
+  '((t (:weight bold :slant italic)))
+  "Face for Info node names.")
+(defface 'info-title-1
+  '((t (:weight bold)))
+  "Face for top-level Info headings.")
+(defface 'info-title-2
+  '((t (:weight bold)))
+  "Face for second-level Info headings.")
+(defface 'info-title-3
+  '((t (:weight bold)))
+  "Face for third-level Info headings.")
+(defface 'info-title-4
+  '((t (:weight bold)))
+  "Face for fourth-level Info headings.")
+(defface 'info-menu-header
+  '((t (:weight bold :underline t)))
+  "Face for Info menu headings.")
+(defface 'info-menu-star
+  '((t (:weight bold)))
+  "Face for Info menu markers.")
+(defface 'info-xref
+  '((t (:inherit link)))
+  "Face for unvisited Info cross-references.")
+(defface 'info-xref-visited
+  '((t (:inherit link-visited)))
+  "Face for visited Info cross-references.")
+(defface 'info-header-xref
+  '((t (:inherit info-xref)))
+  "Face for cross-references in Info node headers.")
+(defface 'info-header-node
+  '((t (:inherit info-node)))
+  "Face for node names in Info headers.")
+(defface 'info-index-match
+  '((t (:inherit match)))
+  "Face for matching Info index text.")
+(defface 'Info-quoted
+  '((t (:inherit fixed-pitch-serif)))
+  "Face for quoted Info text.")
+
+(define Info-current-file nil)
+(make-variable-buffer-local 'Info-current-file)
+(define Info-current-node nil)
+(make-variable-buffer-local 'Info-current-node)
+(define Info-index-topic nil)
+(make-variable-buffer-local 'Info-index-topic)
+(define Info-index-range-start 0)
+(make-variable-buffer-local 'Info-index-range-start)
+(define Info-index-range-end 0)
+(make-variable-buffer-local 'Info-index-range-end)
+(define Info-directory-list nil)
+
+;; Major mode setup and node/font-lock helpers.
+(define Info-mode-map (make-sparse-keymap))
+
+(define-derived-mode Info-mode special-mode "Info"
+  "Major mode for browsing Info manuals."
+  (use-local-map Info-mode-map)
+  (run-hooks 'Info-mode-hook))
+
+(define (Info--earlier-node-delimiter [left : Int] [right : Int] -> Int)
+  (cond
+   [(< left 0) right]
+   [(< right 0) left]
+   [(< left right) left]
+   [else right]))
+
+(define (Info--node-name-end [text : String] [start : Int] -> Int)
+  (let ([tail (substring text start (string-length text))])
+    (let ([delimiter
+           (Info--earlier-node-delimiter
+            (Info--earlier-node-delimiter (string-position tail "\t")
+                                          (string-position tail "\n"))
+            (Info--earlier-node-delimiter (string-position tail "\r")
+                                          (string-position tail ",")))])
+      (if (< delimiter 0)
+          (string-length text)
+          (+ start delimiter)))))
+
+(define (Info--trim-node-target target)
+  (let* ([length (string-length target)]
+         [start 0]
+         [end length])
+    (while (and (< start end)
+                (or (= (string-ref target start) (Char 32))
+                    (= (string-ref target start) (Char 9))))
+      (set! start (+ start 1)))
+    (while (and (> end start)
+                (or (= (string-ref target (- end 1)) (Char 32))
+                    (= (string-ref target (- end 1)) (Char 9))
+                    (= (string-ref target (- end 1)) (Char 44))
+                    (= (string-ref target (- end 1)) (Char 13))
+                    (= (string-ref target (- end 1)) (Char 46))))
+      (set! end (- end 1)))
+    (substring target start end)))
+
+(define (Info--string-position-after text pattern start)
+  (let* ([tail (substring text start (string-length text))]
+         [position (string-position tail pattern)])
+    (if (>= position 0)
+        (+ start position)
+        -1)))
+
+(define (Info--node-position-in-line line nodename offset)
+  (let ([node-start (string-position line "Node: ")])
+    (if (or (< node-start 0)
+            (< (string-position line "File: ") 0))
+        -1
+        (let ([end (Info--node-name-end line (+ node-start 6))])
+          (if (equal (substring line (+ node-start 6) end) nodename)
+              offset
+              -1)))))
+
+(define (Info--find-node-position-in-lines lines nodename offset)
+  (if (nil? lines)
+      -1
+      (let ([position
+             (Info--node-position-in-line (car lines) nodename offset)])
+        (if (>= position 0)
+            position
+            (Info--find-node-position-in-lines
+             (cdr lines) nodename
+             (+ offset (string-length (car lines)) 1))))))
+
+(define (Info--find-node-position-in-text nodename contents)
+  (Info--find-node-position-in-lines
+   (string-split contents (Char 10))
+   nodename
+   0))
+
+(define (Info--header-field-value header name)
+  (let* ([tag (string-append name ": ")]
+         [start (string-position header tag)])
+    (if (< start 0)
+        nil
+        (let* ([value-start (+ start (string-length tag))]
+               [value (substring header value-start
+                                 (string-length header))]
+               [end (string-length value)])
+          (let ([comma (string-position value ",")])
+            (when (and (>= comma 0)
+                       (< comma end))
+              (set! end comma)))
+          (let ([tab (string-position value "\t")])
+            (when (and (>= tab 0)
+                       (< tab end))
+              (set! end tab)))
+          (let ([cr (string-position value "\r")])
+            (when (and (>= cr 0)
+                       (< cr end))
+              (set! end cr)))
+          (let ([lf (string-position value "\n")])
+            (when (and (>= lf 0)
+                       (< lf end))
+              (set! end lf)))
+          (Info--trim-node-target (substring value 0 end))))))
+
+(define (Info--node-body-range nodename contents)
+  (let* ([node-position (Info--find-node-position-in-text nodename contents)]
+         [start node-position])
+    (if (< start 0)
+        ;; Use an integer sentinel pair so range consumers never have to
+        ;; unify an optional list with the integer offsets it contains.
+        (list -1 -1)
+        (let* ([node-contents (substring contents start
+                                         (string-length contents))]
+               [header-end (string-position node-contents "\n\n")]
+               [crlf-header-end (if (>= header-end 0)
+                                    -1
+                                    (string-position node-contents
+                                                     "\r\n\r\n"))]
+               [body-start (if (>= header-end 0)
+                               (+ start header-end 2)
+                               (if (>= crlf-header-end 0)
+                                   (+ start crlf-header-end 4)
+                                   start))]
+               [remaining (substring contents body-start
+                                     (string-length contents))]
+               [next-file (string-position remaining "File: ")]
+               [end (if (>= next-file 0)
+                        (+ body-start next-file)
+                        (string-length contents))])
+          (list body-start end)))))
+
+(define (Info--index-node? node)
+  (and node
+       (>= (string-position (string-downcase node) "index") 0)))
+
+(define (Info--apply-face start end face)
+  (when (< start end)
+    (put-text-property start end 'face (face-id-from-name face))))
+
+(define (Info--repeated-character? text character expected-length)
+  (and (> (string-length text) 0)
+       (= (string-length text) expected-length)
+       (let ([cursor 0]
+             [matches t])
+         (while (and matches (< cursor (string-length text)))
+           (unless (= (string-ref text cursor) character)
+             (set! matches nil))
+           (set! cursor (+ cursor 1)))
+         matches)))
+
+(define (Info--title-face underline previous-line)
+  (let ([character (if (> (string-length underline) 0)
+                       (string-ref underline 0)
+                       -1)]
+        [length (string-length previous-line)])
+    (if (not (Info--repeated-character? underline character length))
+        nil
+        (cond
+         [(= character (Char 42)) "info-title-1"]
+         [(= character (Char 61)) "info-title-2"]
+         [(= character (Char 45)) "info-title-3"]
+         [(= character (Char 46)) "info-title-4"]
+         [else nil]))))
+
+(define (Info--header-face-fields header start)
+  (for-each
+   (lambda (field)
+     (let* ([name (car field)]
+            [face (cadr field)]
+            [tag (string-append name ": ")]
+            [tag-position (string-position header tag)])
+       (when (>= tag-position 0)
+         (let* ([value-start (+ tag-position (string-length tag))]
+                [tail (substring header value-start (string-length header))]
+                [value-end (Info--node-name-end tail 0)])
+           (Info--apply-face (+ start value-start)
+                             (+ start value-start value-end)
+                             face)))))
+   '(("Node" "info-header-node")
+     ("Next" "info-header-xref")
+     ("Prev" "info-header-xref")
+     ("Up" "info-header-xref"))))
+
+(define (Info--visited-reference? target)
+  (let ([history Info-history-list]
+        [visited nil]
+        [remaining 256])
+    (while (and history (not visited) (> remaining 0))
+      (let ([entry (car history)])
+        (when (and (pair? entry)
+                   (pair? (cdr entry))
+                   (String? (car entry))
+                   (String? (cadr entry)))
+          (let ([node (cadr entry)]
+                [file (car entry)])
+            (when (or (equal target node)
+                      (equal target (string-append "(" file ")" node)))
+              (set! visited t))))
+        (set! history (cdr history))
+        (set! remaining (- remaining 1))))
+    visited))
+
+(define (Info--fontify-body-line line offset)
+  (let* ([length (string-length line)]
+         [menu-line (and (>= length 2)
+                         (equal (substring line 0 2) "* "))]
+         [menu-header (equal line "* Menu:")]
+         [note-position (let ([upper (string-position line "*Note ")]
+                              [lower (string-position line "*note ")])
+                          (if (and (>= upper 0)
+                                   (or (< lower 0) (< upper lower)))
+                              upper
+                              lower))]
+         [colon (if (>= note-position 0)
+                    (Info--string-position-after
+                     line ":" (+ note-position 6))
+                    -1)])
+    (when menu-header
+      (Info--apply-face offset (+ offset length) "info-menu-header"))
+    (when (and menu-line (not menu-header))
+      (Info--apply-face offset (+ offset 1) "info-menu-star")
+      (let ([separator (string-position line ":")])
+        (when (and (>= separator 0) (< (+ separator 1) length))
+          (Info--apply-face (+ offset separator 2)
+                            (+ offset length)
+                            "info-xref"))
+        (when (and (>= separator 0)
+                   (memq Info-hide-note-references '(t hide))
+                   (not (Info--index-node? Info-current-node)))
+          (let ([target-start (+ separator 1)])
+            (while (and (< target-start length)
+                        (or (= (string-ref line target-start) (Char 32))
+                            (= (string-ref line target-start) (Char 9))))
+              (set! target-start (+ target-start 1)))
+            (when (and (< target-start length)
+                       (= (string-ref line target-start) (Char 40)))
+              (let ([close (Info--string-position-after
+                            line ")" target-start)])
+                (when (>= close 0)
+                  (set! target-start (+ close 1)))))
+            (when (< target-start length)
+              (put-text-property (+ offset target-start)
+                                 (+ offset length)
+                                 'invisible t))))))
+    (when (and (>= note-position 0) (>= colon 0)
+               (< (+ colon 1) length))
+      (let* ([double-colon
+              (and (< (+ colon 1) length)
+                   (= (string-ref line (+ colon 1)) (Char 58)))]
+             [target-start (+ colon (if double-colon 2 1))]
+             [target (Info--trim-node-target
+                      (substring line target-start length))]
+             [face (if (and Info-fontify-visited-nodes
+                            (Info--visited-reference? target))
+                       "info-xref-visited"
+                       "info-xref")])
+        (Info--apply-face (+ offset note-position) (+ offset length) face)))
+    (when (and Info-hide-note-references
+               (>= note-position 0)
+               (>= colon 0)
+               (> colon (+ note-position 6)))
+      (if (eq? Info-hide-note-references 'hide)
+          (put-text-property (+ offset note-position)
+                             (+ offset note-position 6)
+                             'invisible t)
+          (put-text-property (+ offset note-position)
+                             (+ offset note-position 6)
+                             'display "see "))
+      (when (memq Info-hide-note-references '(t hide))
+        (put-text-property (+ offset colon) (+ offset length)
+                           'invisible t)))
+    (let ([open (string-position line "(")])
+      (when (>= open 0)
+        (let ([close (Info--string-position-after line ")" open)])
+          (when (>= close 0)
+            (Info--apply-face (+ offset open) (+ offset close 1)
+                              "info-xref")))))
+    (let ([open (string-position line "‘")])
+      (when (>= open 0)
+        (let ([close (Info--string-position-after line "’" open)])
+          (when (>= close 0)
+            (Info--apply-face (+ offset open) (+ offset close 1)
+                              "Info-quoted")))))))
+
+(define (Info--fontify-node-header contents start body-start)
+  (let* ([tail (substring contents start body-start)]
+         [header-end (string-position tail "\n")]
+         [header (if (>= header-end 0)
+                     (substring tail 0 header-end)
+                     tail)])
+    (Info--header-face-fields header start)))
+
+(define (Info--fontify-node-body contents body-start end)
+  (let* ([body (substring contents body-start end)]
+         [lines (string-split body (Char 10))]
+         [offset body-start]
+         [previous-line ""]
+         [previous-offset body-start])
+    (while lines
+      (let* ([line (car lines)]
+             [underline-face (Info--title-face line previous-line)])
+        (when underline-face
+          (Info--apply-face previous-offset
+                            (+ previous-offset (string-length previous-line))
+                            underline-face))
+        (Info--fontify-body-line line offset)
+        (set! previous-line line)
+        (set! previous-offset offset)
+        (set! offset (+ offset (string-length line) 1))
+        (set! lines (cdr lines))))))
+
+(define (Info-fontify-node)
+  "Apply Info faces to the current node's header and body."
+  (when (and Info-current-node
+             (not (nil? Info-fontify-maximum-menu-size)))
+    (let* ([contents (buffer-substring 0 (buffer-size-current))]
+           [node-position
+            (Info--find-node-position-in-text Info-current-node contents)]
+           [range (Info--node-body-range Info-current-node contents)])
+      (when (and (>= node-position 0) (>= (car range) 0))
+        (let* ([start node-position]
+               [body-start (car range)]
+               [end (cadr range)]
+               [size (- end start)]
+               [maximum Info-fontify-maximum-menu-size]
+               [allowed (or (eq? maximum t)
+                            (and (Number? maximum) (<= size maximum)))])
+          (when allowed
+            (Info--fontify-node-header contents start body-start)
+            (Info--fontify-node-body contents body-start end)))))))
+
+(define (Info--node-at-position position)
+  (let* ([contents (buffer-substring 0 (buffer-size-current))]
+         [lines (string-split contents (Char 10))]
+         [offset 0]
+         [result nil])
+    (while (and lines (<= offset position))
+      (let* ([line (car lines)]
+             [file-start (string-position line "File: ")]
+             [node-start (string-position line "Node: ")])
+        (when (and (>= file-start 0) (>= node-start 0))
+          (let* ([tail (substring line (+ node-start 6)
+                                  (string-length line))]
+                 [end (Info--node-name-end tail 0)])
+            (set! result (substring tail 0 end))))
+        (set! offset (+ offset (string-length line) 1))
+        (set! lines (cdr lines))))
+    result))
+
+(define Info-isearch-origin-file nil)
+(make-variable-buffer-local 'Info-isearch-origin-file)
+(define Info-isearch-origin-node nil)
+(make-variable-buffer-local 'Info-isearch-origin-node)
+(define Info-isearch-origin-position nil)
+(make-variable-buffer-local 'Info-isearch-origin-position)
+
+(define (Info-isearch-start)
+  (when (and Info-isearch-search Info-current-file Info-current-node)
+    (set! Info-isearch-origin-file Info-current-file)
+    (set! Info-isearch-origin-node Info-current-node)
+    (set! Info-isearch-origin-position (point))))
+
+(define (Info-isearch-select-position position)
+  (when (and Info-isearch-search Info-current-file)
+    (let ([node (Info--node-at-position position)])
+      (when (and node (not (equal node Info-current-node)))
+        (set! Info-current-node node)))))
+
+(define (Info-isearch-end)
+  (when Info-isearch-origin-file
+    (when (not (equal Info-isearch-origin-node Info-current-node))
+      (set! Info-history-stack
+            (cons (list Info-isearch-origin-file Info-isearch-origin-node
+                        Info-isearch-origin-position)
+                  Info-history-stack))
+      (set! Info-history-list
+            (cons (list Info-current-file Info-current-node)
+                  Info-history-list))
+      (set! Info-history-forward-list '())
+      (run-hooks 'Info-selection-hook))
+    (set! Info-isearch-origin-file nil)
+    (set! Info-isearch-origin-node nil)
+    (set! Info-isearch-origin-position nil)))
+
+(define (Info-isearch-abort)
+  (when Info-isearch-origin-file
+    (set! Info-current-node Info-isearch-origin-node)
+    (set! Info-isearch-origin-file nil)
+    (set! Info-isearch-origin-node nil)
+    (set! Info-isearch-origin-position nil)))
+
+(define (Info--collect-node-names lines)
+  (if (nil? lines)
+      '()
+      (let* ([line (car lines)]
+             [file-start (string-position line "File: ")]
+             [node-start (string-position line "Node: ")]
+             [name (if (and (>= file-start 0) (>= node-start 0))
+                       (Info--header-field-value line "Node")
+                       nil)]
+             [rest (Info--collect-node-names (cdr lines))])
+        (if (or (nil? name) (member name rest))
+            rest
+            (cons name rest)))))
+
+(define (Info--qualify-node-names filename names)
+  (if (nil? names)
+      '()
+      (cons (string-append "(" filename ")" (car names))
+            (Info--qualify-node-names filename (cdr names)))))
+
+(define (Info--prefix-manual-names names)
+  (if (nil? names)
+      '()
+      (cons (string-append "(" (car names))
+            (Info--prefix-manual-names (cdr names)))))
+
+(define (Info--append-node-completion-candidates names qualified)
+  (if (nil? names)
+      qualified
+      (cons (car names)
+            (Info--append-node-completion-candidates
+             (cdr names) qualified))))
+
+(define (Info--node-completion-candidates)
+  (let* ([contents (buffer-substring 0 (buffer-size-current))]
+         [names (Info--collect-node-names
+                 (string-split contents (Char 10)))]
+         [qualified (if Info-current-file
+                        (Info--qualify-node-names Info-current-file names)
+                        '())])
+    (cons "*" (Info--append-node-completion-candidates names qualified))))
+
+(define (Info--manual-file-name filename)
+  (let ([length (string-length filename)])
+    (cond
+     [(and (>= length 8)
+           (equal (substring filename (- length 8) length) ".info.gz"))
+      (substring filename 0 (- length 8))]
+     [(and (>= length 5)
+           (equal (substring filename (- length 5) length) ".info"))
+      (substring filename 0 (- length 5))]
+     [else nil])))
+
+(define (Info--manual-completion-names directories)
+  (if (nil? directories)
+      '()
+      (let* ([directory (car directories)]
+             [entries (if (file-directory? directory)
+                          (directory-files directory)
+                          '())]
+             [rest (Info--manual-completion-names (cdr directories))]
+             [names '()])
+        (while entries
+          (let* ([name (car entries)]
+                 [manual (Info--manual-file-name name)])
+            (when (and manual
+                       (not (file-directory?
+                             (expand-file-name name directory)))
+                       (< (string-position name ".info-") 0))
+              (set! names (cons manual names))))
+          (set! entries (cdr entries)))
+        (append names rest))))
+
+;; A manual's name means the same file from every buffer.
+(define (Info--visit-file filename)
+  (find-file-noselect
+   (expand-file-name filename (default-value 'default-directory))))
+
+(define (Info-find-node filename nodename . no-going-back)
+  "Select NODENAME from Info FILENAME."
+  (let* ([previous-file Info-current-file]
+         [previous-node Info-current-node]
+         [previous-position (point)]
+         [origin (current-buffer)]
+         [buffer (if (and (equal filename Info-current-file)
+                          (eq? (buffer-local-value 'major-mode
+                                                   (current-buffer))
+                               'Info-mode))
+                     (current-buffer)
+                     (Info--visit-file filename))])
+    (set-buffer buffer)
+    ;; Entering the mode forgets the node being shown.
+    (unless (eq? major-mode 'Info-mode)
+      (Info-mode))
+    (let* ([contents (buffer-substring 0 (buffer-size-current))]
+           [position (Info--find-node-position-in-text nodename contents)])
+      (when (< position 0)
+        (set-buffer origin)
+        (error "Info node %s not found in %s" nodename filename))
+      (when (or (not (equal filename previous-file))
+                (not (equal nodename previous-node)))
+        (when (and (nil? no-going-back) previous-file previous-node)
+          (set! Info-history-stack
+                (cons (list previous-file previous-node previous-position)
+                      Info-history-stack)))
+        (set! Info-current-file filename)
+        (set! Info-current-node nodename)
+        (set! Info-history-list
+              (cons (list filename nodename) Info-history-list))
+        (when (nil? no-going-back)
+          (set! Info-history-forward-list '())))
+      (goto-char position)
+      (Info-fontify-node)
+      (when (or (not (equal filename previous-file))
+                (not (equal nodename previous-node)))
+        (run-hooks 'Info-selection-hook)))))
+
+(define (Info--find-file-in-directories name directories)
+  (if (nil? directories)
+      nil
+      (let* ([directory (car directories)]
+             [prefix (if (string-suffix? "/" directory)
+                         directory
+                         (string-append directory "/"))]
+             [candidate (string-append prefix name)])
+        (if (file-exists? candidate)
+            candidate
+            (let ([with-suffix (string-append candidate ".info")])
+              (if (file-exists? with-suffix)
+                  with-suffix
+                  (let ([with-gzip-suffix
+                         (string-append candidate ".info.gz")])
+                    (if (file-exists? with-gzip-suffix)
+                        with-gzip-suffix
+                        (Info--find-file-in-directories
+                         name (cdr directories))))))))))
+
+(define (Info--nonempty-directories directories)
+  (if (nil? directories)
+      '()
+      (if (= (string-length (car directories)) 0)
+          (Info--nonempty-directories (cdr directories))
+          (cons (car directories)
+                (Info--nonempty-directories (cdr directories))))))
+
+(define (Info--append-directories directories defaults)
+  (if (nil? directories)
+      defaults
+      (cons (car directories)
+            (Info--append-directories (cdr directories) defaults))))
+
+(define (Info--initialize-directories)
+  (unless Info-directory-list
+    (let* ([path (getenv "INFOPATH")]
+           [defaults (list "/usr/local/share/info" "/usr/share/info")]
+           [path-directories (if (and path (> (string-length path) 0))
+                                 (Info--nonempty-directories
+                                  (string-split path (Char 58)))
+                                 defaults)]
+           [trailing-separator
+            (and path
+                 (> (string-length path) 0)
+                 (= (string-ref path (- (string-length path) 1))
+                    (Char 58)))])
+      (set! Info-directory-list
+            (if trailing-separator
+                (Info--append-directories path-directories defaults)
+                path-directories))))
+  Info-directory-list)
+
+(define (Info--search-directories)
+  (Info--initialize-directories)
+  (if Info-default-directory-list
+      Info-default-directory-list
+      Info-directory-list))
+
+(define (Info-find-file filename)
+  "Find an Info manual named FILENAME in `Info-directory-list'."
+  (if (file-exists? filename)
+      filename
+      (let* ([primary (Info--find-file-in-directories
+                       filename (Info--search-directories))]
+             [found (if primary primary
+                        (Info--find-file-in-directories
+                         filename Info-additional-directory-list))])
+        (unless found
+          (error "Info manual not found: %s" filename))
+        found)))
+
+(define (Info--node-names-for-file filename)
+  (let* ([origin (current-buffer)]
+         [buffer (Info--visit-file (Info-find-file filename))])
+    (set-buffer buffer)
+    (let ([contents (buffer-substring 0 (buffer-size-current))]
+          [names nil])
+      (set! names (Info--collect-node-names (string-split contents (Char 10))))
+      (set-buffer origin)
+      names)))
+
+;; Completion for current-manual nodes and qualified manual/node names.
+(define (Info-read-node-name-1 string predicate action)
+  "Completion table for Info node names and qualified manual names."
+  (let* ([close (string-position string ")")]
+         [has-open (and (> (string-length string) 0)
+                        (= (string-ref string 0) (Char 40)))]
+         [candidates
+          (if has-open
+              (if (>= close 0)
+                  (let* ([filename (substring string 1 close)]
+                         [node (substring string (+ close 1)
+                                          (string-length string))]
+                         [names (if (equal filename Info-current-file)
+                                    (Info--collect-node-names
+                                     (string-split
+                                      (buffer-substring
+                                       0 (buffer-size-current))
+                                      (Char 10)))
+                                    (Info--node-names-for-file filename))])
+                    (if (and (equal node "") (eq? action 'lambda))
+                        '("*")
+                        (Info--qualify-node-names
+                         filename names)))
+                  (let* ([directories
+                          (Info--append-directories
+                           (Info--search-directories)
+                           Info-additional-directory-list)]
+                         [manuals (Info--manual-completion-names directories)])
+                    (Info--prefix-manual-names manuals)))
+              (Info--node-completion-candidates))])
+    (let ([case-fold completion-ignore-case])
+      (set! completion-ignore-case t)
+      (let ([result
+             (cond
+              [(eq? action t)
+               (all-completions string candidates predicate)]
+              [(eq? action 'lambda)
+               (test-completion string candidates predicate)]
+              [else (try-completion string candidates predicate)])])
+        (set! completion-ignore-case case-fold)
+        result))))
+
+(define (Info-read-node-name prompt)
+  "Read an Info node name with Emacs-style manual/node completion."
+  (read-from-minibuffer-with-completion
+   prompt "" Info-read-node-name-1 nil
+   'Info-minibuf-history))
+
+(define (Info-goto-node nodename)
+  "Go to NODENAME in the current Info manual."
+  (interactive (list (Info-read-node-name "Info node: ")))
+  (unless Info-current-file
+    (error "No current Info manual"))
+  (if (equal nodename "*")
+      (Info-find-node Info-current-file "Top")
+      (if (and (> (string-length nodename) 0)
+               (= (string-ref nodename 0) (Char 40)))
+      (let ([close (string-position nodename ")")])
+        (when (< close 0)
+          (error "Malformed Info node reference: %s" nodename))
+        (let ([filename (substring nodename 1 close)]
+              [node (substring nodename (+ close 1)
+                               (string-length nodename))])
+          (Info-find-node (Info-find-file filename)
+                          (if (= (string-length node) 0)
+                              "Top"
+                              (Info--trim-node-target node)))))
+          (Info-find-node Info-current-file nodename))))
+
+;; Online Info URLs and browser launch.
+(define (Info--last-path-component path start last-slash)
+  (if (>= start (string-length path))
+      (substring path (+ last-slash 1) (string-length path))
+      (Info--last-path-component
+       path (+ start 1)
+       (if (= (string-ref path start) (Char 47)) start last-slash))))
+
+(define (Info--url-entry-matches? manuals manual)
+  (if (nil? manuals)
+      False
+      (or (equal (string-downcase (car manuals)) (string-downcase manual))
+          (Info--url-entry-matches? (cdr manuals) manual))))
+
+(define (Info--find-url-entry entries manual)
+  (if (nil? entries)
+      nil
+      (let ([entry (car entries)])
+        (if (Info--url-entry-matches? (car entry) manual)
+            entry
+            (Info--find-url-entry (cdr entries) manual)))))
+
+(define (Info--reverse-list items result)
+  (if (nil? items)
+      result
+      (Info--reverse-list (cdr items) (cons (car items) result))))
+
+(define Info--url-node-escapes
+  '((35 "_0023") (38 "_0026") (39 "_0027") (40 "_0028") (41 "_0029")
+    (43 "_002b") (44 "_002c") (46 "_002e") (47 "_002f")
+    (58 "_003a") (63 "_003f"))
+  "Common punctuation escapes used in GNU Texinfo HTML node names.")
+
+(define (Info--replace-url-node-escape text escapes)
+  (if (nil? escapes)
+      text
+      (let* ([entry (car escapes)]
+             [pieces (string-split text (Char (car entry)))])
+        (Info--replace-url-node-escape
+         (string-join pieces (cadr entry))
+         (cdr escapes)))))
+
+(define (Info--encode-info-node node)
+  (Info--replace-url-node-escape
+   (string-join (string-split node (Char 32)) "-")
+   Info--url-node-escapes))
+
+(define (Info--trim-url-node node)
+  (let ([start 0]
+        [end (string-length node)])
+    (while (and (< start end)
+                (or (= (string-ref node start) (Char 32))
+                    (= (string-ref node start) (Char 9))
+                    (= (string-ref node start) (Char 10))
+                    (= (string-ref node start) (Char 13))))
+      (set! start (+ start 1)))
+    (while (and (> end start)
+                (or (= (string-ref node (- end 1)) (Char 32))
+                    (= (string-ref node (- end 1)) (Char 9))
+                    (= (string-ref node (- end 1)) (Char 10))
+                    (= (string-ref node (- end 1)) (Char 13))))
+      (set! end (- end 1)))
+    (substring node start end)))
+
+(define (Info--url-template-value code manual node encoded)
+  (cond
+   [(= code (Char 109)) manual]
+   [(= code (Char 110)) node]
+   [(= code (Char 101)) encoded]
+   [else (string-append "%" (String code))]))
+
+(define (Info--expand-url-template template manual node encoded index)
+  (if (>= index (string-length template))
+      ""
+      (if (and (= (string-ref template index) (Char 37))
+               (< (+ index 1) (string-length template)))
+          (string-append
+           (Info--url-template-value
+            (string-ref template (+ index 1)) manual node encoded)
+           (Info--expand-url-template
+            template manual node encoded (+ index 2)))
+          (string-append
+           (String (string-ref template index))
+           (Info--expand-url-template
+            template manual node encoded (+ index 1))))))
+
+(define (Info-url-for-node node-reference)
+  "Return the web URL associated with a qualified Info NODE-REFERENCE."
+  (let ([open (if (> (string-length node-reference) 0)
+                  (string-position node-reference ")")
+                  -1)])
+    (unless (and (= (string-ref node-reference 0) (Char 40))
+                 (> open 1))
+      (error "Invalid Info node name: %s" node-reference))
+    (let* ([manual (substring node-reference 1 open)]
+           [node (Info--trim-url-node
+                  (substring node-reference (+ open 1)
+                             (string-length node-reference)))]
+           [entry (Info--find-url-entry Info-url-alist manual)]
+           [base (if entry (cdr entry) nil)]
+           [encoded (if (equal node "Top")
+                        ""
+                        (string-append
+                         (Info--encode-info-node node) ".html"))])
+      (unless (String? base)
+        (error "No web URL configured for Info manual %s" manual))
+      (Info--expand-url-template base manual node encoded 0))))
+
+(define (Info--shell-quote-url url index)
+  (if (>= index (string-length url))
+      ""
+      (string-append
+       (if (= (string-ref url index) (Char 39))
+           "'\\''"
+           (substring url index (+ index 1)))
+       (Info--shell-quote-url url (+ index 1)))))
+
+(define (Info-goto-node-web node)
+  "Open the web version of Info NODE using the system URL handler."
+  (interactive (list (Info-read-node-name
+                      "Go to node on the web: ")))
+  (unless Info-current-file
+    (error "No current Info manual"))
+  (let* ([filename (Info--last-path-component Info-current-file 0 -1)]
+         [manual (Info--manual-file-name filename)]
+         [qualified (and (> (string-length node) 0)
+                         (= (string-ref node 0) (Char 40)))]
+         [reference
+          (if qualified
+              (let* ([close (string-position node ")")]
+                     [target (if (>= close 0)
+                                 (Info--trim-url-node
+                                  (substring node (+ close 1)
+                                             (string-length node)))
+                                 nil)])
+                (when (< close 0)
+                  (error "Invalid Info node name: %s" node))
+                (string-append
+                 (substring node 0 (+ close 1))
+                 (if (equal target "") "Top" target)))
+              (string-append
+               "(" (if manual manual filename) ")"
+               (cond
+                [(or (nil? node) (= (string-length node) 0))
+                 (if Info-current-node Info-current-node "Top")]
+                [(equal node "*") "Top"]
+                [else node])))]
+         [url (Info-url-for-node reference)]
+         [command (string-append "xdg-open '"
+                                 (Info--shell-quote-url url 0)
+                                 "' >/dev/null 2>&1 </dev/null &")]
+         [port (open-input-pipe command)])
+    (close-pipe port)))
+
+(define (Info--node-pointer name)
+  (let* ([contents (buffer-substring 0 (buffer-size-current))]
+         [node-position (if Info-current-node
+                            (Info--find-node-position-in-text
+                             Info-current-node contents)
+                            -1)])
+    (if (< node-position 0)
+        nil
+        (let* ([node-tail (substring contents node-position
+                                     (string-length contents))]
+               [node-end (string-position node-tail "\n")]
+               [header (if (>= node-end 0)
+                           (substring node-tail 0 node-end)
+                           node-tail)])
+          (Info--header-field-value header name)))))
+
+(define (Info-next)
+  "Go to the next node."
+  (interactive "")
+  (let ([node (Info--node-pointer "Next")])
+    (unless node (error "No next node"))
+    (Info-goto-node node)))
+
+(define (Info-prev)
+  "Go to the previous node."
+  (interactive "")
+  (let ([node (Info--node-pointer "Prev")])
+    (unless node (error "No previous node"))
+    (Info-goto-node node)))
+
+(define (Info-up)
+  "Go to the parent node."
+  (interactive "")
+  (let ([node (Info--node-pointer "Up")])
+    (unless node (error "No parent node"))
+    (Info-goto-node node)))
+
+(define (Info-history-back)
+  "Return to the previously visited Info node."
+  (interactive "")
+  (unless Info-history-stack (error "No previous Info node"))
+  (let* ([entry (car Info-history-stack)]
+         [rest (cdr Info-history-stack)])
+    (set! Info-history-stack rest)
+    (set! Info-history-forward-list
+          (cons (list Info-current-file Info-current-node (point))
+                Info-history-forward-list))
+    (Info-find-node (car entry) (cadr entry) t)
+    (goto-char (caddr entry))))
+
+(define (Info-history-forward)
+  "Return to the next node in Info history."
+  (interactive "")
+  (unless Info-history-forward-list
+    (error "No next Info history entry"))
+  (let* ([entry (car Info-history-forward-list)]
+         [rest (cdr Info-history-forward-list)])
+    (set! Info-history-forward-list rest)
+    (set! Info-history-stack
+          (cons (list Info-current-file Info-current-node (point))
+                Info-history-stack))
+    (Info-find-node (car entry) (cadr entry) t)
+    (goto-char (caddr entry))))
+
+;; Top/final navigation and user-facing reports.
+(define (Info-top-node)
+  "Go to the Top node of the current manual."
+  (interactive "")
+  (Info-goto-node "Top"))
+
+(define (Info-summary)
+  "Display a concise summary of Info navigation keys."
+  (interactive "")
+  (message
+   (string-append
+    "Info: n/p next/prev, ]/[ forward/back, u/^ up, 1-9 menu, m menu, g node, "
+    "RET/f follow, TAB/backtab refs, SPC/DEL scroll, s/S search, "
+    "C-s/C-r isearch, i/, index, "
+    "l/r history, t/T top/TOC, d directory, q quit")))
+
+(define Info-toc-file nil)
+(make-variable-buffer-local 'Info-toc-file)
+(define Info-toc-mode-map (make-sparse-keymap))
+(define Info-history-mode-map (make-sparse-keymap))
+(define Info-virtual-index-file nil)
+(make-variable-buffer-local 'Info-virtual-index-file)
+(define Info-virtual-index-topic nil)
+(make-variable-buffer-local 'Info-virtual-index-topic)
+(define Info-virtual-index-results '())
+(make-variable-buffer-local 'Info-virtual-index-results)
+(define Info-virtual-index-mode-map (make-sparse-keymap))
+
+(define-derived-mode Info-toc-mode special-mode "Info-TOC"
+  "Mode for a generated list of nodes in an Info manual."
+  (use-local-map Info-toc-mode-map))
+
+(define-derived-mode Info-virtual-index-mode special-mode "Info-Virtual-Index"
+  "Mode for virtual Info index search results."
+  (use-local-map Info-virtual-index-mode-map))
+
+(define-derived-mode Info-history-mode special-mode "Info-History"
+  "Mode for the list of nodes visited in Info."
+  (use-local-map Info-history-mode-map))
+
+(define (Info-toc-follow)
+  "Visit the Info node named on the current table-of-contents line."
+  (interactive "")
+  (let ([node (buffer-substring (line-beginning-position)
+                                (line-end-position))]
+        [file Info-toc-file])
+    (Info-find-node file node)))
+
+(define (Info--node-depth node seen)
+  (if (or (member node seen) (not Info-current-file))
+      0
+      (let ([origin Info-current-node])
+        (set! Info-current-node node)
+        (let ([parent (Info--node-pointer "Up")])
+          (set! Info-current-node origin)
+          (if parent
+              (+ 1 (Info--node-depth parent (cons node seen)))
+              0)))))
+
+(define (Info--toc-entries nodes)
+  (if (nil? nodes)
+      '()
+      (cons (list (car nodes) (Info--node-depth (car nodes) '()))
+            (Info--toc-entries (cdr nodes)))))
+
+(define (Info--toc-indent depth)
+  (if (<= depth 0)
+      ""
+      (string-append "  " (Info--toc-indent (- depth 1)))))
+
+(define (Info-toc)
+  "Show a hierarchical table of nodes in the current Info manual."
+  (interactive "")
+  (let* ([file Info-current-file]
+         [names (Info--collect-node-names
+                 (string-split
+                  (buffer-substring 0 (buffer-size-current))
+                  (Char 10)))]
+         [entries (Info--toc-entries names)]
+         [report (get-buffer-create "*Info TOC*")])
+    (unless file (error "No current Info manual"))
+    (set-buffer report)
+    (setq buffer-read-only nil)
+    (delete-region 0 (buffer-size-current))
+    (insert "Nodes in ")
+    (insert file)
+    (insert "\n\n")
+    (for-each (lambda (entry)
+                (let* ([indent (Info--toc-indent (cadr entry))]
+                       [start (+ (buffer-size-current)
+                                 (string-length indent))]
+                       [node (car entry)])
+                (insert indent)
+                (insert (car entry))
+                (insert "\n")
+                (Info--apply-face start (+ start (string-length node))
+                                  "info-xref")))
+              entries)
+    (Info-toc-mode)
+    (set! Info-toc-file file)
+    report))
+
+(define (Info--matching-index-lines lines node topic offset)
+  (if (nil? lines)
+      '()
+      (let* ([line (car lines)]
+             [match (if (= (string-length topic) 0)
+                        0
+                        (string-position
+                         (string-downcase line)
+                         (string-downcase topic)))]
+             [entry (if (>= match 0)
+                        (list (list node offset line))
+                        '())]
+             [rest (Info--matching-index-lines
+                    (cdr lines) node topic (+ offset (string-length line) 1))])
+        (append entry rest))))
+
+(define (Info--collect-index-matches nodes topic contents)
+  (if (nil? nodes)
+      '()
+      (let* ([node (car nodes)]
+             [range (Info--node-body-range node contents)]
+             [start (car range)]
+             [end (cadr range)]
+             [is-index (Info--index-node? node)]
+             [matches
+              (if (or (not is-index) (< start 0))
+                  '()
+                  (if (= (string-length topic) 0)
+                      (list (list node start "Index node"))
+                      (Info--matching-index-lines
+                       (string-split (substring contents start end) (Char 10))
+                       node topic start)))]
+             [rest (Info--collect-index-matches
+                    (cdr nodes) topic contents)])
+        (append matches rest))))
+
+;; Virtual indexes and history/TOC report buffers.
+(define (Info-virtual-index-follow)
+  "Visit the index node and entry selected in an Info virtual index."
+  (interactive "")
+  (let* ([prefix (buffer-substring 0 (line-beginning-position))]
+         [cursor 0]
+         [line-number 0])
+    (while (< cursor (string-length prefix))
+      (when (= (string-ref prefix cursor) (Char 10))
+        (set! line-number (+ line-number 1)))
+      (set! cursor (+ cursor 1)))
+    (let ([result-index (- line-number 2)])
+      (when (or (< result-index 0)
+                (>= result-index (length Info-virtual-index-results)))
+        (error "No Info virtual index entry on this line"))
+      (let ([entry (list-ref Info-virtual-index-results result-index)])
+        (Info-find-node Info-virtual-index-file (car entry))
+        (goto-char (cadr entry))))))
+
+(define (Info-virtual-index topic)
+  "Display matching entries from every index node in the current manual."
+  (interactive "sVirtual index search: ")
+  (unless Info-current-file
+    (error "Not visiting an Info manual"))
+  (let* ([file Info-current-file]
+         [contents (buffer-substring 0 (buffer-size-current))]
+         [nodes (Info--collect-node-names (string-split contents (Char 10)))]
+         [matches (Info--collect-index-matches nodes topic contents)]
+         [report (get-buffer-create "*Info Virtual Index*")])
+    (set-buffer report)
+    (setq buffer-read-only nil)
+    (delete-region 0 (buffer-size-current))
+    (insert "Index matches in ")
+    (insert file)
+    (insert " for ")
+    (insert topic)
+    (insert "\n\n")
+    (for-each
+     (lambda (entry)
+       (let* ([node (car entry)]
+              [text (caddr entry)]
+              [line-start (buffer-size-current)]
+              [match (if (> (string-length topic) 0)
+                         (string-position (string-downcase text)
+                                          (string-downcase topic))
+                         -1)])
+       (insert node)
+       (insert ": ")
+       (insert text)
+       (insert "\n")
+       (when (>= match 0)
+         (Info--apply-face (+ line-start (string-length node) 2 match)
+                           (+ line-start (string-length node) 2 match
+                              (string-length topic))
+                           "info-index-match"))))
+     matches)
+    (Info-virtual-index-mode)
+    (set! Info-virtual-index-file file)
+    (set! Info-virtual-index-topic topic)
+    (set! Info-virtual-index-results matches)
+    report))
+
+(define (Info-show-history)
+  "Show the visited Info nodes in a temporary report buffer."
+  (interactive "")
+  (let ([report (get-buffer-create "*Info History*")])
+    (set-buffer report)
+    (setq buffer-read-only nil)
+    (delete-region 0 (buffer-size-current))
+    (insert "Visited Info nodes\n\n")
+    (for-each
+     (lambda (entry)
+       (let ([start (+ (buffer-size-current)
+                       (string-length (car entry)) 1
+                       (string-length "\t"))])
+       (insert (car entry))
+       (insert "\t")
+       (insert (cadr entry))
+       (insert "\n")
+       (Info--apply-face start (+ start (string-length (cadr entry)))
+                         "info-xref")))
+     Info-history-list)
+    (Info-history-mode)
+    report))
+
+(define (Info-history)
+  "Show the menu of visited Info nodes."
+  (interactive "")
+  (Info-show-history))
+
+(define (Info-history-follow)
+  "Visit the filename and node on the current history line."
+  (interactive "")
+  (let* ([line (buffer-substring (line-beginning-position)
+                                 (line-end-position))]
+         [separator (string-position line "\t")])
+    (when (< separator 0) (error "No Info history entry on this line"))
+    (Info-find-node (substring line 0 separator)
+                    (substring line (+ separator 1)
+                               (string-length line)))))
+
+(define (Info-last)
+  "Go back to the previous Info node."
+  (interactive "")
+  (Info-history-back))
+
+(define (Info-help)
+  "Visit the Info tutorial."
+  (interactive "")
+  (Info-find-node (Info-find-file "info") "Help"))
+
+(define (Info-copy-current-node-name)
+  "Copy the current file and node reference to the kill ring."
+  (interactive "")
+  (unless Info-current-node
+    (error "No current Info node"))
+  (let ([origin (current-buffer)]
+        [temporary (get-buffer-create "*Info node name*")])
+    (set-buffer temporary)
+    (delete-region 0 (buffer-size-current))
+    (insert "(")
+    (insert Info-current-file)
+    (insert ")")
+    (insert Info-current-node)
+    (set-mark 0)
+    (goto-char (buffer-size-current))
+    (copy-region-as-kill 1)
+    (set-buffer origin)))
+
+(define (Info-clone-buffer)
+  "Create and select an independent copy of the current Info buffer."
+  (interactive "")
+  (unless Info-current-file
+    (error "Not visiting an Info manual"))
+  (let* ([origin (current-buffer)]
+         [file Info-current-file]
+         [node Info-current-node]
+         [position (point)]
+         [contents (buffer-substring 0 (buffer-size-current))]
+         [base (string-append "*Info clone: " file "*")]
+         [name base]
+         [suffix 2])
+    (while (get-buffer name)
+      (set! name (string-append base " <" (number-to-string suffix) ">"))
+      (set! suffix (+ suffix 1)))
+    (let ([clone (get-buffer-create name)])
+      (set-buffer clone)
+      (delete-region 0 (buffer-size-current))
+      (insert contents)
+      (Info-mode)
+      (set! Info-current-file file)
+      (set! Info-current-node node)
+      (set! Info-index-topic
+            (buffer-local-value 'Info-index-topic origin))
+      (set! Info-index-range-start
+            (buffer-local-value 'Info-index-range-start origin))
+      (set! Info-index-range-end
+            (buffer-local-value 'Info-index-range-end origin))
+      (goto-char position)
+      (switch-to-buffer clone)
+      clone)))
+
+(define (Info-scroll-up)
+  "Scroll forward one Info screen."
+  (interactive "")
+  (scroll-up-command))
+
+(define (Info-scroll-down)
+  "Scroll backward one Info screen."
+  (interactive "")
+  (scroll-down-command))
+
+;; Reference navigation and index search.
+(define (Info--reference-menu-header-p contents position)
+  (let ([line-start position])
+    (while (and (> line-start 0)
+                (not (= (string-ref contents (- line-start 1))
+                        (Char 10))))
+      (set! line-start (- line-start 1)))
+    (let* ([line-end (Info--string-position-after contents "\n" position)]
+           [end (if (>= line-end 0) line-end (string-length contents))]
+           [line (substring contents line-start end)])
+      (equal line "* Menu:"))))
+
+(define (Info--next-reference-offset contents)
+  (let* ([menu (string-position contents "* ")]
+         [upper-note (string-position contents "*Note ")]
+         [lower-note (string-position contents "*note ")]
+         [note (if (and (>= upper-note 0)
+                        (or (< lower-note 0) (< upper-note lower-note)))
+                   upper-note
+                   lower-note)]
+         [position (if (and (>= menu 0)
+                            (or (< note 0) (< menu note)))
+                       menu
+                       note)])
+    (if (and (>= position 0)
+             (Info--reference-menu-header-p contents position))
+        (let ([next (Info--next-reference-offset
+                     (substring contents (+ position 2)
+                                (string-length contents)))])
+          (if (< next 0) -1 (+ position 2 next)))
+        position)))
+
+(define (Info--last-reference-offset contents pattern cursor best)
+  (let* ([remaining (substring contents cursor (string-length contents))]
+         [found (string-position remaining pattern)]
+         [position (if (>= found 0) (+ cursor found) -1)])
+    (if (< found 0)
+        best
+        (Info--last-reference-offset
+         contents pattern (+ cursor found 1)
+         (if (Info--reference-menu-header-p contents position)
+             best
+             position)))))
+
+(define (Info-next-reference)
+  "Move to the next Info cross-reference or menu entry."
+  (interactive "")
+  (let* ([start (point)]
+         [contents (buffer-substring (min (buffer-size-current)
+                                          (+ start 1))
+                                     (buffer-size-current))]
+         [position (Info--next-reference-offset contents)])
+    (when (< position 0)
+      (error "No further Info reference"))
+    (goto-char (+ start 1 position))))
+
+(define (Info-prev-reference)
+  "Move to the previous Info cross-reference or menu entry."
+  (interactive "")
+  (let* ([contents (buffer-substring 0 (point))]
+         [menu (Info--last-reference-offset contents "* " 0 -1)]
+         [upper-note (Info--last-reference-offset contents "*Note " 0 -1)]
+         [lower-note (Info--last-reference-offset contents "*note " 0 -1)]
+         [note (if (> upper-note lower-note) upper-note lower-note)]
+         [previous (if (> menu note) menu note)])
+    (when (< previous 0) (error "No previous Info reference"))
+    (goto-char previous)))
+
+(define (Info--current-node-contents)
+  (let* ([all-contents (buffer-substring 0 (buffer-size-current))]
+         [range (Info--node-body-range Info-current-node all-contents)])
+    (if (>= (car range) 0)
+        (substring all-contents (car range) (cadr range))
+        "")))
+
+;; Menu parsing, menu completion, and traversal.
+(define (Info--menu-labels lines)
+  (if (nil? lines)
+      '()
+      (let* ([line (car lines)]
+             [is-entry (and (>= (string-length line) 2)
+                            (equal (substring line 0 2) "* "))]
+             [tail (if is-entry (substring line 2 (string-length line)) "")]
+             [colon (if is-entry (string-position tail ":") -1)]
+             [label (if (>= colon 0) (substring tail 0 colon) nil)]
+             [rest (Info--menu-labels (cdr lines))])
+        (if (or (nil? label) (equal label "Menu"))
+            rest
+            (cons label rest)))))
+
+(define (Info-read-menu-item prompt)
+  "Read a menu item from the current node with completion."
+  (read-from-minibuffer-with-completion
+   prompt ""
+   (Info--menu-labels
+    (string-split (Info--current-node-contents) (Char 10)))
+   nil))
+
+(define (Info--search-whitespace-run-end regexp cursor)
+  (if (and (< cursor (string-length regexp))
+           (= (string-ref regexp cursor) (Char 32)))
+      (Info--search-whitespace-run-end regexp (+ cursor 1))
+      cursor))
+
+(define (Info--expand-search-whitespace-pieces
+         regexp cursor in-class escaped pieces)
+  (if (>= cursor (string-length regexp))
+      pieces
+      (let ([character (string-ref regexp cursor)])
+        (if (and (= in-class 0)
+                 (= escaped 0)
+                 (= character (Char 32)))
+            (Info--expand-search-whitespace-pieces
+             regexp (Info--search-whitespace-run-end regexp cursor)
+             in-class escaped
+             (cons Info-search-whitespace-regexp pieces))
+            (Info--expand-search-whitespace-pieces
+             regexp (+ cursor 1)
+             (cond
+              [(= escaped 1) in-class]
+              [(= character (Char 91)) 1]
+              [(= character (Char 93)) 0]
+              [else in-class])
+             (if (and (= escaped 0) (= character (Char 92))) 1 0)
+             (cons (substring regexp cursor (+ cursor 1)) pieces))))))
+
+(define (Info--expand-search-whitespace regexp)
+  (if (nil? Info-search-whitespace-regexp)
+      regexp
+      (string-join
+       (Info--reverse-list
+        (Info--expand-search-whitespace-pieces regexp 0 0 0 '())
+        '())
+       "")))
+
+(define (Info--search regexp case-fold backward)
+  (when (= (string-length regexp) 0)
+    (unless Info-search-history
+      (error "No previous Info search"))
+    (set! regexp (car Info-search-history)))
+  (set! Info-search-case-fold case-fold)
+  (when (or (nil? Info-search-history)
+            (not (equal regexp (car Info-search-history))))
+    (set! Info-search-history (cons regexp Info-search-history)))
+  (let* ([expanded (Info--expand-search-whitespace regexp)]
+         [result
+          (%buffer-search-regexp
+           (current-buffer) "" expanded case-fold (point) backward t t)])
+    (when (or (nil? result) (nil? (cdr result)))
+      (set! result
+            (%buffer-search-regexp
+             (current-buffer) "" expanded case-fold
+             (if backward (buffer-size-current) 0) backward t t)))
+    (if (and result (cdr result))
+        (let* ([position (cdr result)]
+               [node (Info--node-at-position position)])
+          (when (and node (not (equal node Info-current-node)))
+            (Info-find-node Info-current-file node))
+          (goto-char position))
+        (error "No Info match for %s" regexp))))
+
+(define (Info-search regexp)
+  "Search the current Info manual case-insensitively for REGEXP."
+  (interactive "sSearch Info: ")
+  (Info--search regexp t nil))
+
+(define (Info-search-case-sensitively regexp)
+  "Search the current Info manual case-sensitively for REGEXP."
+  (interactive "sSearch Info (case-sensitive): ")
+  (Info--search regexp nil nil))
+
+(define (Info-search-backward regexp)
+  "Search backward through the current Info manual for REGEXP."
+  (interactive "sSearch Info backward: ")
+  (Info--search regexp t t))
+
+(define (Info-search-next)
+  "Repeat the most recent Info search from point."
+  (interactive "")
+  (unless Info-search-history
+    (error "No previous Info search"))
+  (Info--search (car Info-search-history) Info-search-case-fold nil))
+
+(define (Info--exact-index-line-entry
+         [line : String] [node : String] [start : Int] [end : Int]
+         [offset : Int] [topic : String] -> List)
+  (let* ([label-start (if (and (>= (string-length line) 2)
+                               (equal (substring line 0 2) "* "))
+                          2
+                          0)]
+         [colon (string-position line ":")]
+         [label-end (if (>= colon label-start)
+                        colon
+                        (string-length line))]
+         [label (substring line label-start label-end)])
+    (if (equal (string-downcase label) (string-downcase topic))
+        (list node start end (+ start offset label-start))
+        nil)))
+
+(define (Info--exact-index-node-entry
+         [node : String] [topic : String] [contents : String] -> List)
+  (let* ([range (Info--node-body-range node contents)]
+         [start (car range)]
+         [end (cadr range)])
+    (if (or (not (Info--index-node? node)) (< start 0))
+        nil
+        (let* ([lines
+                (string-split (substring contents start end) (Char 10))]
+               [offset 0]
+               [entry nil])
+          (while (and lines (nil? entry))
+            (set! entry
+                  (Info--exact-index-line-entry
+                   (car lines) node start end offset topic))
+            (set! offset (+ offset (string-length (car lines)) 1))
+            (set! lines (cdr lines)))
+          entry))))
+
+(define (Info--find-exact-index-entry
+         [nodes : List] [topic : String] [contents : String] -> List)
+  (if (or (nil? nodes) (= (string-length topic) 0))
+      nil
+      (let ([entry
+             (Info--exact-index-node-entry (car nodes) topic contents)])
+        (if (not (nil? entry))
+            entry
+            (Info--find-exact-index-entry (cdr nodes) topic contents)))))
+
+(define (Info--find-index-entry nodes topic contents)
+  (if (nil? nodes)
+      nil
+      (let* ([node (car nodes)]
+             [range (Info--node-body-range node contents)]
+             [start (car range)]
+             [end (cadr range)]
+             [is-index (Info--index-node? node)]
+             [index-contents (if (< start 0) ""
+                                 (substring contents start end))]
+             [match (if (or (not is-index) (< start 0))
+                        -1
+                        (if (= (string-length topic) 0)
+                            0
+                            (string-position
+                             (string-downcase index-contents)
+                             (string-downcase topic))))])
+        (if (>= match 0)
+            (list node start end (+ start match))
+            (Info--find-index-entry (cdr nodes) topic contents)))))
+
+(define (Info-index topic)
+  "Find TOPIC in the current manual's index, preferring exact entries."
+  (interactive "sIndex entry: ")
+  (unless Info-current-file
+    (error "Not visiting an Info manual"))
+  (let* ([filename Info-current-file]
+         [contents (buffer-substring 0 (buffer-size-current))]
+         [nodes (Info--collect-node-names (string-split contents (Char 10)))]
+         [entry (or (Info--find-exact-index-entry nodes topic contents)
+                    (Info--find-index-entry nodes topic contents))])
+    (unless entry
+      (if (= (string-length topic) 0)
+          (error "No index node in this manual")
+          (error "No index entry for %s" topic)))
+    (Info-find-node filename (car entry))
+    (set! Info-index-range-start (cadr entry))
+    (set! Info-index-range-end (caddr entry))
+    (set! Info-index-topic (if (= (string-length topic) 0) nil topic))
+    (goto-char (cadddr entry))
+    (when (> (string-length topic) 0)
+      (Info--apply-face (point)
+                        (+ (point) (string-length topic))
+                        "info-index-match"))))
+
+(define (Info-index-next)
+  "Move to the next occurrence of the last Info index topic."
+  (interactive "")
+  (unless Info-index-topic
+    (error "No previous Info index topic"))
+  (let* ([contents (buffer-substring 0 (buffer-size-current))]
+         [start (min Info-index-range-end (+ (point) 1))]
+         [remaining (substring contents start Info-index-range-end)]
+         [next-position (string-position remaining Info-index-topic)])
+    (if (>= next-position 0)
+        (goto-char (+ start next-position))
+        (let* ([index-contents
+                (substring contents Info-index-range-start
+                           Info-index-range-end)]
+               [wrapped (string-position index-contents Info-index-topic)])
+          (when (< wrapped 0)
+            (error "No further index entry for %s" Info-index-topic))
+          (when Info-warn-on-index-alternatives-wrap
+            (message "Info index search wrapped"))
+          (goto-char (+ Info-index-range-start wrapped))))))
+
+(define (Info-follow-nearest-node)
+  "Follow a node reference on the current line."
+  (interactive "")
+  (let* ([line (buffer-substring (line-beginning-position)
+                                 (line-end-position))]
+         [open (string-position line "(")]
+         [close (if (>= open 0)
+                    (Info--string-position-after line ")" open)
+                    -1)]
+         [menu-line (and (>= (string-length line) 2)
+                         (equal (substring line 0 2) "* ")
+                         (not (equal line "* Menu:")))]
+         [menu-separator (if menu-line
+                             (Info--string-position-after line ":" 2)
+                             -1)]
+         [menu-target (if (>= menu-separator 0)
+                          (Info--trim-node-target
+                           (substring line (+ menu-separator 1)
+                                      (string-length line)))
+                          nil)]
+         [upper-note (string-position line "*Note ")]
+         [note (if (>= upper-note 0)
+                   upper-note
+                   (string-position line "*note "))]
+         [target
+          (if (>= note 0)
+              (let ([separator (Info--string-position-after
+                                line ":" (+ note 6))])
+                (if (>= separator 0)
+                    (if (and (< (+ separator 1) (string-length line))
+                             (= (string-ref line (+ separator 1))
+                                (Char 58)))
+                        (substring line (+ note 6) separator)
+                        (substring line (+ separator 1)
+                                   (string-length line)))
+                    nil))
+              (if menu-target
+                  menu-target
+              (if (and (>= open 0) (>= close 0))
+                  (substring line open (+ close 1))
+                      nil)))])
+    (unless target (error "No Info node reference on this line"))
+    (Info-goto-node (Info--trim-node-target target))))
+
+(define (Info--menu-prefix-matches prefix labels)
+  (if (nil? labels)
+      '()
+      (let* ([label (car labels)]
+             [length-prefix (string-length prefix)]
+             [matches (Info--menu-prefix-matches prefix (cdr labels))])
+        (if (and (>= (string-length label) length-prefix)
+                 (equal (string-downcase prefix)
+                        (string-downcase
+                         (substring label 0 length-prefix))))
+            (cons label matches)
+            matches))))
+
+(define (Info--note-reference-labels lines)
+  (if (nil? lines)
+      '()
+      (let* ([line (car lines)]
+             [upper (string-position line "*Note ")]
+             [lower (string-position line "*note ")]
+             [note (if (and (>= upper 0)
+                            (or (< lower 0) (< upper lower)))
+                       upper
+                       lower)]
+             [colon (if (>= note 0)
+                        (Info--string-position-after line ":" (+ note 6))
+                        -1)]
+             [label (if (and (>= note 0) (> colon (+ note 6)))
+                        (substring line (+ note 6) colon)
+                        nil)]
+             [rest (Info--note-reference-labels (cdr lines))])
+        (if (or (nil? label) (member label rest))
+            rest
+            (cons label rest)))))
+
+(define (Info-read-reference prompt)
+  "Read an Info cross-reference with completion over the current node."
+  (read-from-minibuffer-with-completion
+   prompt ""
+   (Info--note-reference-labels
+    (string-split (Info--current-node-contents) (Char 10)))
+   nil))
+
+(define (Info--note-reference-target item lines)
+  (if (nil? lines)
+      nil
+      (let* ([line (car lines)]
+             [upper (string-position line "*Note ")]
+             [lower (string-position line "*note ")]
+             [note (if (and (>= upper 0)
+                            (or (< lower 0) (< upper lower)))
+                       upper
+                       lower)]
+             [colon (if (>= note 0)
+                        (Info--string-position-after line ":" (+ note 6))
+                        -1)]
+             [label (if (and (>= note 0) (> colon (+ note 6)))
+                        (substring line (+ note 6) colon)
+                        nil)]
+             [matches (and label
+                           (>= (string-length label) (string-length item))
+                           (equal (string-downcase item)
+                                  (string-downcase
+                                   (substring label 0
+                                              (string-length item)))))])
+        (if matches
+            (if (and (< (+ colon 1) (string-length line))
+                     (= (string-ref line (+ colon 1)) (Char 58)))
+                (Info--trim-node-target label)
+                (Info--trim-node-target
+                 (substring line (+ colon 1) (string-length line))))
+            (Info--note-reference-target item (cdr lines))))))
+
+(define (Info-follow-reference footnote-name)
+  "Follow the cross-reference named FOOTNOTE-NAME or its unique prefix."
+  (interactive (list (Info-read-reference "Follow reference: ")))
+  (let* ([contents (Info--current-node-contents)]
+         [labels (Info--note-reference-labels
+                  (string-split contents (Char 10)))]
+         [matches (Info--menu-prefix-matches footnote-name labels)])
+    (unless matches
+      (error "No Info reference named %s" footnote-name))
+    (when (cdr matches)
+      (error "Ambiguous Info reference prefix %s" footnote-name))
+    (let ([target
+           (Info--note-reference-target
+            (car matches) (string-split contents (Char 10)))])
+      (unless target
+        (error "Info reference %s has no target" footnote-name))
+      (Info-goto-node target))))
+
+(define (Info-menu item)
+  "Visit menu item ITEM by matching its label in the current manual."
+  (interactive (list (Info-read-menu-item "Menu item: ")))
+  (let* ([contents (Info--current-node-contents)]
+         [menu-labels
+          (Info--menu-labels (string-split contents (Char 10)))]
+         [matches (if (member item menu-labels)
+                      (list item)
+                      (Info--menu-prefix-matches item menu-labels))]
+         [selected (if (and matches (nil? (cdr matches)))
+                       (car matches)
+                       nil)]
+         [label (if selected (string-append "* " selected ":") "")]
+         [start (if selected (string-position contents label) -1)])
+    (when (< start 0)
+      (if matches
+          (error "Ambiguous Info menu item prefix %s" item)
+          (error "No Info menu item named %s" item)))
+    (let* ([line-end (Info--string-position-after contents "\n" start)]
+           [end (if (>= line-end 0) line-end (string-length contents))]
+           [target-start (+ start (string-length label))]
+           [target-end end])
+      (while (and (< target-start target-end)
+                  (or (= (string-ref contents target-start) (Char 32))
+                      (= (string-ref contents target-start) (Char 9))))
+        (set! target-start (+ target-start 1)))
+      (when (and (> target-end target-start)
+                 (= (string-ref contents (- target-end 1)) (Char 46)))
+        (set! target-end (- target-end 1)))
+      (when (>= target-start target-end)
+        (error "Info menu item %s has no target" item))
+      (Info-goto-node (substring contents target-start target-end)))))
+
+(define (Info--last-menu-label labels)
+  (if (nil? labels)
+      nil
+      (if (nil? (cdr labels))
+          (car labels)
+          (Info--last-menu-label (cdr labels)))))
+
+(define (Info--last-menu-entry)
+  (if (Info--index-node? Info-current-node)
+      nil
+      (Info--last-menu-label
+       (Info--menu-labels
+        (string-split (Info--current-node-contents) (Char 10))))))
+
+(define (Info-final-node)
+  "Go to the last node reachable in the current manual."
+  (interactive "")
+  (let ([origin-file Info-current-file]
+        [origin-node Info-current-node]
+        [origin-position (point)]
+        [old-history Info-history-list]
+        [old-stack Info-history-stack]
+        [visited '()])
+    (unless Info-current-file
+      (error "No current Info manual"))
+    (Info-goto-node "Top")
+    (let ([next (Info--node-pointer "Next")])
+      (while next
+        (let ([identity (string-append Info-current-file "\n"
+                                       Info-current-node)])
+          (if (member identity visited)
+              (set! next nil)
+              (begin
+                (set! visited (cons identity visited))
+                (Info-goto-node next)
+                (set! next (Info--node-pointer "Next")))))))
+    (let ([last-label (Info--last-menu-entry)])
+      (while last-label
+        (let ([identity (string-append Info-current-file "\n"
+                                       Info-current-node)])
+          (if (member identity visited)
+              (set! last-label nil)
+              (begin
+                (set! visited (cons identity visited))
+                (Info-menu last-label)
+                (set! last-label (Info--last-menu-entry)))))))
+    (when (and Info-history-skip-intermediate-nodes
+               (or (not (equal origin-file Info-current-file))
+                   (not (equal origin-node Info-current-node))))
+      (set! Info-history-stack
+            (cons (list origin-file origin-node origin-position) old-stack))
+      (set! Info-history-list
+            (cons (list Info-current-file Info-current-node) old-history))
+      (set! Info-history-forward-list '()))))
+
+(define (Info-backward-node)
+  "Go backward in the manual, descending to the previous node's last child."
+  (interactive "")
+  (let ([previous (Info--node-pointer "Prev")]
+        [parent (Info--node-pointer "Up")])
+    (cond
+     [(and parent
+           (or (nil? previous)
+               (equal (string-downcase previous)
+                      (string-downcase parent))))
+      (Info-up)]
+     [previous
+      (let ([history-before Info-history-list])
+        (Info-prev)
+        (let* ([history-after-previous Info-history-stack]
+               [labels
+                (if (Info--index-node? Info-current-node)
+                    '()
+                    (Info--menu-labels
+                     (string-split
+                      (Info--current-node-contents) (Char 10))))]
+               [last-label (Info--last-menu-label labels)])
+          (when last-label
+            (Info-menu last-label)
+            (when Info-history-skip-intermediate-nodes
+              (set! Info-history-stack history-after-previous)
+              (set! Info-history-list
+                    (cons (list Info-current-file Info-current-node)
+                          history-before))))))]
+     [else (error "No previous node")])))
+
+(define (Info--nth-menu-label lines ordinal)
+  (if (nil? lines)
+      nil
+      (let* ([line (car lines)]
+             [is-entry (and (>= (string-length line) 2)
+                            (equal (substring line 0 2) "* "))]
+             [tail (if is-entry (substring line 2 (string-length line)) "")]
+             [colon (if is-entry (string-position tail ":") -1)]
+             [label (if (>= colon 0) (substring tail 0 colon) nil)])
+        (if (or (nil? label) (equal label "Menu"))
+            (Info--nth-menu-label (cdr lines) ordinal)
+            (if (= ordinal 1)
+                label
+                (Info--nth-menu-label (cdr lines) (- ordinal 1)))))))
+
+(define (Info-nth-menu-item ordinal)
+  "Visit the ORDINALth menu item in the current Info node."
+  (interactive "nMenu item number: ")
+  (unless (and (> ordinal 0) (<= ordinal 9))
+    (error "Info menu item number must be between 1 and 9"))
+  (let* ([contents (Info--current-node-contents)]
+         [label (Info--nth-menu-label
+                 (string-split contents (Char 10)) ordinal)])
+    (unless label (error "No Info menu item %d" ordinal))
+    (Info-menu label)))
+
+(define (Info-undefined-command)
+  "Signal that the pressed key has no Info command."
+  (interactive "")
+  (error "Undefined Info command"))
+
+(define (Info--forward-node visited)
+  (let* ([identity (string-append Info-current-file "\n" Info-current-node)]
+         [contents (Info--current-node-contents)]
+         [label (Info--nth-menu-label
+                 (string-split contents (Char 10)) 1)]
+         [next (Info--node-pointer "Next")])
+    (when (member identity visited)
+      (error "Info forward traversal encountered a cycle"))
+    (set! visited (cons identity visited))
+    (cond
+     [(and label (not (Info--index-node? Info-current-node)))
+      (Info-menu label)]
+     [next (Info-goto-node next)]
+     [else
+      (let ([parent (Info--node-pointer "Up")])
+        (unless parent (error "No following Info node"))
+        (Info-goto-node parent)
+        (Info--forward-node visited))])))
+
+(define (Info-forward-node)
+  "Go to the first menu subnode, or the next node in reading order."
+  (interactive "")
+  (Info--forward-node '()))
+
+(define (info filename)
+  "Visit the Top node of the Info manual FILENAME."
+  (interactive "sInfo manual: ")
+  (if (nil? filename)
+      (Info-find-node (Info-find-file "dir") "Top")
+      (if (= (string-length filename) 0)
+          (Info-find-node (Info-find-file "dir") "Top")
+          (Info-find-node (Info-find-file filename) "Top"))))
+
+(define (Info-directory)
+  "Visit the Info directory."
+  (interactive "")
+  (info "dir"))
+
+(define-key Info-mode-map "n" Info-next)
+(define-key Info-mode-map "p" Info-prev)
+(define-key Info-mode-map "u" Info-up)
+(define-key Info-mode-map "l" Info-history-back)
+(define-key Info-mode-map "r" Info-history-forward)
+(define-key Info-mode-map "g" Info-goto-node)
+(define-key Info-mode-map "G" Info-goto-node-web)
+(define-key Info-mode-map " " Info-scroll-up)
+(define-key Info-mode-map "S-SPC" Info-scroll-down)
+(define-key Info-mode-map "DEL" Info-scroll-down)
+(define-key Info-mode-map "\r" Info-follow-nearest-node)
+(define-key Info-mode-map "TAB" Info-next-reference)
+(define-key Info-mode-map "M-TAB" Info-prev-reference)
+(define-key Info-mode-map "S-TAB" Info-prev-reference)
+(define-key Info-mode-map "f" Info-follow-reference)
+(define-key Info-mode-map "m" Info-menu)
+(define-key Info-mode-map "M-n" Info-clone-buffer)
+(define-key Info-mode-map "1"
+  (lambda () (interactive "") (Info-nth-menu-item 1)))
+(define-key Info-mode-map "2"
+  (lambda () (interactive "") (Info-nth-menu-item 2)))
+(define-key Info-mode-map "3"
+  (lambda () (interactive "") (Info-nth-menu-item 3)))
+(define-key Info-mode-map "4"
+  (lambda () (interactive "") (Info-nth-menu-item 4)))
+(define-key Info-mode-map "5"
+  (lambda () (interactive "") (Info-nth-menu-item 5)))
+(define-key Info-mode-map "6"
+  (lambda () (interactive "") (Info-nth-menu-item 6)))
+(define-key Info-mode-map "7"
+  (lambda () (interactive "") (Info-nth-menu-item 7)))
+(define-key Info-mode-map "8"
+  (lambda () (interactive "") (Info-nth-menu-item 8)))
+(define-key Info-mode-map "9"
+  (lambda () (interactive "") (Info-nth-menu-item 9)))
+(define-key Info-mode-map "0" Info-undefined-command)
+(define-key Info-mode-map "s" Info-search)
+(define-key Info-mode-map "S" Info-search-case-sensitively)
+(define-key Info-mode-map "i" Info-index)
+(define-key Info-mode-map "I" Info-virtual-index)
+(define-key Info-mode-map "," Info-index-next)
+(define-key Info-mode-map "t" Info-top-node)
+(define-key Info-mode-map "T" Info-toc)
+(define-key Info-mode-map "L" Info-history)
+(define-key Info-mode-map "<" Info-top-node)
+(define-key Info-mode-map ">" Info-final-node)
+(define-key Info-mode-map "[" Info-backward-node)
+(define-key Info-mode-map "]" Info-forward-node)
+(define-key Info-mode-map "^" Info-up)
+(define-key Info-mode-map "d" Info-directory)
+(define-key Info-mode-map "?" Info-summary)
+(define-key Info-mode-map "h" Info-help)
+(define-key Info-mode-map "b" beginning-of-buffer)
+(define-key Info-mode-map "." beginning-of-buffer)
+(define-key Info-mode-map "e" end-of-buffer)
+(define-key Info-mode-map "w" Info-copy-current-node-name)
+(define-key Info-mode-map "c" Info-copy-current-node-name)
+(define-key Info-mode-map "H" describe-mode)
+(define-key Info-mode-map "q" kill-buffer-and-window)
+(define-key Info-toc-mode-map "RET" Info-toc-follow)
+(define-key Info-toc-mode-map "q" kill-buffer-and-window)
+(define-key Info-virtual-index-mode-map "RET" Info-virtual-index-follow)
+(define-key Info-virtual-index-mode-map "q" kill-buffer-and-window)
+(define-key Info-history-mode-map "RET" Info-history-follow)
+(define-key Info-history-mode-map "q" kill-buffer-and-window)
+
+(keymap-global-set "C-h i" info)
+
+(set-procedure-property! Info-next 'interactive-spec "")
+(set-procedure-property! Info-prev 'interactive-spec "")
+(set-procedure-property! Info-forward-node 'interactive-spec "")
+(set-procedure-property! Info-backward-node 'interactive-spec "")
+(set-procedure-property! Info-up 'interactive-spec "")
+(set-procedure-property! Info-history-back 'interactive-spec "")
+(set-procedure-property! Info-history-forward 'interactive-spec "")
+(set-procedure-property! Info-top-node 'interactive-spec "")
+(set-procedure-property! Info-final-node 'interactive-spec "")
+(set-procedure-property! Info-summary 'interactive-spec "")
+(set-procedure-property! Info-toc 'interactive-spec "")
+(set-procedure-property! Info-show-history 'interactive-spec "")
+(set-procedure-property! Info-history 'interactive-spec "")
+(set-procedure-property! Info-toc-follow 'interactive-spec "")
+(set-procedure-property! Info-history-follow 'interactive-spec "")
+(set-procedure-property! Info-last 'interactive-spec "")
+(set-procedure-property! Info-help 'interactive-spec "")
+(set-procedure-property! Info-copy-current-node-name 'interactive-spec "")
+(set-procedure-property! Info-scroll-up 'interactive-spec "")
+(set-procedure-property! Info-scroll-down 'interactive-spec "")
+(set-procedure-property! Info-next-reference 'interactive-spec "")
+(set-procedure-property! Info-prev-reference 'interactive-spec "")
+(set-procedure-property! Info-search 'interactive-spec "sSearch Info: ")
+(set-procedure-property! Info-search-case-sensitively 'interactive-spec
+                         "sSearch Info (case-sensitive): ")
+(set-procedure-property! Info-index 'interactive-spec "sIndex entry: ")
+(set-procedure-property! Info-index-next 'interactive-spec "")
+(set-procedure-property! Info-follow-nearest-node 'interactive-spec "")
+(set-procedure-property! Info-follow-reference 'interactive-spec "")
+(set-procedure-property! Info-nth-menu-item 'interactive-spec "nMenu item number: ")
+(set-procedure-property! Info-undefined-command 'interactive-spec "")
+(set-procedure-property! info 'interactive-spec "sInfo manual: ")
+(set-procedure-property! Info-directory 'interactive-spec "")
+
+(provide 'info)
+                                           

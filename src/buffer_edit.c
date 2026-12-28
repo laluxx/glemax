@@ -508,7 +508,7 @@ bool buffer_edit_replace(Buffer *buffer, size_t pos, size_t delete_chars,
     TRACE_SCOPE(TRACE_EDIT_CACHE);
     newline_cache_apply_edit(buffer, pos, delete_chars, insert_text,
                              insert_bytes, insert_chars);
-    wrap_cache_invalidate(buffer);
+    wrap_cache_apply_edit(buffer, pos, delete_chars, insert_chars);
   }
   {
     TRACE_SCOPE(TRACE_EDIT_STATE);

@@ -1,6 +1,10 @@
 #include <glemax/embed_abi.h>
 #include "monad_image.h"
 
+static GlemaxMonadImage *embed_open(void) {
+  return glemax_monad_image_open(GLEMAX_MONAD_IMAGE_COMPILE, NULL);
+}
+
 static GlemaxEmbedResult embed_result(bool ok, const GlemaxMonadImage *image) {
     return (GlemaxEmbedResult) {
         .status = ok ? GLEMAX_EMBED_OK : GLEMAX_EMBED_ERROR,
@@ -36,7 +40,7 @@ const GlemaxEmbedABI *glemax_embed_abi(void) {
     static const GlemaxEmbedABI abi = {
         .abi_version = GLEMAX_EMBED_ABI_VERSION,
         .struct_size = sizeof(GlemaxEmbedABI),
-        .open = glemax_monad_image_open,
+        .open = embed_open,
         .close = glemax_monad_image_close,
         .eval = glemax_monad_image_eval,
         .eval_quiet = glemax_monad_image_eval_quiet,

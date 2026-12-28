@@ -268,7 +268,7 @@
       (let* ([source (buffer-substring start finish)]
              [limit (string-length source)])
         (when (or (not incremental-only)
-                  (not (nil? (string-position source "#")))
+                  (>= (string-position source "#") 0)
                   (rainbow-mode--edit-touches-owned-face-p
                    edit-start edit-end buffer-limit))
           (rainbow-mode--clear-range start finish)

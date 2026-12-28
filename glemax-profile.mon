@@ -1,1 +1,1 @@
-(glemax-profiler-profile 1 (profiler-profile 1 "profile-1" mem 1462.05330699 () ((("<no Monad frame>") . 48) (("report-smoke-allocate") . 24) (("profiler-stop") . 24) (("profiler-cpu-stop" "profiler-stop") . 24))))
+(glemax-profiler-profile 1 (profiler-profile 1 "profile-1" mem 3253.898135975 nil ((("<no Monad frame>") . 280) (("al") . 424) (("profiler-stop") . 72) (("profiler-cpu-stop" "profiler-stop") . 32))))

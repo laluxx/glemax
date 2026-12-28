@@ -11,7 +11,7 @@
  (minor-mode-symbol "vertico-grid-minibuffer-mode")
  (make-minor-mode-info "" vertico-grid-mode-map f f f))
 
-(define (vertico-grid--count)
+(define (vertico-grid--count -> Int)
   (let ([variable (module-variable (current-module) 'vertico-count)])
     (if variable (variable-ref variable) 10)))
 
@@ -36,6 +36,29 @@
       (set! column (+ column 1)))
     widths))
 
+(define (vertico-grid--render-candidate
+         candidates index column columns widths selected)
+  (let* ([candidate (vertico-grid--candidate candidates index)]
+         [insert-candidate
+          (module-ref (current-module) 'vertico--insert-candidate)])
+    (insert-candidate candidate index selected 'none)
+    (when (< column (- columns 1))
+      (let ([padding (- (list-ref widths column)
+                       (string-length candidate))])
+        (when (> padding 0)
+          (insert (make-string padding (Char 32))))))))
+
+(define (vertico-grid--render-row
+         candidates first total row count columns widths selected)
+  (let ([column 0])
+    (while (< column columns)
+      (let ([index (+ first row (* column count))])
+        (when (< index total)
+          (when (> column 0) (insert vertico-grid-separator))
+          (vertico-grid--render-candidate
+           candidates index column columns widths selected)))
+      (set! column (+ column 1)))))
+
 (define (vertico-grid--render state)
   "Render candidate STATE in column-major rows."
   (let* ([candidates (cadr state)]
@@ -51,24 +74,11 @@
          [widths (vertico-grid--column-widths
                   candidates first total count columns)]
          [row 0]
-         [insert-candidate
-          (module-ref (current-module) 'vertico--insert-candidate)]
          [max-rows (min-int count (- total first))])
     (while (< row max-rows)
       (when (> row 0) (insert "\n"))
-      (let ([column 0])
-        (while (< column columns)
-          (let ([index (+ first row (* column count))])
-            (when (< index total)
-              (when (> column 0) (insert vertico-grid-separator))
-              (let ([candidate (vertico-grid--candidate candidates index)])
-                (insert-candidate candidate index selected 'none)
-                (when (< column (- columns 1))
-                  (let ([padding (- (list-ref widths column)
-                                   (string-length candidate))])
-                    (when (> padding 0)
-                      (insert (make-string padding (Char 32)))))))))
-          (set! column (+ column 1))))
+      (vertico-grid--render-row
+       candidates first total row count columns widths selected)
       (set! row (+ row 1)))
     f))
 
@@ -83,8 +93,9 @@
     (setq vertico-grid-minibuffer-mode f)
     (disable-minor-mode 'vertico-grid-minibuffer-mode (current-buffer))))
 
-(define (vertico-grid-mode . arguments)
-  "Toggle Vertico's column-major grid display."
+(define vertico-grid-mode
+  (lambda (. arguments)
+    "Toggle Vertico's column-major grid display."
   (let* ([arg (if (nil? arguments) 'toggle (car arguments))]
          [enabled
           (cond
@@ -96,31 +107,29 @@
      (if enabled
          vertico-grid--render
          (module-ref (current-module) 'vertico--render)))
-    enabled))
+    enabled)))
 
-(define (vertico-grid-left . arguments)
+(define (vertico-grid-left columns)
   "Move selection left by one grid column."
-  (let ([count (vertico-grid--count)]
-        [columns (if (nil? arguments) 1 (car arguments))])
-    (minibuffer-previous-completion (* count columns))))
+  (let ([count (vertico-grid--count)])
+    (minibuffer-previous-completion (* count (if columns columns 1)))))
 
-(define (vertico-grid-right . arguments)
+(define (vertico-grid-right columns)
   "Move selection right by one grid column."
-  (let ([count (vertico-grid--count)]
-        [columns (if (nil? arguments) 1 (car arguments))])
-    (minibuffer-next-completion (* count columns))))
+  (let ([count (vertico-grid--count)])
+    (minibuffer-next-completion (* count (if columns columns 1)))))
 
-(define (vertico-grid-scroll-down . arguments)
+(define (vertico-grid-scroll-down pages)
   "Move selection backward by one grid page."
   (let ([page (* (vertico-grid--count) vertico-grid-columns)]
-        [pages (if (nil? arguments) 1 (car arguments))])
-    (minibuffer-previous-completion (* page pages))))
+        [page-count (if pages pages 1)])
+    (minibuffer-previous-completion (* page page-count))))
 
-(define (vertico-grid-scroll-up . arguments)
+(define (vertico-grid-scroll-up pages)
   "Move selection forward by one grid page."
   (let ([page (* (vertico-grid--count) vertico-grid-columns)]
-        [pages (if (nil? arguments) 1 (car arguments))])
-    (minibuffer-next-completion (* page pages))))
+        [page-count (if pages pages 1)])
+    (minibuffer-next-completion (* page page-count))))
 
 (define-key vertico-grid-mode-map "<left>" vertico-grid-left)
 (define-key vertico-grid-mode-map "<right>" vertico-grid-right)
@@ -133,6 +142,7 @@
  (list vertico-grid-left vertico-grid-right
        vertico-grid-scroll-down vertico-grid-scroll-up))
 (set-procedure-property! vertico-grid-mode 'interactive-spec "")
+(set-procedure-property! vertico-grid-mode 'interactive-arguments-as-list t)
 
 (add-hook 'minibuffer-setup-hook vertico-grid--setup)
 (add-hook 'minibuffer-exit-hook vertico-grid--teardown)

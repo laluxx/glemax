@@ -66,6 +66,12 @@ void enable_theme(const char *name);
 /* void disable_theme(const char *name); */
 bool disable_theme(const char *name);
 void disable_all_themes(void);
+/* Owned path of the file defining the theme NAME, or NULL. */
+char *theme_file(const char *name);
+/* Owned documentation string in a theme's file, or NULL. */
+char *theme_file_description(const char *path);
+/* Put the enabled themes' settings for the face NAME on top of it. */
+void apply_themes_to_face(const char *name);
 
 static inline bool color_equals(Color a, Color b) {
     return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;

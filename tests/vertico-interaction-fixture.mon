@@ -68,7 +68,11 @@
    "next selects the following candidate")
   (vertico-next)
   (vertico-interaction--require
-   (vertico-interaction--selected-p "vertico-cycle")
+   (vertico-interaction--selected-p "vertico-count-format")
+   "next selects the last candidate")
+  (vertico-next)
+  (vertico-interaction--require
+   (vertico-interaction--selected-p "vertico-count-format")
    "next clamps at the last candidate")
   (setq vertico-cycle t)
   (vertico-first)
@@ -78,7 +82,7 @@
    "first selects the boundary without changing cycle configuration")
   (vertico-last)
   (vertico-interaction--require
-   (and (vertico-interaction--selected-p "vertico-cycle")
+   (and (vertico-interaction--selected-p "vertico-count-format")
         vertico-cycle)
    "last selects the boundary without changing cycle configuration")
   (vertico-next)

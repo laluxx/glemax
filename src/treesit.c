@@ -231,7 +231,9 @@ void treesit_parser_delete(TreeSitterState *s) {
     ts_query_delete(s->delimiter_query);
   if (s->delimiter_cursor)
     ts_query_cursor_delete(s->delimiter_cursor);
-  free(s->delimiter_faces);
+  free(s->delimiters);
+  free(s->delimiter_stack);
+  free(s->changed_ranges);
   free(s->language_name);
   free(s);
 }
@@ -262,7 +264,7 @@ void treesit_parser_set_language(TreeSitterState *s, const char *lang_name) {
     ts_query_cursor_delete(s->delimiter_cursor);
   s->delimiter_cursor = ts_query_cursor_new();
   s->delimiter_query = create_delimiter_query(lang);
-  s->delimiter_face_count = 0;
+  treesit_forget_delimiters(s, 0);
   s->needs_reparse = true;
   s->point_cache.valid = false;
 }
@@ -439,6 +441,25 @@ size_t treesit_byte_to_char(Buffer *buf, size_t byte_offset) {
 
 /// Parsing
 
+/* Compare the new tree of STATE with the one from before the pending edits. */
+static void note_changed_ranges(TreeSitterState *state) {
+  free(state->changed_ranges);
+  state->changed_ranges = NULL;
+  state->changed_range_count = 0;
+  if (!state->pending_highlight || !state->pending_old_tree) {
+    treesit_forget_delimiters(state, 0);
+    return;
+  }
+  TRACE_SCOPE(TRACE_TREESIT_CHANGED_RANGES);
+  state->changed_ranges = ts_tree_get_changed_ranges(
+      state->pending_old_tree, state->tree, &state->changed_range_count);
+  size_t start = state->pending_edit_start;
+  for (uint32_t i = 0; i < state->changed_range_count; i++)
+    if (state->changed_ranges[i].start_byte < start)
+      start = state->changed_ranges[i].start_byte;
+  treesit_forget_delimiters(state, start);
+}
+
 bool treesit_parse_buffer(Buffer *buf) {
   TRACE_SCOPE(TRACE_TREESIT_PARSE);
   if (!buf || !buf->ts_state)
@@ -463,198 +484,8 @@ bool treesit_parse_buffer(Buffer *buf) {
   }
   s->tree = new_tree;
   s->needs_reparse = false;
-  if (buf->rainbow_delimiters_enabled)
-    treesit_update_delimiter_faces(buf);
+  note_changed_ranges(s);
   return true;
-}
-
-static bool delimiter_face_reserve(TreeSitterState *state, size_t need) {
-  if (need <= state->delimiter_face_capacity)
-    return true;
-  size_t capacity =
-      state->delimiter_face_capacity ? state->delimiter_face_capacity * 2 : 64;
-  while (capacity < need)
-    capacity *= 2;
-  TSDelimiterFace *grown =
-      realloc(state->delimiter_faces, capacity * sizeof *grown);
-  if (!grown)
-    return false;
-  state->delimiter_faces = grown;
-  state->delimiter_face_capacity = capacity;
-  return true;
-}
-
-static bool delimiter_open(uint32_t ch) {
-  return ch == '(' || ch == '[' || ch == '{';
-}
-
-static uint32_t delimiter_close_for(uint32_t ch) {
-  switch (ch) {
-  case '(':
-    return ')';
-  case '[':
-    return ']';
-  case '{':
-    return '}';
-  default:
-    return 0;
-  }
-}
-
-static int delimiter_rainbow_face(size_t depth) {
-  static const int depth_faces[] = {
-      FACE_RAINBOW_DELIMITERS_DEPTH_1, FACE_RAINBOW_DELIMITERS_DEPTH_2,
-      FACE_RAINBOW_DELIMITERS_DEPTH_3, FACE_RAINBOW_DELIMITERS_DEPTH_4,
-      FACE_RAINBOW_DELIMITERS_DEPTH_5, FACE_RAINBOW_DELIMITERS_DEPTH_6,
-      FACE_RAINBOW_DELIMITERS_DEPTH_7, FACE_RAINBOW_DELIMITERS_DEPTH_8,
-      FACE_RAINBOW_DELIMITERS_DEPTH_9,
-  };
-  return depth ? depth_faces[(depth - 1) %
-                             (sizeof depth_faces / sizeof *depth_faces)]
-               : FACE_RAINBOW_DELIMITERS_UNMATCHED;
-}
-
-void treesit_update_delimiter_faces(Buffer *buf) {
-  TRACE_SCOPE(TRACE_TREESIT_DELIMITER);
-  if (!buf || !buf->ts_state)
-    return;
-  TreeSitterState *state = buf->ts_state;
-  state->delimiter_face_count = 0;
-  if (!buf->rainbow_delimiters_enabled || !state->tree ||
-      !state->delimiter_query || !state->delimiter_cursor)
-    return;
-
-  uint32_t expected_inline[128];
-  uint32_t *expected = expected_inline;
-  size_t expected_capacity = sizeof expected_inline / sizeof *expected_inline;
-  size_t depth = 0;
-  rope_iter_t text;
-  rope_iter_init(&text, buf->rope, 0);
-  TSNode root = ts_tree_root_node(state->tree);
-  ts_query_cursor_set_byte_range(state->delimiter_cursor, 0,
-                                 (uint32_t)rope_byte_length(buf->rope));
-  ts_query_cursor_exec(state->delimiter_cursor, state->delimiter_query, root);
-
-  size_t last_capture_byte = SIZE_MAX;
-  size_t last_capture_char = 0;
-  uint32_t last_capture_char_value = 0;
-  TSQueryMatch match;
-  uint32_t capture_index;
-  while (ts_query_cursor_next_capture(state->delimiter_cursor, &match,
-                                      &capture_index)) {
-    if (capture_index >= match.capture_count)
-      continue;
-    TSQueryCapture capture = match.captures[capture_index];
-    uint32_t name_length = 0;
-    const char *name = ts_query_capture_name_for_id(
-        state->delimiter_query, capture.index, &name_length);
-    size_t capture_byte = ts_node_start_byte(capture.node);
-    size_t char_pos;
-    uint32_t ch;
-    if (capture_byte == last_capture_byte) {
-      char_pos = last_capture_char;
-      ch = last_capture_char_value;
-    } else if (capture_byte >= text.byte_pos) {
-      while (text.byte_pos < capture_byte) {
-        uint32_t skipped;
-        if (!rope_iter_next_char(&text, &skipped))
-          break;
-      }
-      char_pos = text.char_pos;
-      if (text.byte_pos == capture_byte && rope_iter_next_char(&text, &ch)) {
-        last_capture_byte = capture_byte;
-        last_capture_char = char_pos;
-        last_capture_char_value = ch;
-      } else {
-        char_pos = treesit_byte_to_char(buf, capture_byte);
-        ch = char_pos < rope_char_length(buf->rope)
-                 ? rope_char_at(buf->rope, char_pos)
-                 : 0;
-      }
-    } else {
-      char_pos = treesit_byte_to_char(buf, capture_byte);
-      ch = char_pos < rope_char_length(buf->rope)
-               ? rope_char_at(buf->rope, char_pos)
-               : 0;
-    }
-    bool is_open = name_length == 4 && memcmp(name, "open", 4) == 0;
-    if ((!is_open && (name_length != 5 || memcmp(name, "close", 5) != 0)) ||
-        (!delimiter_open(ch) && ch != ')' && ch != ']' && ch != '}'))
-      continue;
-
-    size_t face_depth;
-    if (is_open) {
-      face_depth = depth + 1;
-      if (depth == expected_capacity) {
-        size_t capacity = expected_capacity * 2;
-        uint32_t *grown = malloc(capacity * sizeof *grown);
-        if (!grown) {
-          if (expected != expected_inline)
-            free(expected);
-          rope_iter_destroy(&text);
-          state->delimiter_face_count = 0;
-          return;
-        }
-        memcpy(grown, expected, depth * sizeof *grown);
-        if (expected != expected_inline)
-          free(expected);
-        expected = grown;
-        expected_capacity = capacity;
-      }
-      expected[depth++] = delimiter_close_for(ch);
-    } else if (depth && expected[depth - 1] == ch) {
-      face_depth = depth;
-      depth--;
-    } else {
-      face_depth = 0;
-    }
-    if (!delimiter_face_reserve(state, state->delimiter_face_count + 1)) {
-      if (expected != expected_inline)
-        free(expected);
-      rope_iter_destroy(&text);
-      state->delimiter_face_count = 0;
-      return;
-    }
-    state->delimiter_faces[state->delimiter_face_count++] =
-        (TSDelimiterFace){char_pos, delimiter_rainbow_face(face_depth)};
-  }
-  if (expected != expected_inline)
-    free(expected);
-  rope_iter_destroy(&text);
-}
-
-int treesit_delimiter_face_at(Buffer *buf, size_t char_pos) {
-  if (!buf || !buf->rainbow_delimiters_enabled || !buf->ts_state)
-    return -1;
-  TreeSitterState *state = buf->ts_state;
-  size_t lo = 0, hi = state->delimiter_face_count;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2;
-    if (state->delimiter_faces[mid].char_pos < char_pos)
-      lo = mid + 1;
-    else
-      hi = mid;
-  }
-  return lo < state->delimiter_face_count &&
-                 state->delimiter_faces[lo].char_pos == char_pos
-             ? state->delimiter_faces[lo].face_id
-             : -1;
-}
-
-size_t treesit_next_delimiter_face(Buffer *buf, size_t char_pos) {
-  if (!buf || !buf->rainbow_delimiters_enabled || !buf->ts_state)
-    return SIZE_MAX;
-  TreeSitterState *state = buf->ts_state;
-  size_t lo = 0, hi = state->delimiter_face_count;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2;
-    if (state->delimiter_faces[mid].char_pos < char_pos)
-      lo = mid + 1;
-    else
-      hi = mid;
-  }
-  return lo < state->delimiter_face_count ? state->delimiter_faces[lo].char_pos
-                                          : SIZE_MAX;
 }
 
 bool treesit_edit_should_drop_tree(Buffer *buf, size_t start_byte,
@@ -745,6 +576,8 @@ void treesit_update_tree(Buffer *buf, size_t start_byte, size_t old_end_byte,
   buf->ts_state->last_edit_new_end = buf->ts_state->pending_edit_end;
 }
 
+static void apply_highlights_after_edit(Buffer *buf, bool after_edit);
+
 void treesit_reparse_if_needed(Buffer *buf) {
   if (!buf || !buf->ts_state || buf->ts_state->defer_reparse ||
       !buf->ts_state->needs_reparse)
@@ -758,7 +591,7 @@ void treesit_reparse_if_needed(Buffer *buf) {
   TSTree *old_tree = state->pending_old_tree;
   state->pending_old_tree = NULL;
   state->pending_highlight = false;
-  treesit_apply_highlights_after_edit(buf, old_tree);
+  apply_highlights_after_edit(buf, old_tree != NULL);
   if (old_tree)
     ts_tree_delete(old_tree);
 }
@@ -1260,23 +1093,18 @@ void treesit_apply_highlights(Buffer *buf) {
 // MAX_EXPAND is 512 bytes (down from 4096) — enough to cover any single
 // statement/expression while keeping per-keypress work small.
 //
-void treesit_apply_highlights_after_edit(Buffer *buf, TSTree *old_tree) {
+static void apply_highlights_after_edit(Buffer *buf, bool after_edit) {
   TRACE_SCOPE(TRACE_TREESIT_HIGHLIGHT);
   if (!buf || !buf->ts_state || !buf->ts_state->tree ||
       !buf->ts_state->hl_query)
     return;
-  if (!old_tree) {
+  if (!after_edit) {
     treesit_apply_highlights(buf);
     return;
   }
 
-  uint32_t n_ranges;
-  TSRange *changed;
-  {
-    TRACE_SCOPE(TRACE_TREESIT_CHANGED_RANGES);
-    changed =
-        ts_tree_get_changed_ranges(old_tree, buf->ts_state->tree, &n_ranges);
-  }
+  uint32_t n_ranges = buf->ts_state->changed_range_count;
+  const TSRange *changed = buf->ts_state->changed_ranges;
 
   TSNode root = ts_tree_root_node(buf->ts_state->tree);
   uint32_t root_start = ts_node_start_byte(root);
@@ -1393,7 +1221,6 @@ void treesit_apply_highlights_after_edit(Buffer *buf, TSTree *old_tree) {
     }
     free(ranges);
   }
-  free(changed);
 }
 
 // ─── Viewport highlight
@@ -1600,10 +1427,7 @@ static Lisp lisp_treesit_set_rainbow_delimiters(Lisp enabled) {
   if (!current_buffer)
     return LISP_NIL;
   current_buffer->rainbow_delimiters_enabled = lisp_is_true(enabled);
-  if (current_buffer->ts_state) {
-    treesit_reparse_if_needed(current_buffer);
-    treesit_update_delimiter_faces(current_buffer);
-  }
+  treesit_reparse_if_needed(current_buffer);
   return current_buffer->rainbow_delimiters_enabled ? LISP_T : LISP_NIL;
 }
 

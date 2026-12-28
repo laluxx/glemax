@@ -54,8 +54,15 @@ void lisp_init(void);
 void lisp_set_no_init_file(bool no_init_file);
 void lisp_shutdown(void);
 void lisp_core_boot(bool batch);
+/* Make the next boot log its evaluations for `--dump-image'. */
+void lisp_core_record_image(void);
+bool lisp_core_recording_image(void);
 void lisp_core_shutdown(void);
 bool lisp_core_is_booted(void);
+/* True when startup is using the native-only fallback without Monad core or
+ * shipped Monad libraries. Set GLEMAX_DISABLE_MONAD_CORE=1 to opt out. */
+bool lisp_monad_core_disabled(void);
+void lisp_set_monad_core_disabled(bool disabled);
 void lisp_init_bindings(void);
 void lisp_install_default_keybindings(void);
 
@@ -207,6 +214,10 @@ double lisp_to_double(Lisp value);
 char *lisp_to_locale_string(Lisp value); /* caller frees */
 char *lisp_to_utf8_string(Lisp value);   /* caller frees */
 Lisp lisp_substring(Lisp value, Lisp start, Lisp end);
+/* How many characters BYTES bytes of TEXT hold, and where one of them is. */
+size_t lisp_string_characters(const char *text, size_t bytes);
+size_t lisp_string_byte_offset(const char *text, size_t bytes,
+                               size_t character);
 
 /* ── Reference management for long-lived C slots ───────────────────────── */
 
@@ -222,6 +233,8 @@ void lisp_drop(Lisp *v);           /* release, clear the caller's slot */
  * misc-error, out-of-range, system-error, void-function, file-missing,
  * end-of-file.  Takes ownership of `data` (usually a list). */
 void lisp_throw(const char *key, Lisp data);
+/* The same with a message, which is owned by the error from now on. */
+void lisp_throw_with_message(const char *key, Lisp data, char *message);
 
 /* Formatted misc-error throw; never returns. */
 void lisp_errorf(const char *subr, const char *fmt, ...);
@@ -424,8 +437,11 @@ Lisp lisp_cached_symbol(Lisp *slot, const char *name);
 /* ── Misc editor helpers that used to live here ────────────────────────── */
 
 int clip_to_bounds(int lower, int num, int upper);
-void preload_themes(void); /* lazy theme directory load */
-extern bool glemax_themes_preloaded;
+/* Set BUFFER's `vc-mode' from the state of its file. */
+void update_vc_mode(Buffer *buffer);
+Lisp lisp_load_path(void); /* borrowed list of directories */
+/* How many `load' calls have reported a file they could not finish. */
+size_t lisp_failed_load_count(void);
 
 void eval_last_sexp(void);
 void eval_region(void);

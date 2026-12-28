@@ -79,26 +79,25 @@
   (setq which-key--source-buffer f)
   f)
 
-(define which-key-show-prefix
-  (lambda (prefix)
-    "Display the current key prefix in the popup buffer."
-    (interactive "sPrefix: ")
-    (let ([old-buffer (current-buffer)])
-      (unless which-key--window
-        (setq which-key--source-buffer
-              (window-buffer (selected-window))))
-      (setq which-key--buffer
-            (which-key-render-prefix prefix which-key-separator))
-      ;; The native renderer owns popup text and binding metadata.  Keep the
-      ;; editor's selected buffer stable while annotating the ephemeral view.
-      (set-buffer which-key--buffer)
-      (setq truncate-lines t)
-      (setq which-key--window
-            (which-key--display-below-selected which-key--buffer))
-      (when which-key--window
-        (fit-window-to-buffer which-key--window))
-      (set-buffer old-buffer)
-      which-key--buffer)))
+(define (which-key-show-prefix prefix)
+  "Display the current key prefix in the popup buffer."
+  (interactive "sPrefix: ")
+  (let ([old-buffer (current-buffer)])
+    (unless which-key--window
+      (setq which-key--source-buffer
+            (window-buffer (selected-window))))
+    (setq which-key--buffer
+          (which-key-render-prefix prefix which-key-separator))
+    ;; The native renderer owns popup text and binding metadata.  Keep the
+    ;; editor's selected buffer stable while annotating the ephemeral view.
+    (set-buffer which-key--buffer)
+    (setq truncate-lines t)
+    (setq which-key--window
+          (which-key--display-below-selected which-key--buffer))
+    (when which-key--window
+      (fit-window-to-buffer which-key--window))
+    (set-buffer old-buffer)
+    which-key--buffer))
 
 (define (which-key--update)
   "Refresh the popup for the prefix currently held by the key dispatcher."
@@ -109,30 +108,31 @@
           (which-key-show-prefix (car prefix-state)))))
   f)
 
-(define (which-key-mode . mode-argument)
-  "Toggle the which-key keybinding helper.
+(define which-key-mode
+  (lambda (. mode-argument)
+    "Toggle the which-key keybinding helper.
 With MODE-ARG, enable for a positive value and disable otherwise."
-  (let* ([arg (if (or (nil? mode-argument)
-                      (nil? (car mode-argument)))
-                  'toggle
-                  (car mode-argument))]
-         [enabled (if (eq? arg 'toggle)
-                      (not which-key--enabled)
-                      (if (Number? arg) (> arg 0) arg))])
-    (setq which-key--enabled enabled)
-    (if (not which-key--enabled)
-        (begin
-          (when which-key--timer-handle
-            (cancel-timer which-key--timer-handle))
-          (setq which-key--timer-handle f)
-          (setq which-key--timer f)
-          (which-key--hide-popup))
-      (unless which-key--timer-handle
-        (setq which-key--timer-handle
-              (run-with-idle-timer which-key-idle-delay t
-                                   which-key--update))
-        (setq which-key--timer which-key--timer-handle)))
-    which-key--enabled))
+    (let* ([arg (if (or (nil? mode-argument)
+                        (nil? (car mode-argument)))
+                    'toggle
+                    (car mode-argument))]
+           [enabled (if (eq? arg 'toggle)
+                        (not which-key--enabled)
+                        (if (Number? arg) (> arg 0) arg))])
+      (setq which-key--enabled enabled)
+      (if (not which-key--enabled)
+          (begin
+            (when which-key--timer-handle
+              (cancel-timer which-key--timer-handle))
+            (setq which-key--timer-handle f)
+            (setq which-key--timer f)
+            (which-key--hide-popup))
+        (unless which-key--timer-handle
+          (setq which-key--timer-handle
+                (run-with-idle-timer which-key-idle-delay t
+                                     which-key--update))
+          (setq which-key--timer which-key--timer-handle)))
+      which-key--enabled)))
 (set-procedure-property! which-key-mode 'interactive-spec "")
 (set-procedure-property! which-key-mode 'interactive-arguments-as-list t)
 

@@ -46,6 +46,7 @@ deftheme 'kaolin-galaxy
     (which-key-note-face               ((t (:foreground "#615b75" :slant italic))))
     (help-key-binding                  ((t (:foreground "#41b0f3" :weight black))))
     (completions-highlight             ((t (:inherit highlight))))
+    (vertico-current                   ((t (:background "#2a2931" :weight bold :extend t))))
     (completions-annotations           ((t (:foreground "#709688"))))
     (completions-common-part           ((t (:foreground "#cea2ca"))))
     (completions-first-difference      ((t (:inherit bold))))

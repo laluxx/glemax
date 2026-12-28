@@ -8,6 +8,12 @@
   "Function annotation fixture documentation."
   1)
 
+;; The columns follow the widest candidate, so find them instead of counting.
+(define (marginalia-ui-next-column text position)
+  (while (string=? (substring text position (+ position 1)) " ")
+    (setq position (+ position 1)))
+  position)
+
 (define (marginalia-ui-test-audit)
   (unless marginalia-ui-prefix-inserted
     (setq marginalia-ui-prefix-inserted t)
@@ -26,9 +32,12 @@
         (set! scan (+ scan 1))))
     (if (< candidate-position 0)
         f
-      (let* ((type-position (+ candidate-position 40))
-             (value-position (+ type-position 9))
-             (documentation-position (+ type-position 54)))
+      (let* ((type-position (marginalia-ui-next-column
+                             text (+ candidate-position needle-length)))
+             (value-position (marginalia-ui-next-column
+                              text (+ type-position 1)))
+             (documentation-position (marginalia-ui-next-column
+                                      text (+ value-position 3))))
         (unless (= (get-text-property type-position 'face)
                    (face-id-from-name "marginalia-type"))
           (error "Marginalia type face is missing from the rendered row"))
@@ -43,49 +52,42 @@
           (close-output-port output))
         t))))
 
+;; The position of NEEDLE in TEXT, or -1.
+(define (marginalia-ui-find text needle)
+  (let* ((length (string-length needle))
+         (last (- (string-length text) length))
+         (scan 0))
+    (while (and (<= scan last)
+                (not (string=? (substring text scan (+ scan length)) needle)))
+      (setq scan (+ scan 1)))
+    (if (<= scan last) scan -1)))
+
+;; Run in the minibuffer of C-h f, where Vertico lists the candidates.
 (define (marginalia-ui-function-audit)
   (interactive)
-  (let* ((completions-buffer (get-buffer "*Completions*"))
-         (saved-buffer (current-buffer)))
-    (when (nil? completions-buffer)
-      (error "C-h f did not create *Completions*"))
-    (set-buffer completions-buffer)
-    (let* ((text (buffer-substring 0 (buffer-size)))
-           (needle "marginalia-ui-typed-function")
-           (needle-length (string-length needle))
-           (text-length (string-length text))
-           (candidate-position -1)
-           (scan 0))
-      (while (and (< candidate-position 0)
-                  (<= (+ scan needle-length) text-length))
-        (if (string=? (substring text scan (+ scan needle-length)) needle)
-            (set! candidate-position scan)
-          (set! scan (+ scan 1))))
-      (when (< candidate-position 0)
-        (error "C-h f is missing the typed function fixture"))
-      (when (string-contains text "marginalia-ui-variable-leak")
-        (error "C-h f completion included a variable"))
-      (unless (string-contains text "String -> Int")
-        (error "C-h f completion omitted the inferred arrow type"))
-      (let* ((type-position (+ candidate-position needle-length 1))
-             (documentation-position (+ type-position 58)))
-        (unless (= (get-text-property type-position 'face)
-                   (face-id-from-name "marginalia-type"))
-          (error "C-h f type arrow is missing the Marginalia type face"))
-        (unless (string=? (substring text documentation-position
-                                     (+ documentation-position
-                                        (string-length
-                                         "Function annotation fixture documentation.")))
-                          "Function annotation fixture documentation.")
-          (error "C-h f row is missing its function documentation"))
-        (unless (= (get-text-property documentation-position 'face)
-                   (face-id-from-name "marginalia-documentation"))
-          (error "C-h f documentation is missing the Marginalia face")))
-      (let ((output (open-output-file "build/test/marginalia-ui-functions-pass")))
-        (display "ok: C-h f shows typed functions only with Marginalia faces\n"
-                 output)
-        (close-output-port output))
-      (set-buffer saved-buffer))))
+  (minibuffer-vertico-render)
+  (let* ((text (buffer-substring 0 (buffer-size)))
+         (type-position (marginalia-ui-find text "String -> Int"))
+         (documentation-position
+          (marginalia-ui-find text "Function annotation fixture documentation.")))
+    (when (< (marginalia-ui-find text "marginalia-ui-typed-function") 0)
+      (error "C-h f is missing the typed function fixture"))
+    (when (string-contains text "marginalia-ui-variable-leak")
+      (error "C-h f completion included a variable"))
+    (when (< type-position 0)
+      (error "C-h f completion omitted the inferred arrow type"))
+    (unless (= (get-text-property type-position 'face)
+               (face-id-from-name "marginalia-type"))
+      (error "C-h f type arrow is missing the Marginalia type face"))
+    (when (< documentation-position 0)
+      (error "C-h f row is missing its function documentation"))
+    (unless (= (get-text-property documentation-position 'face)
+               (face-id-from-name "marginalia-documentation"))
+      (error "C-h f documentation is missing the Marginalia face"))
+    (let ((output (open-output-file "build/test/marginalia-ui-functions-pass")))
+      (display "ok: C-h f shows typed functions only with Marginalia faces\n"
+               output)
+      (close-output-port output))))
 
 (keymap-global-set "C-c u" marginalia-ui-test-audit)
 (keymap-global-set "C-c w" marginalia-ui-function-audit)

@@ -37,17 +37,41 @@ const char *glemax_monad_image_diagnostic_output(const GlemaxMonadImage *image);
 bool glemax_monad_image_publish_i64_query(GlemaxMonadImage *image,
                                           const char *name,
                                           int64_t (*query)(void));
+bool glemax_monad_image_publish_f64_query(GlemaxMonadImage *image,
+                                          const char *name,
+                                          double (*query)(void));
 void glemax_monad_image_reset_primitive_call_count(GlemaxMonadImage *image);
 uint64_t glemax_monad_image_primitive_call_count(const GlemaxMonadImage *image);
 
 /* One persistent Monad image owns the evaluator state for the editor
  * session. Definitions made by one evaluation are visible to the next one,
  * just as definitions in an Emacs Lisp image survive successive evals. */
-GlemaxMonadImage *glemax_monad_image_open(void);
+typedef enum GlemaxMonadImageMode {
+  GLEMAX_MONAD_IMAGE_USE,      /* start from the baked image when it is current */
+  GLEMAX_MONAD_IMAGE_COMPILE,  /* ignore any baked image */
+  GLEMAX_MONAD_IMAGE_RECORD,   /* compile, and log everything for baking */
+} GlemaxMonadImageMode;
+
+/* Default location of the baked image: beside the executable. */
+bool glemax_monad_image_default_path(char *path, size_t capacity);
+/* PATH may be NULL for the default location. */
+GlemaxMonadImage *glemax_monad_image_open(GlemaxMonadImageMode mode,
+                                          const char *path);
+/* Bake everything evaluated since a RECORD open into PATH. */
+bool glemax_monad_image_write(GlemaxMonadImage *image, const char *path);
+/* True while the baked image serves evaluation without a compiler. */
+/* Startup is over: what is evaluated from here on is not in the baked image. */
+void glemax_monad_image_started(GlemaxMonadImage *image);
+bool glemax_monad_image_is_native(const GlemaxMonadImage *image);
+/* Start the compiler now, ahead of an evaluation that will need it. */
+void glemax_monad_image_prepare_compiler(GlemaxMonadImage *image);
 void glemax_monad_image_close(GlemaxMonadImage *image);
 bool glemax_monad_image_eval(GlemaxMonadImage *image, const char *source);
 bool glemax_monad_image_eval_quiet(GlemaxMonadImage *image, const char *source);
 const char *glemax_monad_image_last_diagnostic(const GlemaxMonadImage *image);
+/* Whether two procedure values were made for the same Monad function. */
+struct monad_value;
+bool monad_image_same_procedure(struct monad_value *a, struct monad_value *b);
 bool glemax_monad_image_load_file(GlemaxMonadImage *image, const char *path);
 bool glemax_monad_image_binding_value(GlemaxMonadImage *image, const char *name,
                                       Lisp *value);
@@ -61,6 +85,22 @@ Lisp glemax_monad_image_rehome_value(GlemaxMonadImage *image, Lisp value);
 bool glemax_monad_image_binding_scalar(GlemaxMonadImage *image,
                                        const char *name, const void **address,
                                        size_t *size, int *kind);
+/* An address that changes whenever the variable NAME is assigned; NULL when
+ * the image has no such variable. */
+const void *glemax_monad_image_binding_identity(GlemaxMonadImage *image,
+                                                const char *name);
+/* Make NAME, a variable that holds values, refer again to one that
+ * `glemax_monad_image_binding_identity' returned after an assignment by
+ * `glemax_monad_image_binding_set'. */
+bool glemax_monad_image_binding_restore(GlemaxMonadImage *image,
+                                        const char *name,
+                                        const void *identity);
+/* Read the cell at ADDRESS, of the kind that
+ * `glemax_monad_image_binding_scalar' reports.  NUMBER is unset unless the
+ * value is one. */
+bool glemax_monad_image_cell_number(const void *address, size_t size, int kind,
+                                    double *number);
+bool glemax_monad_image_cell_true(const void *address, size_t size, int kind);
 bool glemax_monad_image_binding_exists(GlemaxMonadImage *image,
                                        const char *name);
 /* Indexed probe for hot paths.  Unlike binding_exists(), this does not

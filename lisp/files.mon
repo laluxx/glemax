@@ -42,10 +42,8 @@ This checks the file name against `auto-mode-alist'."
                  [mode (cdr entry)])
             (if (not (nil? (string-match pattern filename)))
                 (let ([mode-function (module-ref (current-module) mode)])
-                  (mode-function)
+                  (funcall mode-function)
                   t)
                 (loop (cdr alist))))]))]) (loop auto-mode-alist)))))
 
-(define find-file-hook '())
-
-(setq find-file-hook (cons set-auto-mode find-file-hook))
+(add-hook 'find-file-hook (lambda () (set-auto-mode)))

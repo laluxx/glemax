@@ -1,3 +1,10 @@
+:TEST-ID glemax.editor.blink-cursor-mode
+:TEST-CONTEXT blink-cursor-mode global minor-mode behavior
+:TEST-PURPOSE Verify interactive toggle and numeric enable/disable semantics.
+:TEST-ATOM Blink cursor mode state follows command arguments and interactive toggles.
+:TEST-EXPECT Zero and negative arguments disable; positive arguments enable; no-argument calls toggle.
+:TEST-TIER regression
+
 (primitive-load "init.mon")
 
 (unless (commandp blink-cursor-mode)
@@ -8,6 +15,9 @@
 (blink-cursor-mode 0)
 (when blink-cursor-mode--enabled
   (error "numeric zero did not disable Blink Cursor mode"))
+(blink-cursor-mode -1)
+(when blink-cursor-mode--enabled
+  (error "negative numeric argument did not disable Blink Cursor mode"))
 (blink-cursor-mode 1)
 (unless blink-cursor-mode--enabled
   (error "positive numeric argument did not enable Blink Cursor mode"))

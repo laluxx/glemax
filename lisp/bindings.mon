@@ -1,0 +1,300 @@
+;; The standard mode line, after Emacs's bindings.el.
+;;
+;; Strings carry no text properties here, so where Emacs uses `propertize' the
+;; constructs say (:propertize STRING PROPERTY VALUE...).  A `local-map' is an
+;; alist from mouse buttons to commands, which run in the window clicked.
+
+(defface 'mode-line-highlight '((t (:inherit highlight)))
+  "Basic mode line face for highlighting.")
+(defface 'mode-line-emphasis '((t (:weight bold)))
+  "Face used to emphasize certain mode line features.")
+(defface 'mode-line-buffer-id '((t (:weight bold)))
+  "Face used for buffer identification parts of the mode line.")
+
+(define (propertize string . properties)
+  "Return a mode-line construct showing STRING with PROPERTIES."
+  (cons ':propertize (cons string properties)))
+
+(define (make-mode-line-mouse-map mouse function)
+  "Return a map running the command FUNCTION for the button MOUSE."
+  (list (cons mouse function)))
+
+(define (propertized-buffer-identification fmt)
+  "Return a construct for `mode-line-buffer-identification' showing FMT."
+  (list (propertize fmt
+                    'face 'mode-line-buffer-id
+                    'help-echo
+                    "Buffer name\nmouse-1: Previous buffer\nmouse-3: Next buffer"
+                    'mouse-face 'mode-line-highlight
+                    'local-map '((mouse-1 . previous-buffer)
+                                 (mouse-3 . next-buffer)))))
+
+(define mode-line-front-space " "
+  "Mode line construct to put at the front of the mode line.")
+
+(define mode-line-mule-info
+  '("" (:propertize "%z"
+                    help-echo "Buffer coding system: utf-8-unix"
+                    mouse-face mode-line-highlight)
+       (:propertize ":"
+                    help-echo "End-of-line style: Unix-style LF"
+                    mouse-face mode-line-highlight))
+  "Mode line construct to report the coding system.")
+(make-variable-buffer-local 'mode-line-mule-info)
+
+(define mode-line-client nil
+  "Mode line construct for identifying client frames.")
+
+(define mode-line-modified
+  '((:propertize "%1*"
+                 help-echo mode-line-read-only-help-echo
+                 local-map ((mouse-1 . read-only-mode))
+                 mouse-face mode-line-highlight)
+    (:propertize "%1+"
+                 help-echo mode-line-modified-help-echo
+                 local-map ((mouse-1 . mode-line-toggle-modified))
+                 mouse-face mode-line-highlight))
+  "Mode line construct for displaying whether current buffer is modified.")
+(make-variable-buffer-local 'mode-line-modified)
+
+(define mode-line-remote
+  '((:propertize "%1@"
+                 mouse-face mode-line-highlight
+                 help-echo mode-line-remote-help-echo))
+  "Mode line construct to indicate a remote buffer.")
+(make-variable-buffer-local 'mode-line-remote)
+
+(define mode-line-window-dedicated nil
+  "Mode line construct to describe a dedicated window.")
+
+(define mode-line-show-frame-number t
+  "When non-nil, show a frame number when multiple frames are open.")
+
+(define (mode-line-frame-control)
+  "Compute mode line construct for frame identification."
+  (if (and mode-line-show-frame-number (> (length (frame-list)) 1))
+      " %F  "
+      "  "))
+
+(define mode-line-frame-identification '(:eval (mode-line-frame-control))
+  "Mode line construct to describe the current frame.")
+
+(define mode-line-buffer-identification
+  (propertized-buffer-identification "%12b")
+  "Mode line construct for identifying the buffer being displayed.")
+(make-variable-buffer-local 'mode-line-buffer-identification)
+
+(define mode-line-process nil
+  "Mode line construct for displaying info on process status.")
+(make-variable-buffer-local 'mode-line-process)
+
+;;; Position
+
+(define mode-line-percent-position '(-3 "%p")
+  "Specification of \"percentage offset\" of window through buffer.
+The useful values are nil, (-3 \"%o\"), (-3 \"%p\"), (-3 \"%P\") and (6 \"%q\").")
+(define mode-line-position-line-format '(" L%l")
+  "Format used to display line numbers in the mode line.")
+(define mode-line-position-column-format '(" C%c")
+  "Format used to display column numbers in the mode line.
+%c is replaced by the zero-based column number, and %C by the one-based one.")
+(define mode-line-position-column-line-format '(" (%l,%c)")
+  "Format used to display combined line/column numbers in the mode line.")
+
+(define line-number-mode--enabled t)
+(define column-number-mode--enabled f)
+(define size-indication-mode--enabled f)
+
+(define (mode-line--toggled arg enabled)
+  "Return the state a minor mode command called with ARG should set."
+  (cond
+   ((or (nil? arg) (eq? arg 'toggle)) (not enabled))
+   ((Number? arg) (> arg 0))
+   (else t)))
+
+(define (line-number-mode . arg)
+  "Toggle line number display in the mode line (Line Number mode)."
+  (interactive "")
+  (setq line-number-mode--enabled
+        (mode-line--toggled (if (nil? arg) nil (car arg))
+                            line-number-mode--enabled))
+  (force-mode-line-update)
+  line-number-mode--enabled)
+
+(define (column-number-mode . arg)
+  "Toggle column number display in the mode line (Column Number mode)."
+  (interactive "")
+  (setq column-number-mode--enabled
+        (mode-line--toggled (if (nil? arg) nil (car arg))
+                            column-number-mode--enabled))
+  (force-mode-line-update)
+  column-number-mode--enabled)
+
+(define (size-indication-mode . arg)
+  "Toggle buffer size display in the mode line (Size Indication mode)."
+  (interactive "")
+  (setq size-indication-mode--enabled
+        (mode-line--toggled (if (nil? arg) nil (car arg))
+                            size-indication-mode--enabled))
+  (force-mode-line-update)
+  size-indication-mode--enabled)
+
+(define mode-line-position
+  '((:propertize ("" mode-line-percent-position)
+                 local-map ((mouse-1 . size-indication-mode))
+                 mouse-face mode-line-highlight
+                 help-echo "Window Scroll Percentage\nmouse-1: Toggle size indication")
+    (size-indication-mode
+     (8 (:propertize " of %I"
+                     local-map ((mouse-1 . size-indication-mode))
+                     mouse-face mode-line-highlight
+                     help-echo "Size indication mode\nmouse-1: Toggle")))
+    (line-number-mode
+     (column-number-mode
+      (10 (:propertize mode-line-position-column-line-format
+                       local-map ((mouse-1 . column-number-mode))
+                       mouse-face mode-line-highlight
+                       help-echo "Line number and Column number\nmouse-1: Toggle column number"))
+      (6 (:propertize mode-line-position-line-format
+                      local-map ((mouse-1 . column-number-mode))
+                      mouse-face mode-line-highlight
+                      help-echo "Line number\nmouse-1: Toggle column number")))
+     (column-number-mode
+      (6 (:propertize mode-line-position-column-format
+                      local-map ((mouse-1 . column-number-mode))
+                      mouse-face mode-line-highlight
+                      help-echo "Column number\nmouse-1: Toggle column number")))))
+  "Mode line construct for displaying the position in the buffer.")
+
+;;; Modes
+
+(define mode-line-modes-delimiters '("(" . ")")
+  "Strings placed around the modes displayed in the mode line.")
+(define mode-line-collapse-minor-modes nil
+  "Minor modes for which mode line lighters are hidden.
+A list (MODES ...) collapses the lighters of MODES, a list (not MODES ...)
+those of all others, and any other non-nil value all of them.")
+(define mode-line-collapse-minor-modes-to " …"
+  "Lighter for collapsed minor modes.")
+
+(define (mode-line--collapsed? mode)
+  (let ((modes mode-line-collapse-minor-modes))
+    (cond
+     ((nil? modes) f)
+     ((not (pair? modes)) t)
+     ((eq? (car modes) 'not) (not (memq mode (cdr modes))))
+     ((memq mode modes) t)
+     (else f))))
+
+(define (mode-line--select-lighters alist collapsed)
+  "Return the entries of ALIST that are collapsed, or not, as COLLAPSED says."
+  (if (nil? alist)
+      nil
+      (let ((rest (mode-line--select-lighters (cdr alist) collapsed)))
+        (if (eq? (mode-line--collapsed? (caar alist)) collapsed)
+            (cons (car alist) rest)
+            rest))))
+
+(define (mode-line--minor-modes)
+  "Compute mode line constructs for minor mode lighters."
+  (let ((visible (if (nil? mode-line-collapse-minor-modes)
+                     minor-mode-alist
+                     (mode-line--select-lighters minor-mode-alist f)))
+        (hidden (if (nil? mode-line-collapse-minor-modes)
+                    nil
+                    (mode-line--select-lighters minor-mode-alist t))))
+    (list ""
+          (propertize (cons "" visible)
+                      'mouse-face 'mode-line-highlight
+                      'help-echo "Minor mode\nmouse-2: Show help for modes"
+                      'local-map '((mouse-2 . describe-mode)))
+          (if (or (nil? hidden)
+                  (string=? (format-mode-line (cons "" hidden)) ""))
+              ""
+              (propertize 'mode-line-collapse-minor-modes-to
+                          'mouse-face 'mode-line-highlight
+                          'help-echo "Hidden minor modes\nmouse-2: Show help for modes"
+                          'local-map '((mouse-2 . describe-mode)))))))
+
+(define mode-line-minor-modes '(:eval (mode-line--minor-modes))
+  "Mode line construct for minor mode lighters.")
+
+(define (mode-line--left-delimiter)
+  (if (pair? mode-line-modes-delimiters) (car mode-line-modes-delimiters) ""))
+(define (mode-line--right-delimiter)
+  (if (pair? mode-line-modes-delimiters) (cdr mode-line-modes-delimiters) ""))
+
+(define mode-line-modes
+  '("%["
+    (:eval (mode-line--left-delimiter))
+    (:propertize ("" mode-name)
+                 help-echo "Major mode\nmouse-1: Show help for major mode\nmouse-2: Show help for major mode"
+                 mouse-face mode-line-highlight
+                 local-map ((mouse-1 . describe-mode) (mouse-2 . describe-mode)))
+    ("" mode-line-process)
+    "%n"
+    ("" mode-line-minor-modes)
+    (:eval (mode-line--right-delimiter))
+    "%]"
+    " ")
+  "Mode line construct for displaying major and minor modes.")
+
+;;; The rest
+
+(define project-mode-line nil "Whether to show the project in the mode line.")
+(define project-mode-line-format nil)
+(define vc-mode nil "Mode line text for the version control of the file.")
+(make-variable-buffer-local 'vc-mode)
+(define global-mode-string nil
+  "String (or mode line construct) included (normally) in `mode-line-misc-info'.")
+(define mode-line-misc-info
+  '("%ts" (global-mode-string ("" global-mode-string)))
+  "Mode line construct for miscellaneous information.
+%ts shows the buffer's text scale adjustment while there is one.")
+(define mode-line-end-spaces ""
+  "Mode line construct to put at the end of the mode line.")
+
+(define mode-line-format-right-align nil
+  "Mode line construct to right align all following constructs.
+The editor recognizes this symbol in `mode-line-format'.")
+(define mode-line-right-align-edge 'window
+  "Where `mode-line-format-right-align' should align to.
+`window' is the edge of the window; `right-fringe' leaves out the fringe.")
+
+(define mode-line-format
+  '("%e" mode-line-front-space
+    (:propertize ("" mode-line-mule-info mode-line-client mode-line-modified
+                  mode-line-remote mode-line-window-dedicated)
+                 display (min-width (6.0)))
+    mode-line-frame-identification mode-line-buffer-identification "   "
+    mode-line-position (project-mode-line project-mode-line-format)
+    (vc-mode vc-mode) "  " mode-line-modes mode-line-misc-info
+    mode-line-end-spaces)
+  "Template for displaying mode line for a window's buffer.")
+(make-variable-buffer-local 'mode-line-format)
+(set-default! 'mode-line-format mode-line-format)
+
+;;; Help
+
+(define (mode-line-read-only-help-echo)
+  "Return help text on the buffer's read-only status."
+  (string-append "Buffer is " (if (string=? (format-mode-line "%1*") "%") "read-only" "writable")
+                 "\nmouse-1: Toggle"))
+(define (mode-line-modified-help-echo)
+  "Return help text on the buffer's modification status."
+  (string-append "Buffer is " (if (buffer-modified-p) "" "not ")
+                 "modified\nmouse-1: Toggle modification state"))
+(define (mode-line-remote-help-echo)
+  "Return help text on the buffer's directory."
+  (if (String? default-directory)
+      (string-append "Current directory is "
+                     (if (string=? (format-mode-line "%@") "@")
+                         "remote: " "local: ")
+                     default-directory)
+      "Current directory is nil"))
+
+(define (mode-line-toggle-modified)
+  "Toggle the buffer-modified flag from the mode line."
+  (interactive "")
+  (set-buffer-modified-p (not (buffer-modified-p)))
+  (force-mode-line-update))
