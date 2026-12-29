@@ -179,57 +179,25 @@
   (setq show-paren--idle-timer f))
 
 
-(define show-paren-mode-map (make-sparse-keymap))
+(define-minor-mode show-paren-mode
+  "Toggle visualization of matching parens (Show Paren mode).
+When it is on, any matching delimiter is highlighted after
+`show-paren-delay' seconds of idle time."
+  :global t
+  (setq show-paren--enabled show-paren-mode)
+  (setq show-paren--dirty t)
+  (if show-paren--enabled
+      (show-paren--start-timer)
+    (show-paren--stop-timer)
+    (show-paren-clear)
+    (setq show-paren--hl-start f)
+    (setq show-paren--hl-end f)
+    (setq show-paren--hl1-start f)
+    (setq show-paren--hl1-end f)))
 
-(define show-paren-mode--lisp-impl
-  (lambda (arg)
-    "Toggle visualization of matching parens."
-    (if (eq? arg 'toggle)
-        (if (minor-mode-active? 'show-paren-mode (current-buffer))
-            (begin
-              (disable-minor-mode 'show-paren-mode (current-buffer))
-              f)
-            (begin
-              (enable-minor-mode 'show-paren-mode (current-buffer))
-              t))
-        (if (= arg -1)
-            (begin
-              (disable-minor-mode 'show-paren-mode (current-buffer))
-              f)
-            (begin
-              (enable-minor-mode 'show-paren-mode (current-buffer))
-              t)))))
-(register-minor-mode (minor-mode-symbol "show-paren-mode")
-                     (make-minor-mode-info "" show-paren-mode-map
-                                            f f f))
-
-(define show-paren-mode--lisp
-  (lambda (arg)
-    (let ([arg (if (nil? arg) 'toggle arg)])
-      (let ([enabled (if (eq? arg 'toggle)
-                         (not (minor-mode-active? 'show-paren-mode (current-buffer)))
-                         (not (= arg -1)))])
-        (if enabled
-            (enable-minor-mode 'show-paren-mode (current-buffer))
-            (disable-minor-mode 'show-paren-mode (current-buffer)))
-        (setq show-paren--enabled enabled)
-        (setq show-paren--dirty t)
-        (if show-paren--enabled
-            (show-paren--start-timer)
-            (begin
-              (show-paren--stop-timer)
-              (show-paren-clear)
-              (setq show-paren--hl-start f)
-              (setq show-paren--hl-end f)
-              (setq show-paren--hl1-start f)
-              (setq show-paren--hl1-end f)))))))
-(set-procedure-property! show-paren-mode 'documentation
-                         "Toggle Show Paren mode, which highlights matching delimiters.")
-(set-procedure-property! show-paren-mode 'interactive-spec "")
-
-(define show-paren-local-mode--lisp
-  (lambda (arg)
-    "Toggle Show Paren only in the current buffer."
-    (show-paren-mode arg)))
+(defun show-paren-local-mode (&optional arg)
+  "Toggle Show Paren mode; there is no version for a single buffer."
+  (interactive (list (or current-prefix-arg 'toggle)))
+  (show-paren-mode arg))
 
 (add-hook 'post-command-hook 'show-paren--invalidate)

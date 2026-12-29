@@ -626,10 +626,6 @@ zero or negative arguments disable it."
 (set-procedure-property! find-function-on-key-other-window 'interactive-arguments-as-list t)
 (set-procedure-property! find-function-on-key-other-frame 'interactive-arguments-as-list t)
 (set-procedure-property! find-function-mode 'interactive-arguments-as-list t)
-(set-procedure-property! find-function-at-point 'interactive-spec "")
-(set-procedure-property! find-function-at-point 'interactive-arguments-as-list t)
-(set-procedure-property! find-variable-at-point 'interactive-spec "")
-(set-procedure-property! find-variable-at-point 'interactive-arguments-as-list t)
 
 (defun find-function-setup-keys ()
   "Enable `find-function-mode' and its source-navigation key bindings."

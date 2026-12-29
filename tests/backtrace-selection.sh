@@ -13,7 +13,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
     --eval '(keymap-global-set "C-c e" gui-backtrace-failure)' \
     --eval '(keychord-process-key "C-c e")' \
     --eval '(unless (equal? (buffer-name (window-buffer (selected-window))) "*Backtrace*") (error "Backtrace window not selected"))' \
-    --eval '(unless (string-contains (buffer-local-value '\''mode-line-format (current-buffer)) "n/p Frames") (error "Backtrace modeline hints missing"))' \
+    --eval '(unless (string-contains (buffer-local-value '\''header-line-format (current-buffer)) "n/p frame") (error "Backtrace modeline hints missing"))' \
     --eval '(unless (not (string-contains (buffer-substring 0 (buffer-size)) "n/p frames")) (error "Backtrace report still contains the key footer"))' \
     --eval '(kill-emacs)'
 

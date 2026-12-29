@@ -1,0 +1,368 @@
+;;; rect.mon --- rectangles, after rect.el of GNU Emacs  -*- mode: monad -*-
+
+(define killed-rectangle nil
+  "Rectangle for `yank-rectangle' to insert.")
+(define string-rectangle-history nil)
+
+(defun apply-on-rectangle (function start end)
+  "Call FUNCTION for each line of rectangle with corners at START, END.
+FUNCTION is called with two arguments: the start and end columns of the
+rectangle.  Point is at the beginning of line when the function is called.
+The final point after the last operation will be returned."
+  (save-excursion
+    (let* ((start-column (progn (goto-char start) (current-column)))
+           (end-column (progn (goto-char end) (current-column)))
+           (left (min start-column end-column))
+           (right (max start-column end-column))
+           (last-line (copy-marker (progn (goto-char (max start end))
+                                          (line-end-position))))
+           (final (point))
+           (more t))
+      (goto-char (min start end))
+      (goto-char (line-beginning-position))
+      (while more
+        (funcall function left right)
+        (setq final (point))
+        (setq more (and (= (forward-line 1) 0) (bolp)
+                        (<= (point) (marker-position last-line)))))
+      (set-marker last-line nil)
+      final)))
+
+(defun spaces-string (n)
+  "Return a string with N spaces."
+  (make-string (max n 0) 32))
+
+(defun rectangle--extract-line (left right)
+  "The text of this line between the columns, padded and without tabs."
+  (move-to-column left)
+  (let* ((start (point)) (column (current-column))
+         (text (spaces-string (- (min column right) left))))
+    (while (and (not (eolp)) (< (current-column) right))
+      (let ((before (current-column)) (character (following-char)))
+        (forward-char 1)
+        (setq text
+              (concat text
+                      (if (= character 9)
+                          (spaces-string (- (min (current-column) right) before))
+                        (char-to-string character))))))
+    (concat text (spaces-string (- right (max left (current-column)))))))
+
+(defun extract-rectangle (start end)
+  "Return the contents of the rectangle with corners at START and END.
+Return it as a list of strings, one for each line of the rectangle."
+  (let ((lines nil))
+    (apply-on-rectangle
+     (lambda (left right)
+       (setq lines (cons (rectangle--extract-line left right) lines)))
+     start end)
+    (reverse lines)))
+
+(defun extract-rectangle-bounds (start end)
+  "Return the bounds of the rectangle with corners at START and END.
+Return it as a list of (START . END) positions, one for each line of
+the rectangle."
+  (let ((bounds nil))
+    (apply-on-rectangle
+     (lambda (left right)
+       (move-to-column left)
+       (let ((from (point)))
+         (move-to-column right)
+         (setq bounds (cons (cons from (point)) bounds))))
+     start end)
+    (reverse bounds)))
+
+(defun rectangle-dimensions (start end)
+  "Return the dimensions of the rectangle with corners at START and END.
+The returned value has the form of (WIDTH . HEIGHT)."
+  (save-excursion
+    (let ((a (progn (goto-char start) (current-column)))
+          (b (progn (goto-char end) (current-column))))
+      (cons (abs (- a b))
+            (+ 1 (abs (- (line-number-at-pos end)
+                         (line-number-at-pos start))))))))
+
+(defun rectangle--delete-line (left right fill)
+  (when (>= (move-to-column left (if fill t 'coerce)) left)
+    (let ((from (point)))
+      (move-to-column right 'coerce)
+      (delete-region from (point)))))
+
+(defun delete-rectangle (start end &optional fill)
+  "Delete (don't save) text in the region-rectangle.
+The same range of columns is deleted in each line starting with the
+line where the region begins and ending with the line where the region
+ends.
+
+When called from a program the rectangle's corners are START and END.
+With a prefix (or a FILL) argument, also fill lines where nothing has
+to be deleted."
+  (interactive "r\nP")
+  (apply-on-rectangle
+   (lambda (left right) (rectangle--delete-line left right fill)) start end))
+
+(defun delete-extract-rectangle (start end &optional fill)
+  "Delete the contents of the rectangle with corners at START and END.
+Return it as a list of strings, one for each line of the rectangle.
+
+When called from a program the rectangle's corners are START and END.
+With an optional FILL argument, also fill lines where nothing has to be
+deleted."
+  (let ((lines nil))
+    (apply-on-rectangle
+     (lambda (left right)
+       (if (< (move-to-column left (if fill t 'coerce)) left)
+           (setq lines (cons (spaces-string (- right left)) lines))
+         (let ((from (point)))
+           (move-to-column right t)
+           (setq lines (cons (delete-and-extract-region from (point)) lines)))))
+     start end)
+    (reverse lines)))
+
+(defun kill-rectangle (start end &optional fill)
+  "Delete the region-rectangle and save it as the last killed one.
+
+When called from a program the rectangle's corners are START and END.
+You might prefer to use `delete-extract-rectangle' from a program.
+
+With a prefix (or a FILL) argument, also fill lines where nothing has to be
+deleted.
+
+If the buffer is read-only, copy the rectangle to `killed-rectangle' and
+signal an error."
+  (interactive "r\nP")
+  (condition-case nil
+      (setq killed-rectangle (delete-extract-rectangle start end fill))
+    (buffer-read-only
+     (setq killed-rectangle (extract-rectangle start end))
+     (signal 'buffer-read-only (list (current-buffer))))))
+
+(defun copy-rectangle-as-kill (start end)
+  "Copy the region-rectangle and save it as the last killed one."
+  (interactive "r")
+  (setq killed-rectangle (extract-rectangle start end))
+  (deactivate-mark))
+
+(defun insert-rectangle (rectangle)
+  "Insert text of RECTANGLE with upper left corner at point.
+RECTANGLE's first line is inserted at point, its second
+line is inserted at a point vertically under point, etc.
+RECTANGLE should be a list of strings.
+After this command, the mark is at the upper left corner
+and point is at the lower right corner."
+  (let ((column (current-column)) (first t))
+    (push-mark)
+    (dolist (line rectangle)
+      (unless first
+        (forward-line 1)
+        (unless (bolp) (insert "\n"))
+        (move-to-column column t))
+      (setq first nil)
+      (insert line))))
+
+(defun yank-rectangle ()
+  "Yank the last killed rectangle with upper left corner at point."
+  (interactive)
+  (insert-rectangle killed-rectangle))
+
+(defun open-rectangle (start end &optional fill)
+  "Blank out the region-rectangle, shifting text right.
+
+The text previously in the region is not overwritten by the blanks,
+but instead winds up to the right of the rectangle.
+
+When called from a program the rectangle's corners are START and END.
+With a prefix (or a FILL) argument, fill with blanks even if there is
+no text on the right side of the rectangle."
+  (interactive "r\nP")
+  (apply-on-rectangle
+   (lambda (left right)
+     (when (= (move-to-column left (if fill t 'coerce)) left)
+       (unless (and (not fill) (eolp)) (indent-to right))))
+   start end)
+  (goto-char start))
+
+(defun delete-whitespace-rectangle (start end &optional fill)
+  "Delete all whitespace following a specified column in each line.
+The left edge of the rectangle specifies the position in each line
+at which whitespace deletion should begin.  On each line in the
+rectangle, all contiguous whitespace starting at that column is deleted.
+
+When called from a program the rectangle's corners are START and END.
+With a prefix (or a FILL) argument, also fill too short lines."
+  (interactive "r\nP")
+  (apply-on-rectangle
+   (lambda (left right)
+     (when (= (move-to-column left (if fill t 'coerce)) left)
+       (let ((from (point)))
+         (skip-chars-forward " \t" (line-end-position))
+         (delete-region from (point)))))
+   start end))
+(define close-rectangle delete-whitespace-rectangle)
+
+(defun rectangle--read-string (prompt)
+  (read-string (format "%s (default %s): " prompt
+                       (or (car string-rectangle-history) ""))
+               nil 'string-rectangle-history
+               (or (car string-rectangle-history) "")))
+
+(defun string-rectangle (start end string)
+  "Replace rectangle contents with STRING on each line.
+The length of STRING need not be the same as the rectangle width.
+
+Called from a program, takes three args; START, END and STRING."
+  (interactive (list (region-beginning) (region-end)
+                     (rectangle--read-string "String rectangle")))
+  (goto-char
+   (apply-on-rectangle
+    (lambda (left right)
+      (move-to-column left t)
+      (rectangle--delete-line left right nil)
+      (insert string))
+    start end)))
+(define replace-rectangle string-rectangle)
+
+(defun string-insert-rectangle (start end string)
+  "Insert STRING on each line of region-rectangle, shifting text right.
+
+When called from a program, the rectangle's corners are START and END.
+The left edge of the rectangle specifies the column for insertion.
+This command does not delete or overwrite any existing text."
+  (interactive (list (region-beginning) (region-end)
+                     (rectangle--read-string "String insert rectangle")))
+  (apply-on-rectangle
+   (lambda (left right) (move-to-column left t) (insert string)) start end))
+
+(defun clear-rectangle (start end &optional fill)
+  "Blank out the region-rectangle.
+The text previously in the region is overwritten with blanks.
+
+When called from a program the rectangle's corners are START and END.
+With a prefix (or a FILL) argument, also fill with blanks the parts of the
+rectangle which were empty."
+  (interactive "r\nP")
+  (apply-on-rectangle
+   (lambda (left right)
+     (when (= (move-to-column left (if fill t 'coerce)) left)
+       (let ((from (point)))
+         (if (and (not fill)
+                  (progn (skip-chars-forward " \t" (line-end-position)) (eolp)))
+             (delete-region from (point))
+           (goto-char from)
+           (move-to-column right t)
+           (let ((column (current-column)))
+             (delete-region from (point))
+             (indent-to column))))))
+   start end))
+
+(defun rectangle-number-lines (start end start-at &optional layout-string)
+  "Insert numbers in front of the region-rectangle.
+
+START-AT, if non-nil, should be a number from which to begin
+counting.  LAYOUT-STRING, if non-nil, should be a format string to pass
+to `format' along with the line count.  When called interactively
+with a prefix argument, prompt for START-AT and LAYOUT-STRING."
+  (interactive
+   (if current-prefix-arg
+       (let* ((first (read-number "Number to count from: " 1))
+              (width (length (number-to-string
+                              (+ first (count-lines (region-beginning)
+                                                    (region-end))))))
+              (default (concat "%" (number-to-string width) "d ")))
+         (list (region-beginning) (region-end) first
+               (read-string "Format string: " default)))
+     (list (region-beginning) (region-end) 1 nil)))
+  (let* ((lines (+ 1 (- (line-number-at-pos (max start end))
+                        (line-number-at-pos (min start end)))))
+         (counter start-at)
+         (layout (or layout-string
+                     (concat "%"
+                             (number-to-string
+                              (length (number-to-string (+ lines start-at))))
+                             "d "))))
+    (apply-on-rectangle
+     (lambda (left right)
+       (move-to-column left t)
+       (insert (format layout counter))
+       (setq counter (+ counter 1)))
+     start end)))
+
+;;; Rectangle mark mode
+
+(define rectangle-mark-mode-map (make-sparse-keymap))
+(define rectangle-mark-mode
+  (lambda (&rest args)
+    "Toggle the region as rectangular.
+Activates the region if it's inactive and Transient Mark mode is
+on.  Only lasts until the region is next deactivated.
+\\{rectangle-mark-mode-map}"
+    (let ((on (minor-mode-toggle (minor-mode-symbol "rectangle-mark-mode")
+                                 (if (null args) 'toggle (car args)) nil)))
+      (if on
+          (progn
+            (unless (mark-active?) (push-mark (point) t t))
+            (add-hook 'post-command-hook 'rectangle-mark--check)
+            (rectangle-mark--set t)
+            (message "Mark set (rectangle mode)"))
+        (remove-hook 'post-command-hook 'rectangle-mark--check)
+        (rectangle-mark--set nil)
+        on))))
+(set-procedure-property! rectangle-mark-mode 'interactive-spec "")
+
+(defun rectangle-mark--check ()
+  "Leave the mode when the region is no longer active."
+  (unless (mark-active?) (rectangle-mark-mode -1)))
+
+(register-minor-mode (minor-mode-symbol "rectangle-mark-mode")
+                     (make-minor-mode-info " Rect" rectangle-mark-mode-map
+                                           nil nil nil))
+
+(defun rectangle-mark--finish ()
+  (deactivate-mark)
+  (rectangle-mark-mode -1))
+
+(defun rectangle--kill-text (lines)
+  "Put LINES on the kill ring, for `yank' to insert as a rectangle."
+  (setq killed-rectangle lines)
+  (kill--rectangle (mapconcat 'identity lines "\n")))
+
+(defun rectangle-kill-region (start end)
+  "Kill the rectangle of the region, saving it in the kill ring."
+  (interactive "r")
+  (rectangle--kill-text (delete-extract-rectangle start end))
+  (rectangle-mark--finish))
+
+(defun rectangle-copy-region (start end)
+  "Save the rectangle of the region as if killed, but don't kill it."
+  (interactive "r")
+  (rectangle--kill-text (extract-rectangle start end))
+  (rectangle-mark--finish))
+
+(defun rectangle-delete-region (start end)
+  "Delete the rectangle of the region, without saving it."
+  (interactive "r")
+  (delete-rectangle start end)
+  (rectangle-mark--finish))
+
+(defun rectangle-exchange-point-and-mark ()
+  "Like `exchange-point-and-mark' but cycles through the rectangle's corners."
+  (interactive)
+  (let* ((column (current-column)) (mark (mark)) (here (point))
+         (other (save-excursion (goto-char mark) (current-column)))
+         (corner (save-excursion (move-to-column other) (point))))
+    (if (eq last-command 'rectangle-exchange-point-and-mark)
+        (progn
+          (goto-char mark) (move-to-column column)
+          (let ((at (point))) (goto-char corner) (set-mark at)
+               (activate-mark)))
+      (exchange-point-and-mark))
+    (rectangle-mark--set t)))
+
+(define-key rectangle-mark-mode-map "C-o" open-rectangle)
+(define-key rectangle-mark-mode-map "C-t" string-rectangle)
+(define-key rectangle-mark-mode-map "C-w" rectangle-kill-region)
+(define-key rectangle-mark-mode-map "M-w" rectangle-copy-region)
+(define-key rectangle-mark-mode-map "C-d" rectangle-delete-region)
+(define-key rectangle-mark-mode-map "DEL" rectangle-delete-region)
+(define-key rectangle-mark-mode-map "<backspace>" rectangle-delete-region)
+(define-key rectangle-mark-mode-map "<delete>" rectangle-delete-region)
+(define-key rectangle-mark-mode-map "C-x C-x" rectangle-exchange-point-and-mark)

@@ -1,0 +1,59 @@
+;;; ewm.mon --- Windows, monocle mode and workspaces with ewm
+
+(defun ewm-require (condition what) (unless condition (error what)))
+(defun ewm-names () (mapcar (lambda (window) (buffer-name (window-buffer window))) (window-list)))
+(defun ewm-here () (buffer-name (window-buffer (selected-window))))
+(define ewm-directory (concat (make-temp-file "glemax-ewm" t) "/"))
+(write-region "int x;\n" nil (concat ewm-directory "x.c"))
+(write-region "extern int x;\n" nil (concat ewm-directory "x.h"))
+
+;; Splitting a C file shows its header
+(find-file (concat ewm-directory "x.c"))
+(delete-other-windows)
+(ewm-right)
+(ewm-require (equal (ewm-names) '("x.c" "x.h")) (format "Split: %S" (ewm-names)))
+(ewm-require (equal (ewm-here) "x.h") "M-l did not go right")
+(ewm-down)
+(ewm-require (equal (ewm-here) "x.c") "M-j did not go on")
+
+;; The left window's edge moves right, the right one's with it
+(define ewm-width (window-pixel-width (selected-window)))
+(ewm-right)
+(ewm-require (> (window-pixel-width (selected-window)) ewm-width) "M-l did not widen")
+(ewm-left)
+(ewm-require (< (abs (- (window-pixel-width (selected-window)) ewm-width)) 1.0) "M-h did not undo M-l")
+(other-window 1)
+(ewm-left)
+(other-window 1)
+(ewm-require (< (window-pixel-width (selected-window)) ewm-width) "M-h did not move the edge left")
+
+;; Swapping goes along
+(ewm-swap-with-next-window)
+(ewm-require (equal (ewm-names) '("x.h" "x.c")) "The windows were not swapped")
+(ewm-require (equal (ewm-here) "x.c") "The selection did not go along")
+
+;; Monocle
+(ewm-monocle)
+(ewm-require (equal (ewm-names) '("x.c")) "Not one window")
+(ewm-down)
+(ewm-require (equal (ewm-here) "x.h") "M-j did not show the next buffer")
+(ewm-down)
+(ewm-require (equal (ewm-here) "x.c") "M-j did not go round")
+(ewm-monocle)
+(ewm-require (equal (ewm-names) '("x.h" "x.c")) "The windows did not come back")
+
+;; Workspaces
+(ewm-switch-to-workspace 2)
+(delete-other-windows)
+(switch-to-buffer "two")
+(ewm-last-workspace)
+(ewm-require (equal (ewm-names) '("x.h" "x.c")) "Workspace 1 was not kept")
+(ewm-switch-to-workspace 2)
+(ewm-require (equal (ewm-names) '("two")) "Workspace 2 was not kept")
+(ewm-switch-to-workspace 1)
+
+;; The keys come before those of the major mode
+(global-ewm-mode 1)
+(ewm-require (eq (key-binding "M-l") 'ewm-right) (format "M-l is %S" (key-binding "M-l")))
+(delete-directory ewm-directory t)
+(message "ok: ewm windows, monocle and workspaces")

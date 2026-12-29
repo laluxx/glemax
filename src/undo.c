@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "undo.h"
+#include "narrow.h"
 #include "buffer.h"
 #include "buffer_edit.h"
 #include "lisp.h"
@@ -493,6 +494,16 @@ void undo_amalgamate(Buffer *buf) {
 // Returns true if the record was a boundary (caller uses this to
 // count how many units have been undone).
 
+/* A narrowed buffer changes only where it shows. */
+static void check_visible(Buffer *buf, size_t start, size_t end) {
+  if (!narrowing_hides(buf, start, end))
+    return;
+  buf->undo_state->in_progress = false;
+  lisp_misc_error("undo",
+                  "Changes to be undone are outside visible portion of buffer",
+                  LISP_NIL);
+}
+
 static bool execute_undo_record(Buffer *buf, UndoRecord *rec,
                                 bool record_inverse) {
   switch (rec->type) {
@@ -521,6 +532,7 @@ static bool execute_undo_record(Buffer *buf, UndoRecord *rec,
     if (end < beg)
       end = beg;
     size_t chars = end - beg;
+    check_visible(buf, beg, end);
 
     size_t byte_beg = rope_char_to_byte(buf->rope, beg);
     size_t byte_end = rope_char_to_byte(buf->rope, end);
@@ -552,6 +564,7 @@ static bool execute_undo_record(Buffer *buf, UndoRecord *rec,
     size_t abs_pos = (rec->del.position < 0) ? (size_t)(-rec->del.position)
                                              : (size_t)(rec->del.position);
     size_t text_len = rec->del.len;
+    check_visible(buf, abs_pos, abs_pos);
     size_t char_len = 0;
     for (size_t i = 0; i < text_len;) {
       size_t bytes_read = 0;
@@ -584,7 +597,7 @@ static bool execute_undo_record(Buffer *buf, UndoRecord *rec,
        * boundary following the restored span.  The editor's
        * coordinates are zero-based, so that boundary is one slot
        * beyond the inserted character range. */
-      size_t limit = rope_char_length(buf->rope);
+      size_t limit = buffer_end(buf);
       set_point(restored_end < limit ? restored_end + 1 : limit);
     } else
       set_point(abs_pos);
@@ -1110,26 +1123,30 @@ static Lisp lisp_primitive_undo(Lisp count, Lisp list) {
 
 // All three use rest-arg style: 0 required, 0 optional, 1 rest.
 // The rest arg is a list; we pull count out if present, else default 1.
+/* The number that the raw prefix argument first in REST stands for. */
+static int count_argument(Lisp rest) {
+  Lisp argument = lisp_is_pair(rest) ? lisp_car(rest) : LISP_NIL;
+  if (lisp_is_pair(argument))
+    argument = lisp_car(argument);
+  if (lisp_is_integer(argument))
+    return lisp_to_int(argument);
+  return lisp_is_symbol(argument) && lisp_is_true(argument) ? -1 : 1;
+}
+
 static Lisp lisp_undo(Lisp rest) {
-  int n = 1;
-  if (lisp_is_pair(rest))
-    n = lisp_to_int(lisp_car(rest));
+  int n = count_argument(rest);
   undo_command(n);
   return LISP_UNSPECIFIED;
 }
 
 static Lisp lisp_undo_redo(Lisp rest) {
-  int n = 1;
-  if (lisp_is_pair(rest))
-    n = lisp_to_int(lisp_car(rest));
+  int n = count_argument(rest);
   redo_command(n);
   return LISP_UNSPECIFIED;
 }
 
 static Lisp lisp_undo_only(Lisp rest) {
-  int n = 1;
-  if (lisp_is_pair(rest))
-    n = lisp_to_int(lisp_car(rest));
+  int n = count_argument(rest);
   undo_only_command(n);
   return LISP_UNSPECIFIED;
 }
@@ -1168,6 +1185,13 @@ void init_undo_bindings(void) {
   lisp_c_define_gsubr("undo", 0, 0, 1, lisp_undo);
   lisp_c_define_gsubr("undo-redo", 0, 0, 1, lisp_undo_redo);
   lisp_c_define_gsubr("undo-only", 0, 0, 1, lisp_undo_only);
+  finish_command("undo", "P",
+                 "Undo some previous changes.\n"
+                 "Repeat this command to undo more changes.\n"
+                 "A numeric ARG serves as a repeat count.");
+  finish_command("undo-redo", "P", "Undo the last ARG undos, i.e., redo them.");
+  finish_command("undo-only", "P",
+                 "Undo some previous changes, without ever redoing an undo.");
   lisp_c_define_gsubr("buffer-undo-list", 0, 0, 0, lisp_buffer_undo_list);
   lisp_c_define_gsubr("set-buffer-undo-list!", 1, 0, 0,
                       lisp_set_buffer_undo_list);

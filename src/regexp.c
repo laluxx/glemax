@@ -55,7 +55,6 @@ typedef enum {
   CLASS_PRINT = 1 << 12,
   CLASS_ASCII = 1 << 13,
   CLASS_NONASCII = 1 << 14,
-  CLASS_SYMBOL = 1 << 15,
 } Class;
 
 typedef struct {
@@ -72,6 +71,8 @@ struct Regexp {
   char *pattern;
   size_t pattern_length;
   bool fold, literal;
+  bool syntactic;          /* Depends on the syntax table */
+  unsigned syntax_version; /* The one it was compiled with */
   Instruction *code;
   int size, capacity;
   Set *sets;
@@ -91,7 +92,21 @@ static uint32_t fold_character(uint32_t c) {
   return (uint32_t)towlower((wint_t)c);
 }
 
-static bool symbol_character(uint32_t c) { return isWordChar(c) || c == '_'; }
+/* What \s calls the syntax of each ASCII character. */
+static char syntax_table[128];
+static unsigned syntax_version;
+
+void regexp_set_syntax(const char table[128]) {
+  if (memcmp(syntax_table, table, sizeof syntax_table) == 0)
+    return;
+  memcpy(syntax_table, table, sizeof syntax_table);
+  syntax_version++;
+}
+
+static bool symbol_character(uint32_t c) {
+  return isWordChar(c) ||
+         (c < 128 && (syntax_table[c] == '_' || syntax_table[c] == 'w'));
+}
 
 static bool in_classes(uint32_t c, int classes) {
   wint_t w = (wint_t)c;
@@ -111,8 +126,7 @@ static bool in_classes(uint32_t c, int classes) {
          (classes & CLASS_GRAPH && iswgraph(w)) ||
          (classes & CLASS_PRINT && iswprint(w)) ||
          (classes & CLASS_ASCII && c < 128) ||
-         (classes & CLASS_NONASCII && c >= 128) ||
-         (classes & CLASS_SYMBOL && symbol_character(c) && !isWordChar(c));
+         (classes & CLASS_NONASCII && c >= 128);
 }
 
 static bool in_ranges(const Set *set, uint32_t c) {
@@ -315,23 +329,16 @@ static void compile_syntax(Compiler *c, bool negated) {
     return;
   }
   char code = *c->at++;
-  int classes = code == '-' || code == ' ' ? CLASS_SPACE
-                : code == 'w'              ? CLASS_WORD
-                : code == '_'              ? CLASS_SYMBOL
-                                           : 0;
+  if (code == '-')
+    code = ' ';
   int set = new_set(c);
   Set *s = &c->regexp->sets[set];
-  s->classes = classes;
+  s->classes = code == 'w' ? CLASS_WORD : 0;
   s->negated = negated;
-  const char *members = code == '('    ? "([{"
-                        : code == ')'  ? ")]}"
-                        : code == '"'  ? "\""
-                        : code == '\\' ? "\\"
-                        : code == '\'' ? "'`,"
-                        : code == '.'  ? "!#$%&*+-./:<=>?@^|~;"
-                                       : "";
-  for (; *members; members++)
-    set_add(s, (unsigned char)*members, (unsigned char)*members);
+  c->regexp->syntactic = true;
+  for (uint32_t member = 0; member < 128; member++)
+    if (syntax_table[member] == code)
+      set_add(s, member, member);
   emit(c, OP_SET, set, 0);
 }
 
@@ -470,7 +477,8 @@ static Op assertion(Compiler *c) {
 }
 
 static void compile_sequence(Compiler *c) {
-  bool begins = true; /* Where * is ordinary and ^ is not */
+  bool begins = true; /* Where * is ordinary */
+  bool anchors = true; /* Where ^ is not: the very first, not in ^^ */
   while (!c->error && c->at < c->end) {
     if (looking_at(c, "\\|") || looking_at(c, "\\)"))
       return;
@@ -478,12 +486,13 @@ static void compile_sequence(Compiler *c) {
     Op op = assertion(c);
     if (op != OP_MATCH) {
       emit(c, op, 0, 0);
-      begins = false;
+      begins = anchors = false;
       continue;
     }
     char byte = *c->at;
-    if (byte == '^' && begins) {
+    if (byte == '^' && anchors) {
       c->at++;
+      anchors = false;
       emit(c, OP_LINE_START, 0, 0);
       continue;
     }
@@ -493,7 +502,7 @@ static void compile_sequence(Compiler *c) {
       emit(c, OP_LINE_END, 0, 0);
       continue;
     }
-    begins = false;
+    begins = anchors = false;
     if (byte == '.') {
       c->at++;
       emit(c, OP_ANY, 0, 0);
@@ -625,6 +634,7 @@ static Regexp *compile(const char *pattern, size_t length, bool fold,
   Compiler c = {.regexp = r, .at = pattern, .end = pattern + length,
                 .next_group = 1};
   *r = (Regexp){.pattern = malloc(length + 1), .pattern_length = length,
+                .syntax_version = syntax_version,
                 .fold = fold, .literal = literal};
   memcpy(r->pattern, pattern, length);
   r->pattern[length] = '\0';
@@ -666,20 +676,24 @@ static Regexp *compile(const char *pattern, size_t length, bool fold,
   return r;
 }
 
+static bool is_compiled(const Regexp *r, const char *pattern, size_t length,
+                        bool fold, bool literal) {
+  return r->pattern_length == length && r->fold == fold &&
+         r->literal == literal &&
+         (!r->syntactic || r->syntax_version == syntax_version) &&
+         memcmp(r->pattern, pattern, length) == 0;
+}
+
 const Regexp *regexp_compile(const char *pattern, size_t length, bool fold,
                              bool literal, const char **error) {
   enum { KEPT = 24 };
   static Regexp *kept[KEPT];
   int at = 0;
   while (at < KEPT - 1 && kept[at] &&
-         !(kept[at]->pattern_length == length && kept[at]->fold == fold &&
-           kept[at]->literal == literal &&
-           memcmp(kept[at]->pattern, pattern, length) == 0))
+         !is_compiled(kept[at], pattern, length, fold, literal))
     at++;
   Regexp *found = kept[at];
-  if (!found || found->pattern_length != length || found->fold != fold ||
-      found->literal != literal ||
-      memcmp(found->pattern, pattern, length) != 0) {
+  if (!found || !is_compiled(found, pattern, length, fold, literal)) {
     Regexp *made = compile(pattern, length, fold, literal, error);
     if (!made)
       return NULL;

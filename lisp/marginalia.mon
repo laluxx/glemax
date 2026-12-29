@@ -1,0 +1,94 @@
+;;; marginalia.mon --- Annotations of completion candidates  -*- monad -*-
+
+;; After marginalia.el by Omar Antolín Camarena and Daniel Mendler
+;; (GPL-3.0-or-later).
+
+(for-each
+ (lambda (face)
+   (%defface (car face) (list (list t (list :inherit (cadr face))))
+     (car (cddr face))))
+ '((marginalia-key font-lock-keyword-face "Face used to highlight keys.")
+   (marginalia-type font-lock-type-face "Face used to highlight types.")
+   (marginalia-string font-lock-string-face "Face used to highlight string values.")
+   (marginalia-null font-lock-comment-face "Face used to highlight null or unbound values.")
+   (marginalia-documentation font-lock-doc-face "Face used to highlight documentation.")
+   (marginalia-number font-lock-constant-face "Face used to highlight numbers.")
+   (marginalia-value font-lock-variable-name-face "Face used to highlight general values.")
+   (marginalia-size marginalia-number "Face used to highlight sizes.")
+   (marginalia-date marginalia-key "Face used to highlight dates.")
+   (marginalia-mode marginalia-key "Face used to highlight major modes.")
+   (marginalia-file-name marginalia-documentation "Face used to highlight file names.")
+   (marginalia-file-owner font-lock-preprocessor-face "Face used to highlight file owners.")
+   (marginalia-file-priv-no shadow "Face used to highlight a missing permission.")
+   (marginalia-file-priv-dir font-lock-keyword-face "Face used to highlight the d of directories.")
+   (marginalia-file-priv-link font-lock-keyword-face "Face used to highlight the l of links.")
+   (marginalia-file-priv-read font-lock-type-face "Face used to highlight the read permission.")
+   (marginalia-file-priv-write font-lock-builtin-face "Face used to highlight the write permission.")
+   (marginalia-file-priv-exec font-lock-function-name-face "Face used to highlight the execute permission.")
+   (marginalia-file-priv-other font-lock-constant-face "Face used to highlight other permissions.")
+   (marginalia-file-priv-rare font-lock-variable-name-face "Face used to highlight rare permissions.")))
+
+(defcustom marginalia-max-relative-age (* 60 60 24 14)
+  "Maximum relative age in seconds displayed by the file annotator.")
+
+(defun marginalia--time (time)
+  "Format the time TIME of a file, as an age when it is recent."
+  (let ((age (- (float-time) time)))
+    (cond ((< age marginalia-max-relative-age)
+           (concat (seconds-to-string (max 0.0 age) 'expanded 'abbrev) " ago"))
+          ((equal (format-time-string "%Y" time) (format-time-string "%Y"))
+           (format-time-string "%b %d %H:%M" time))
+          (t (format-time-string " %Y %b %d" time)))))
+
+(defun marginalia--file-mode-face (character)
+  (cdr (or (assoc character
+                  '(("-" . marginalia-file-priv-no) ("d" . marginalia-file-priv-dir)
+                    ("l" . marginalia-file-priv-link) ("r" . marginalia-file-priv-read)
+                    ("w" . marginalia-file-priv-write) ("x" . marginalia-file-priv-exec)
+                    ("s" . marginalia-file-priv-other) ("S" . marginalia-file-priv-other)
+                    ("t" . marginalia-file-priv-other) ("T" . marginalia-file-priv-other)))
+           '(nil . marginalia-file-priv-rare))))
+
+(defun marginalia--file-owner (attributes)
+  "Return the owner of a file with ATTRIBUTES unless it is the user."
+  (let ((user (nth 2 attributes)) (group (nth 3 attributes)))
+    (if (and (= user (user-uid)) (= group (group-gid))) ""
+      (format "  %s:%s" (or (user-login-name user) user)
+              (or (group-name group) group)))))
+
+(defvar marginalia--file-modes nil
+  "The spans of the permissions seen so far, as (PERMISSIONS . SPANS).")
+
+(defun marginalia--file-mode-spans (modes)
+  (let ((known (assoc modes marginalia--file-modes)))
+    (if known (cdr known)
+      (let ((spans nil) (at 0))
+        (while (< at (length modes))
+          (setq spans (cons (list at (+ at 1)
+                                  (marginalia--file-mode-face
+                                   (substring modes at (+ at 1))))
+                            spans))
+          (setq at (+ at 1)))
+        (setq marginalia--file-modes
+              (cons (cons modes spans) marginalia--file-modes))
+        spans))))
+
+(defun marginalia-annotate-file (file)
+  "Return the permissions, size and age of FILE, or nil.
+The value is (TEXT SPANS), where the spans are (START END FACE)."
+  (let ((attributes (file-attributes file)))
+    (when attributes
+      (let* ((modes (nth 8 attributes))
+             (size (format "%7s" (file-size-human-readable (nth 7 attributes))))
+             (date (format "%12s" (marginalia--time (nth 5 attributes))))
+             (owner (marginalia--file-owner attributes))
+             (date-start (+ 14 (length size)))
+             (date-end (+ date-start (length date))))
+        (list (concat modes "  " size "  " date owner)
+              (append (marginalia--file-mode-spans modes)
+                      (list (list 12 (- date-start 2) 'marginalia-size)
+                            (list date-start date-end 'marginalia-date)
+                            (list date-end (+ date-end (length owner))
+                                  'marginalia-file-owner))))))))
+
+(provide 'marginalia)

@@ -133,7 +133,7 @@ interval semantics, nested-list motion, message text properties,
 page cursor semantics and canonical `window-start` movement while output
 arrives, and scroll-boundary stability,
 including page-scroll overlap when `next-screen-context-lines` changes,
-which-key popup rendering with concise summaries, idle-timer dispatch, and
+which-key popup rendering, idle-timer dispatch, and
 interactive mode toggling, interactive text-scale arguments and transient-map
 cancellation on movement, C-x x t fallthrough, or other non-scale input, buffer-local
 face remapping and global face-height
@@ -146,13 +146,13 @@ transposition, compilation of the shipped multiline C Tree-sitter highlight
 query, relative/directory-prefixed filename completion, and recovery from a
 wrong-arity interactive command into the `*Backtrace*` buffer. The report
 uses `backtrace-mode`, derived from `special-mode`, so it inherits read-only
-behavior. `n` and `p` move through the stable report, `RET` reports whether
-source data is available, and `q` kills the report buffer and closes its
+behavior. `n` and `p` move through the frames, `RET` describes the function,
+`s` visits the source, and `q` kills the report buffer and closes its
 displayed window when another window is available. Opening a report selects
 its displayed window; `tests/backtrace-selection.sh` exercises this in the
-native GUI and verifies the key hints are in the modeline rather than the
-report. `tests/interactive-error.mon` checks report content and modeline
-configuration in batch. Compiler source spans are
+native GUI and verifies the key hints are in the header line rather than the
+report. `tests/interactive-error.mon` checks report content, the header line
+and the history of errors in batch. Compiler source spans are
 not yet transferred into the editor report.
 Run the focused diagnostic and recovery fixtures with
 `./glemax --batch --load tests/interactive-error.mon` and
@@ -327,7 +327,8 @@ that was never resized, and expects column numbers to appear.
 
 These cases are compared with Emacs one by one: `cases/fns` (everyday Elisp
 functions), `cases/search` (regular expressions, match data, replacing) and
-`cases/editing` (kills, whitespace, lines, case, filling, comments). The
+`cases/editing` (kills, whitespace, lines, case, filling, comments), and `cases/which-key` (the
+pages of the which-key popup under each option). The
 following check one feature each: `global-set-key.mon`, `temp-buffers.mon`,
 `prefix-argument.mon`, `interactive-spec.mon`, `anonymous-commands.mon`,
 `wrap-cache-edits.mon` and `treesit-delimiter-edits.mon`.
@@ -599,3 +600,21 @@ checks compiler syntax locations, complete output and RET source navigation;
 `special-mode-quit.mon` checks q in sole/split windows, Help and Dired. The image
 C test repeats compiled language errors 40 times and verifies evaluator recovery.
 Obsidian's `make test-font-unicode` checks real fallback glyphs without Vulkan.
+
+## Dired icons, dynamic expansion and the interpreter
+
+`tests/remove-text-properties.mon` checks that removing a property changes exactly the given range.
+
+`tests/dired-auto-revert.mon` checks that Dired follows changes on disk while point and marks
+stay, and that saving creates directories only when asked to. `tests/ewm.mon` checks windows,
+monocle mode and workspaces.
+
+`tests/dired-icons.mon` checks the icons of files and directories, `dired-omit-mode` and the
+free space in the heading. `tests/dabbrev-cycle.mon` presses `M-/` past the last expansion.
+`tests/interpret.sh` compares interpreted with compiled code, and checks that mistakes and
+common expressions do not start the compiler, which takes seconds.
+
+`tests/emacs.sh` runs the files of `tests/emacs/` and compares what they print with what
+Emacs has printed (`NAME.out`; `tests/emacs.sh --record` makes these again, and needs
+`emacs`). `profiler-api.mon` checks the modes of the profiler and who allocated;
+`overlays.mon` and `kill-buffer-previous.mon` are what their names say.

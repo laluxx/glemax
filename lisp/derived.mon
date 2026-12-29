@@ -26,11 +26,13 @@
              (begin
                docstring
                (interactive "")
+               (derived-mode--begin)
                (kill-all-local-variables)
                parent-call
                (setq-impl (quote major-mode) quoted-mode)
                (setq-impl (quote mode-name) name)
-               . body)))])
+               (begin . body)
+               (derived-mode--end quoted-mode))))])
     (syntax-list
      (syntax-symbol "begin")
      (syntax-list

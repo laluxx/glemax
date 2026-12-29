@@ -1,0 +1,727 @@
+;;; simple.mon --- basic editing commands, after simple.el  -*- mode: monad -*-
+
+;;; Motion
+
+(defun move-beginning-of-line (arg)
+  "Move point to visible beginning of current logical line.
+With argument ARG not nil or 1, move forward ARG - 1 lines first."
+  (interactive "p")
+  (unless (= (or arg 1) 1) (forward-line (- arg 1)))
+  (goto-char (line-beginning-position))
+  (while (and (> (point) (point-min)) (invisible-p (- (point) 1)))
+    (goto-char (previous-single-char-property-change (point) 'invisible))
+    (goto-char (line-beginning-position))))
+
+(defun move-end-of-line (arg)
+  "Move point to end of current line.
+With argument ARG not nil or 1, move forward ARG - 1 lines first."
+  (interactive "p")
+  (unless (= (or arg 1) 1) (forward-line (- arg 1)))
+  (goto-char (line-end-position))
+  (while (and (< (point) (point-max)) (invisible-p (point)))
+    (goto-char (next-single-char-property-change (point) 'invisible))
+    (unless (invisible-p (point)) (goto-char (line-end-position)))))
+
+(defun left-char (&optional n)
+  "Move point N characters to the left (to the right if N is negative)."
+  (interactive "p")
+  (backward-char (or n 1)))
+
+(defun right-char (&optional n)
+  "Move point N characters to the right (to the left if N is negative)."
+  (interactive "p")
+  (forward-char (or n 1)))
+
+(defun left-word (&optional n)
+  "Move point N words to the left (to the right if N is negative)."
+  (interactive "p")
+  (backward-word (or n 1)))
+
+(defun right-word (&optional n)
+  "Move point N words to the right (to the left if N is negative)."
+  (interactive "p")
+  (forward-word (or n 1)))
+
+(defun goto-line-relative (line)
+  "Go to LINE, counting from line 1 at (point-min)."
+  (interactive "nGoto line relative: ")
+  (push-mark)
+  (goto-char (point-min))
+  (forward-line (- line 1)))
+
+(defun beginning-of-buffer-other-window (arg)
+  "Move point to the beginning of the buffer in the other window."
+  (interactive "P")
+  (let ((window (selected-window)))
+    (other-window 1)
+    (unwind-protect (goto-char (point-min)) (select-window window))))
+
+(defun end-of-buffer-other-window (arg)
+  "Move point to the end of the buffer in the other window."
+  (interactive "P")
+  (let ((window (selected-window)))
+    (other-window 1)
+    (unwind-protect (goto-char (point-max)) (select-window window))))
+
+;;; Killing and white space
+
+(defun kill-ring-save (beg end &optional region)
+  "Save the region as if killed, but don't kill it."
+  (interactive "r")
+  (copy-region-as-kill beg end))
+
+(define delete-forward-char delete-char)
+
+(defun zap-up-to-char (arg char)
+  "Kill up to, but not including ARGth occurrence of CHAR."
+  (interactive "p\ncZap up to char: ")
+  (let* ((direction (if (< arg 0) -1 1)) (start (point)))
+    (save-excursion
+      (forward-char direction)
+      (unless (search-forward (char-to-string char) nil t arg)
+        (user-error "Search failed: \"%c\"" char))
+      (kill-region start (- (point) direction)))))
+
+(define cycle-spacing--context nil
+  "What `cycle-spacing' found, (BUFFER START POINT-OFFSET SPACES STAGE).")
+
+(defun cycle-spacing (&optional n)
+  "Manipulate whitespace around point in a smart way.
+Repeated calls leave one space, no space, and then the original spacing.
+With argument N, leave N spaces; a negative N deletes newlines too."
+  (interactive "p")
+  (let* ((n (or n 1)) (context cycle-spacing--context)
+         (again (and context (eq last-command 'cycle-spacing)
+                     (eq (car context) (current-buffer))
+                     (= (nth 1 context)
+                        (save-excursion (skip-chars-backward " \t") (point))))))
+    (if (not again)
+        (let* ((set (if (< n 0) " \t\n" " \t"))
+               (start (save-excursion (skip-chars-backward set) (point)))
+               (end (save-excursion (skip-chars-forward set) (point)))
+               (text (buffer-substring start end)))
+          (setq cycle-spacing--context
+                (list (current-buffer) start (- (point) start) text 1))
+          (goto-char start)
+          (delete-region start end)
+          (insert (make-string (abs n) ?\s)))
+      (let ((start (nth 1 context)) (text (nth 3 context)))
+        (delete-region start (save-excursion (skip-chars-forward " \t") (point)))
+        (if (= (nth 4 context) 1)
+            (setq cycle-spacing--context
+                  (list (car context) start (nth 2 context) text 2))
+          (insert text)
+          (goto-char (+ start (nth 2 context)))
+          (setq cycle-spacing--context nil))))
+    (setq this-command 'cycle-spacing)))
+
+(defun not-modified (&optional arg)
+  "Mark current buffer as unmodified, not needing to be saved.
+With prefix ARG, mark buffer as modified, so \\[save-buffer] will save."
+  (interactive "P")
+  (message (if arg "Modification-flag set" "Modification-flag cleared"))
+  (set-buffer-modified-p (if arg t nil)))
+
+(defun insert-parentheses (&optional arg)
+  "Enclose following ARG sexps in parentheses.  Leave point after open-paren.
+A negative ARG encloses the preceding ARG sexps instead."
+  (interactive "P")
+  (let ((count (if arg (prefix-numeric-value arg) 0))
+        (region (use-region-p)))
+    (cond (region
+           (let ((start (region-beginning)) (end (region-end)))
+             (goto-char end) (insert ")")
+             (goto-char start) (insert "(")
+             (deactivate-mark)))
+          (t
+           (when (> count 0) (skip-chars-forward " \t"))
+           (when (< count 0)
+             (backward-sexp (- 0 count))
+             (setq count (- 0 count)))
+           (when (and (null arg) (> (point) (point-min))
+                      (member (char-syntax (preceding-char)) '(?w ?_ ?\))))
+             (insert " "))
+           (let ((start (point)))
+             (when (> count 0) (forward-sexp count))
+             (save-excursion
+               (insert ")")
+               (when (and (null arg) (< (point) (point-max))
+                          (member (char-syntax (following-char)) '(?w ?_ ?\()))
+                 (insert " ")))
+             (goto-char start)
+             (insert "("))))))
+
+;;; Indentation
+
+(define electric-indent-mode t
+  "Non-nil if RET indents the new line, and braces and the like their line.")
+(define c-basic-offset 2 "Amount of basic indentation in C and similar code.")
+(define python-indent-offset 4 "Default indentation offset for Python.")
+
+(defun newline-and-indent (&optional arg)
+  "Insert a newline, then indent according to major mode."
+  (interactive "p")
+  (delete-horizontal-space t)
+  (dotimes (i (or arg 1))
+    (newline)
+    (indent-according-to-mode)))
+
+(defun move-past-close-and-reindent ()
+  "Move past next `)', delete indentation before it, then indent after it."
+  (interactive)
+  (up-list)
+  (forward-char -1)
+  (let ((close (point)))
+    (skip-chars-backward " \t\n")
+    (delete-region (point) close))
+  (forward-char 1)
+  (newline-and-indent))
+
+(defun insert-buffer (buffer)
+  "Insert after point the contents of BUFFER.
+Puts mark after the inserted text."
+  (interactive (list (read-buffer "Insert buffer: " (other-buffer))))
+  (let ((start (point)))
+    (insert-buffer-substring (get-buffer buffer))
+    (push-mark (point))
+    (goto-char start)))
+
+(defun rename-uniquely ()
+  "Rename current buffer to a similar name not already taken."
+  (interactive)
+  (let ((base (replace-regexp-in-string "<[0-9]+>$" "" (buffer-name))) (n 2))
+    (while (get-buffer (format "%s<%d>" base n)) (setq n (+ n 1)))
+    (rename-buffer (format "%s<%d>" base n))
+    (force-mode-line-update)))
+
+(defun clone-buffer (&optional newname display)
+  "Create and show a twin copy of the current buffer."
+  (interactive (list nil t))
+  (when (buffer-file-name) (user-error "Cannot clone a file-visiting buffer"))
+  (let ((text (buffer-string)) (at (point)) (mode major-mode) (n 2)
+        (base (replace-regexp-in-string "<[0-9]+>$" "" (buffer-name))))
+    (while (get-buffer (format "%s<%d>" base n)) (setq n (+ n 1)))
+    (let ((buffer (get-buffer-create (or newname (format "%s<%d>" base n)))))
+      (with-current-buffer buffer
+        (insert text)
+        (goto-char at)
+        (when (fboundp mode) (funcall mode)))
+      (when display (display-buffer buffer))
+      buffer)))
+
+(defun reindent-then-newline-and-indent ()
+  "Reindent current line, insert newline, then indent the new line."
+  (interactive "*")
+  (let ((end (point)))
+    (newline)
+    (save-excursion
+      (goto-char end)
+      (indent-according-to-mode)
+      (goto-char (line-end-position))
+      (delete-horizontal-space t))
+    (indent-according-to-mode)))
+
+(defun indent-region (start end &optional column)
+  "Indent each nonblank line in the region.
+A numeric prefix argument specifies a column: indent each line to that column."
+  (interactive "r\nP")
+  (if (null column)
+      (indent-region--lines start end)
+    (let ((last (copy-marker end)) (column (prefix-numeric-value column)))
+      (save-excursion
+        (goto-char start)
+        (unless (bolp) (forward-line 1))
+        (while (< (point) (marker-position last))
+          (unless (looking-at "[ \t]*$")
+            (indent-line-to column))
+          (when (or (> (forward-line 1) 0) (eobp))
+            (set-marker last (point)))))))
+  (deactivate-mark))
+
+(define indent-for-tab-command--relative
+  '(fundamental-mode text-mode) "Modes where TAB goes to the next indent point.")
+
+(defun indent-for-tab-command (&optional arg)
+  "Indent the current line or region, or insert a tab, as appropriate.
+If the region is active, indent all the lines in it.
+In a program, indent the line as its major mode does; in Python, repeating
+this moves the line one level out.
+In text, go to the next indent point of the line above."
+  (interactive "P")
+  (cond ((mark-active?) (indent-region (region-beginning) (region-end)))
+        ((memq major-mode indent-for-tab-command--relative)
+         (indent-relative))
+        ((and (eq major-mode 'python-mode)
+              (eq last-command 'indent-for-tab-command)
+              (<= (current-column) (current-indentation)))
+         (let ((column (- (current-indentation) python-indent-offset)))
+           (if (< column 0) (indent-according-to-mode)
+             (indent-line-to column))))
+        (t (indent-according-to-mode)
+           (when (< (current-column) (current-indentation))
+             (back-to-indentation)))))
+(defun tab-to-tab-stop ()
+  "Insert spaces or tabs to next defined tab-stop column."
+  (interactive)
+  (let* ((width 8) (column (current-column))
+         (next (* width (+ 1 (quotient column width)))))
+    (delete-horizontal-space t)
+    (indent-to next)))
+
+(defun default-indent-new-line (&optional soft)
+  "Break line at point and indent, continuing comment if within one."
+  (interactive)
+  (let ((prefix (save-excursion
+                  (goto-char (line-beginning-position))
+                  (if (looking-at "[ \t]*\\(;+\\|//+\\|#+\\|\\*\\) *")
+                      (match-string 0) nil))))
+    (delete-horizontal-space t)
+    (if prefix
+        (insert "\n" prefix)
+      (newline-and-indent))))
+
+;;; Filling
+
+(defun set-fill-column (arg)
+  "Set `fill-column' to specified argument.
+Use \\[universal-argument] followed by a number to specify a column.
+Just \\[universal-argument] as argument means to use the current column."
+  (interactive (list (or current-prefix-arg
+                         (read-number "Set fill-column to: "
+                                      (current-column)))))
+  (let ((old (buffer-local-value 'fill-column (current-buffer)))
+        (new (if (consp arg) (current-column) (prefix-numeric-value arg))))
+    (setq fill-column new)
+    (message "Fill column set to %d (was %d)" new old)))
+
+(define fill-prefix nil
+  "String for filling to insert at front of new line, or nil for none.")
+
+(defun set-fill-prefix ()
+  "Set the fill prefix to the current line up to point.
+Filling expects lines to start with the fill prefix and
+reinserts the fill prefix in each resulting line."
+  (interactive)
+  (let ((text (buffer-substring (line-beginning-position) (point))))
+    (setq fill-prefix (if (equal text "") nil text))
+    (if fill-prefix
+        (message "fill-prefix: \"%s\"" fill-prefix)
+      (message "fill-prefix cancelled"))))
+
+;;; Overwrite mode
+
+(define overwrite-mode nil
+  "Non-nil if self-insertion should replace existing text.")
+(make-variable-buffer-local 'overwrite-mode)
+
+(defun overwrite-mode (&optional arg)
+  "Toggle Overwrite mode.
+
+When Overwrite mode is enabled, printing characters typed in
+replace existing text on a one-for-one basis, rather than pushing
+it to the right.  At the end of a line, such characters extend
+the line.  Before a tab, such characters insert until the tab is
+filled in.
+\\[quoted-insert] still inserts characters in overwrite mode."
+  (interactive "P")
+  (let ((on (if arg (> (prefix-numeric-value arg) 0)
+              (not (minor-mode-active? 'overwrite-mode (current-buffer))))))
+    (overwrite-mode--set on)
+    (if on
+        (enable-minor-mode 'overwrite-mode (current-buffer))
+      (disable-minor-mode 'overwrite-mode (current-buffer)))
+    (force-mode-line-update)
+    on))
+(setq minor-mode-alist
+      (cons (list 'overwrite-mode " Ovwrt") minor-mode-alist))
+
+;;; Quitting and repeating
+
+(defun keyboard-escape-quit ()
+  "Exit the current \"mode\" (in a generalized sense of the word).
+This command can exit an interactive command such as `query-replace',
+can clear out a prefix argument or a region,
+can get out of the minibuffer or other recursive edit,
+or go back to just one window (by deleting all but the selected window)."
+  (interactive)
+  (cond ((mark-active?) (deactivate-mark))
+        ((minibuffer-window? (selected-window)) (keyboard-quit))
+        ((> (length (window-list)) 1) (delete-other-windows))
+        ((string-match "^\\*" (buffer-name)) (bury-buffer))))
+
+(defun abort-recursive-edit ()
+  "Abort the command that requested this recursive edit or minibuffer input."
+  (interactive)
+  (if (minibuffer-window? (selected-window))
+      (keyboard-quit)
+    (user-error "No recursive edit is in progress")))
+
+(define repeat--command nil "The command that `repeat' repeats.")
+
+(defun repeat--again ()
+  (let ((command repeat--command))
+    (if (stringp command)
+        (insert command)
+      (call-interactively command))
+    (repeat-on-key "z" repeat--again)))
+
+(defun repeat--typed-text ()
+  "Return the last text typed before the keys of `repeat'."
+  (let ((text nil) (keys (recent-keys)))
+    (dolist (key keys)
+      (when (or (= (length key) 1) (equal key "SPC"))
+        (unless (equal key "z")
+          (setq text (if (equal key "SPC") " " key)))))
+    (or text "z")))
+
+(defun repeat (repeat-arg)
+  "Repeat most recently executed command.
+If REPEAT-ARG is non-nil (interactively, with a prefix argument),
+supply it to that command.
+If this command is invoked by a multi-character key sequence, it
+can then be repeated by repeating the final character of that
+sequence."
+  (interactive "P")
+  (let ((command last-command))
+    (when (or (null command) (eq command 'repeat))
+      (setq command repeat--command))
+    (unless command (user-error "There is nothing to repeat"))
+    (when (member command '(self-insert-command "self-insert-command"))
+      (setq command (repeat--typed-text)))
+    (setq repeat--command command)
+    (setq current-prefix-arg repeat-arg)
+    (repeat--again)
+    (setq this-command 'repeat)))
+
+;;; Shell commands
+
+(define shell-command-history nil "History list for some commands that run shell commands.")
+
+(defun shell-command--show (name output)
+  "Show OUTPUT, in the echo area if it is one line, else in the buffer NAME."
+  (let ((text (replace-regexp-in-string "\n+$" "" output)))
+    (if (string-match "\n" text)
+        (let ((buffer (get-buffer-create name)))
+          (with-current-buffer buffer
+            (%buffer-set-read-only nil)
+            (erase-buffer)
+            (insert output)
+            (goto-char (point-min)))
+          (display-buffer buffer))
+      (message "%s" text))))
+
+(defun shell-command--report (status output)
+  (cond ((equal output "")
+         (message (if (= status 0) "(Shell command succeeded with no output)"
+                    (format "(Shell command failed with code %d and no output)"
+                            status))))
+        (t (shell-command--show "*Shell Command Output*" output)
+           (unless (= status 0)
+             (when (string-match "\n." output)
+               (message "(Shell command failed with code %d and some output)"
+                        status))))))
+
+(defun shell-command--read-command (prompt)
+  (read-from-minibuffer prompt "" 'shell-command-history))
+
+(define async-shell-command--jobs nil
+  "Running jobs, each a list (JOB BUFFER-NAME COMMAND).")
+(define async-shell-command--timer nil)
+
+(defun async-shell-command--append (name text)
+  "Append TEXT to the buffer NAME; point follows if it is at the end."
+  (let ((buffer (get-buffer name)))
+    (when buffer
+      (let* ((window (get-buffer-window buffer))
+             (follow nil))
+        (with-current-buffer buffer
+          (let ((at (point)) (end (point-max)))
+            (setq follow (= at end))
+            (goto-char end)
+            (insert text)
+            (unless follow (goto-char at))
+            (when window (set-window-point window (point)))))))))
+
+(defun async-shell-command--finish (entry status)
+  (setq async-shell-command--jobs
+        (filter (lambda (other) (not (eq other entry)))
+                async-shell-command--jobs))
+  (message "%s: %s"  (nth 2 entry)
+           (if (= status 0) "finished."
+             (format "exited abnormally with code %d." status))))
+
+(defun async-shell-command--poll ()
+  "Move the output of the running jobs into their buffers."
+  (dolist (entry async-shell-command--jobs)
+    (let ((more t))
+      (while more
+        (let ((piece (shell-command--read (car entry))))
+          (cond ((stringp piece) (async-shell-command--append (nth 1 entry) piece))
+                ((numberp piece) (setq more nil)
+                 (async-shell-command--finish entry piece))
+                (t (setq more nil)))))))
+  (when (and (null async-shell-command--jobs) async-shell-command--timer)
+    (cancel-timer async-shell-command--timer)
+    (setq async-shell-command--timer nil)))
+
+(defun async-shell-command (command &optional output-buffer error-buffer)
+  "Execute string COMMAND asynchronously in background.
+The output appears in the buffer `*Async Shell Command*'."
+  (interactive (list (shell-command--read-command "Async shell command: ")))
+  (let ((name (or output-buffer "*Async Shell Command*")) (n 2))
+    (while (member name (mapcar cadr async-shell-command--jobs))
+      (setq name (format "*Async Shell Command*<%d>" n))
+      (setq n (+ n 1)))
+    (let ((buffer (get-buffer-create name)) (directory default-directory))
+      (with-current-buffer buffer
+        (%buffer-set-read-only nil)
+        (erase-buffer))
+      (display-buffer buffer)
+      (setq async-shell-command--jobs
+            (cons (list (shell-command--start command directory) name command)
+                  async-shell-command--jobs))
+      (unless async-shell-command--timer
+        (setq async-shell-command--timer
+              (run-with-timer 0.05 0.05 async-shell-command--poll)))
+      buffer)))
+
+(defun shell-command (command &optional output-buffer error-buffer)
+  "Execute string COMMAND in inferior shell; display output, if any.
+With prefix argument, insert the COMMAND's output at point.
+
+If COMMAND ends in `&', execute it asynchronously.
+The output appears in the buffer `*Async Shell Command*'."
+  (interactive (list (shell-command--read-command "Shell command: ")
+                     current-prefix-arg))
+  (if (string-match "&[ \t]*$" command)
+      (async-shell-command (substring command 0 (match-beginning 0)))
+    (let* ((result (shell-command--run command nil default-directory))
+           (status (car result)) (output (cdr result)))
+      (cond ((bufferp output-buffer)
+             (with-current-buffer output-buffer (insert output)))
+            ((stringp output-buffer)
+             (with-current-buffer (get-buffer-create output-buffer)
+               (insert output)))
+            (output-buffer
+             (push-mark)
+             (let ((start (point)))
+               (insert output)
+               (push-mark (point))
+               (goto-char start)))
+            (t (shell-command--report status output)))
+      status)))
+
+(defun shell-command-on-region (start end command &optional output-buffer replace)
+  "Execute string COMMAND in inferior shell with region as input.
+Normally display output (if any) in temp buffer `*Shell Command Output*';
+Prefix arg means replace the region with it."
+  (interactive (list (region-beginning) (region-end)
+                     (shell-command--read-command "Shell command on region: ")
+                     current-prefix-arg current-prefix-arg))
+  (let* ((result (shell-command--run command (buffer-substring start end)
+                                     default-directory))
+         (status (car result)) (output (cdr result)))
+    (cond (replace
+           (goto-char start)
+           (delete-region start end)
+           (insert output)
+           (push-mark (point))
+           (goto-char start))
+          ((bufferp output-buffer)
+           (with-current-buffer output-buffer (insert output)))
+          (t (shell-command--report status output)))
+    status))
+
+(defun kill-async-shell-command ()
+  "Kill the command that is writing to the current buffer."
+  (interactive)
+  (let ((entry nil))
+    (dolist (job async-shell-command--jobs)
+      (when (equal (nth 1 job) (buffer-name)) (setq entry job)))
+    (unless entry (user-error "Current buffer has no process"))
+    (shell-command--kill (car entry))))
+
+;;; Pages and definitions
+
+(defun narrow-to-page (&optional arg)
+  "Make text outside current page invisible.
+A numeric arg specifies to move forward or backward by that many pages,
+thus showing a page other than the one point was originally in."
+  (interactive "P")
+  (let ((arg (if arg (prefix-numeric-value arg) 0)) start end)
+    (save-excursion
+      (widen)
+      (when (> arg 0) (forward-page arg))
+      (when (< arg 0) (forward-page (- arg 1)))
+      (forward-page 1)
+      (setq end (if (and (> (point) (point-min)) (eq (preceding-char) ?\f))
+                    (save-excursion (goto-char (- (point) 1))
+                                    (line-beginning-position))
+                  (point)))
+      (forward-page -1)
+      (setq start (point)))
+    (narrow-to-region start end)))
+
+(defun defun--lisp-p ()
+  "Return non-nil if a defun starts with a parenthesis in this mode."
+  (not (memq major-mode '(c-mode python-mode rust-mode zig-mode json-mode))))
+
+(defun defun--beginning (arg)
+  "Move to the start of the ARGth defun before point, or after it if negative.
+Return nil at the end of the buffer when there is none."
+  (when (and (< arg 0) (not (eobp))) (forward-char 1))
+  (if (re-search-backward "^\\s(" nil 'move arg)
+      (progn (goto-char (match-beginning 0)) t)
+    nil))
+
+(defun defun--end ()
+  "Move from the start of a defun to its end, and past the end of the line."
+  (condition-case nil (forward-sexp 1) (error (goto-char (point-max))))
+  (unless (bolp)
+    (skip-chars-forward " \t")
+    (when (looking-at "\\s<\\|\n") (forward-line 1))))
+
+(defun defun--push-mark (command)
+  (unless (or (not (eq this-command command)) (eq last-command command)
+              (mark-active?))
+    (push-mark)))
+
+(defun beginning-of-defun (&optional arg)
+  "Move backward to the beginning of a defun.
+With ARG, do it that many times.  Negative ARG means move forward to
+the ARGth following beginning of defun."
+  (interactive "p")
+  (let ((arg (or arg 1)))
+    (defun--push-mark 'beginning-of-defun)
+    (cond ((and (not (defun--lisp-p)) (treesit--defun-motion arg nil)) t)
+          ((defun--beginning arg) (beginning-of-line) t)
+          (t nil))))
+
+(defun defun--forward-end ()
+  (let ((origin (point)))
+    (goto-char (line-end-position))
+    (if (defun--beginning 1) (defun--end) (goto-char (point-min)))
+    (when (<= (point) origin)
+      ;; Not inside one, so go to the end of the next.
+      (goto-char origin)
+      (when (defun--beginning -1) (defun--end)))))
+
+(defun defun--backward-end ()
+  (let ((origin (point)) (searching t))
+    (goto-char (line-end-position))
+    (while searching
+      (if (not (defun--beginning 1))
+          (progn (goto-char (point-min)) (setq searching nil))
+        (let ((start (point)))
+          (defun--end)
+          (if (< (point) origin) (setq searching nil)
+            (goto-char start)))))))
+
+(defun end-of-defun (&optional arg interactive)
+  "Move forward to next end of defun.
+With argument, do it that many times.  Negative argument -N means move
+back to Nth preceding end of defun."
+  (interactive "p")
+  (let ((arg (or arg 1)))
+    (defun--push-mark 'end-of-defun)
+    (unless (and (not (defun--lisp-p)) (treesit--defun-motion arg t))
+      (dotimes (i (abs arg))
+        (if (> arg 0) (defun--forward-end) (defun--backward-end))))))
+
+(defun mark-defun (&optional arg interactive)
+  "Put mark at end of this defun, point at beginning.
+The defun marked is the one that contains point or follows point."
+  (interactive "p")
+  (let ((origin (point)) start end)
+    (end-of-defun)
+    (setq end (point))
+    (beginning-of-defun)
+    (setq start (point))
+    (when (= start end)
+      (goto-char origin)
+      (user-error "No defun here"))
+    (goto-char origin)
+    (push-mark)
+    (push-mark end nil t)
+    (goto-char start)
+    ;; The empty lines before it belong to it.
+    (skip-chars-backward " \t\n")
+    (unless (bobp) (forward-line 1))))
+
+(defun narrow-to-defun (&optional include-comments)
+  "Make text outside current defun invisible.
+The defun visible is the one that contains point or follows point."
+  (interactive)
+  (let ((origin (point)) start end)
+    (widen)
+    (end-of-defun)
+    (setq end (point))
+    (beginning-of-defun)
+    (setq start (point))
+    (goto-char origin)
+    (when (= start end) (user-error "No defun here"))
+    (narrow-to-region start end)))
+
+;;; Saving and exiting
+
+(defun save-buffer--as ()
+  "Ask for the name of a file, and save the current buffer in it."
+  (write-file (read-file-name "File to save in: ") t))
+
+(defun save-buffers-kill-emacs (&optional arg)
+  "Offer to save each buffer, then kill this process.
+With prefix ARG, silently save all file-visiting buffers, then kill."
+  (interactive "P")
+  (save-some-buffers arg)
+  (when (run-hook-with-args-until-failure 'kill-emacs-query-functions)
+  (let ((left (filter (lambda (buffer) (and (buffer-file-name buffer)
+                                            (buffer-modified-p buffer)))
+                      (buffer-list))))
+    (when (and (or (null left)
+                   (yes-or-no-p "Modified buffers exist; exit anyway? "))
+               (or (null confirm-kill-emacs)
+                   (funcall confirm-kill-emacs "Really exit Emacs? ")))
+      (kill-emacs)))))
+
+(defun save-buffers-kill-terminal (&optional arg)
+  "Offer to save each buffer, then kill the current connection.
+With prefix ARG, silently save all file-visiting buffers, then kill."
+  (interactive "P")
+  (save-buffers-kill-emacs arg))
+
+;;; Files
+
+(defun directory-file-name (directory)
+  "Return the name of DIRECTORY without the slash at its end."
+  (let ((end (length directory)))
+    (while (and (> end 1) (string= (substring directory (- end 1) end) "/"))
+      (setq end (- end 1)))
+    (substring directory 0 end)))
+
+(defun file-attribute-size (attributes) (nth 7 attributes))
+(defun file-attribute-modes (attributes) (nth 8 attributes))
+(defun file-attribute-modification-time (attributes) (nth 5 attributes))
+(defun file-symlink-p (file)
+  "Return the file that FILE is a symbolic link to, or nil."
+  (let ((type (car (file-attributes file)))) (and (stringp type) type)))
+
+(defun file-size-human-readable (size &optional flavor space unit)
+  "Return SIZE as a short string like \"4.5k\".
+FLAVOR is `si' for powers of 1000, or `iec' for units like KiB.  SPACE comes
+before the unit, and UNIT after its prefix."
+  (let ((power (if (eq flavor 'si) 1000.0 1024.0)) (size (float size))
+        (prefixes '("" "k" "M" "G" "T" "P" "E" "Z" "Y" "R" "Q")))
+    (while (and (>= size power) (cdr prefixes))
+      (setq size (/ size power))
+      (setq prefixes (cdr prefixes)))
+    (let* ((prefix (car prefixes))
+           (fraction (- size (floor size)))
+           (unit (if (eq flavor 'iec)
+                     (concat (if (string= prefix "k") "K" prefix)
+                             (if (string= prefix "") "" "i") (or unit "B"))
+                   (concat prefix (or unit "")))))
+      (concat (format (if (and (< size 10) (>= fraction 0.05) (< fraction 0.95))
+                          "%.1f" "%.0f")
+                      size)
+              (if (string= unit "") "" (or space ""))
+              unit))))

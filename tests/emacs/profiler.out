@@ -1,0 +1,63 @@
+*CPU-Profiler-Report 0000-00-00 00:00:00* profiler-report-mode       Samples    %%   Function
+== start
+         155 100% + ...
+|0:20
+== ret
+         155 100% - ...
+         148  95%  + command-execute
+           7   4%    redisplay
+|0:20
+== n
+         155 100% - ...
+         148  95%  + command-execute
+           7   4%    redisplay
+|1:21
+== n ret
+         155 100% - ...
+         148  95%  + command-execute
+           7   4%    redisplay
+|2:21
+== close
+         155 100% + ...
+|0:0
+== all
+         155 100% - ...
+         148  95%  - command-execute
+         101  65%   - next-line
+         101  65%      list
+          47  30%   - mapcar
+          30  19%      car
+          12   7%      cdr
+           7   4%    redisplay
+|0:0
+== B
+         101  65% + list
+          30  19% + car
+          12   7% + cdr
+           7   4%   redisplay
+           5   3% + mapcar
+|0:20
+== A
+           5   3% + mapcar
+           7   4%   redisplay
+          12   7% + cdr
+          30  19% + car
+         101  65% + list
+|0:20
+== C
+         155 100% + ...
+|0:20
+== D
+         155 100% + ...
+|0:20
+== p
+         155 100% + ...
+|0:20
+profiler-report-toggle-entry
+7
+== diff
+        +148      + ...
+|0:20
+           Bytes    %%   Function== mem
+      1,235,767 100% + ...
+|0:23

@@ -1,0 +1,220 @@
+;;; bookmark.mon --- set bookmarks, maybe annotate them, jump to them later  -*- mode: monad -*-
+
+(define bookmark-default-file "~/.glemax-bookmarks"
+  "File in which to save bookmarks.")
+(define bookmark-alist nil
+  "Association list of bookmarks, (NAME FILE POSITION FRONT-CONTEXT).
+The newest is first.")
+(define bookmark--loaded nil)
+(define bookmark-current-bookmark nil "Name of the last bookmark that was used.")
+(define bookmark-history nil "The history list for bookmark functions.")
+
+(defun bookmark-load ()
+  "Read the bookmarks of `bookmark-default-file', once."
+  (unless bookmark--loaded
+    (setq bookmark--loaded t)
+    (let ((file (expand-file-name bookmark-default-file)))
+      (when (file-readable-p file)
+        (with-temp-buffer
+          (insert-file-contents file)
+          (let ((saved (condition-case nil
+                           (car (read-from-string (buffer-string)))
+                         (error nil))))
+            (when (consp saved)
+              (setq bookmark-alist (append bookmark-alist saved)))))))))
+
+(defun bookmark-save ()
+  "Save currently defined bookmarks in `bookmark-default-file'."
+  (interactive)
+  (write-region (format "%S\n" bookmark-alist) nil
+                bookmark-default-file nil t))
+
+(defun bookmark--read-name (prompt &optional default)
+  (bookmark-load)
+  (completing-read (if default (format "%s (default \"%s\"): " prompt default)
+                     (concat prompt ": "))
+                   (mapcar car bookmark-alist) nil nil nil
+                   'bookmark-history default))
+
+(defun bookmark-set (&optional name no-overwrite)
+  "Set a bookmark named NAME at the current location.
+If NAME is nil, then prompt the user.
+With a prefix arg, do not overwrite any existing bookmark that has the
+same name as NAME, but instead push the new bookmark onto the bookmark alist."
+  (interactive (list nil current-prefix-arg))
+  (bookmark-load)
+  (let* ((file (or (buffer-file-name)
+                   (and (eq major-mode 'dired-mode) default-directory)
+                   (user-error "Buffer not visiting a file or directory")))
+         (default (or bookmark-current-bookmark (buffer-name)))
+         (name (or name (bookmark--read-name "Set bookmark named" default)))
+         (record (list name (abbreviate-file-name file) (point)
+                       (buffer-substring (point)
+                                         (min (+ (point) 16) (point-max))))))
+    (when (and no-overwrite (assoc name bookmark-alist)
+               (eq no-overwrite 'error))
+      (user-error "A bookmark named \"%s\" already exists" name))
+    (setq bookmark-alist
+          (cons record
+                (if no-overwrite bookmark-alist
+                  (filter (lambda (old) (not (equal (car old) name)))
+                          bookmark-alist))))
+    (setq bookmark-current-bookmark name)
+    (bookmark-save)
+    nil))
+
+(defun bookmark-set-no-overwrite (&optional name push)
+  "Set a bookmark named NAME at the current location, unless there is one."
+  (interactive (list nil current-prefix-arg))
+  (bookmark-set name (if push t 'error)))
+
+(defun bookmark-jump (bookmark &optional display)
+  "Jump to bookmark BOOKMARK (a point in some file)."
+  (interactive (list (bookmark--read-name "Jump to bookmark"
+                                          bookmark-current-bookmark)))
+  (bookmark-load)
+  (let ((record (or (assoc bookmark bookmark-alist)
+                    (user-error "Invalid bookmark %s" bookmark))))
+    (unless (file-exists-p (nth 1 record))
+      (user-error "%s nonexistent.  Set new location for \"%s\"."
+                  (nth 1 record) bookmark))
+    (setq bookmark-current-bookmark bookmark)
+    (if display
+        (find-file-other-window (nth 1 record))
+      (find-file (nth 1 record)))
+    (unless (eq major-mode 'dired-mode)
+      (goto-char (min (nth 2 record) (point-max)))
+      ;; The text may have moved since.
+      (let ((context (nth 3 record)))
+        (unless (or (equal context "")
+                    (string-prefix-p context
+                                     (buffer-substring (point) (point-max))))
+          (let ((at (or (save-excursion (search-forward context nil t))
+                        (save-excursion (search-backward context nil t)))))
+            (when at
+              (goto-char at)
+              (when (> at (nth 2 record))
+                (goto-char (- at (length context)))))))))))
+
+(defun bookmark-jump-other-window (bookmark)
+  "Jump to BOOKMARK in another window.  See `bookmark-jump' for more."
+  (interactive (list (bookmark--read-name "Jump to bookmark (in another window)"
+                                          bookmark-current-bookmark)))
+  (bookmark-jump bookmark t))
+
+(defun bookmark-delete (bookmark)
+  "Delete BOOKMARK from the bookmark list."
+  (interactive (list (bookmark--read-name "Delete bookmark"
+                                          bookmark-current-bookmark)))
+  (bookmark-load)
+  (setq bookmark-alist (filter (lambda (old) (not (equal (car old) bookmark)))
+                               bookmark-alist))
+  (when (equal bookmark bookmark-current-bookmark)
+    (setq bookmark-current-bookmark nil))
+  (bookmark-save))
+
+(defun bookmark-rename (old &optional new)
+  "Change the name of OLD bookmark to NEW name."
+  (interactive (list (bookmark--read-name "Old bookmark name"
+                                          bookmark-current-bookmark)))
+  (let ((new (or new (read-string "New name: ")))
+        (record (or (assoc old bookmark-alist)
+                    (user-error "Invalid bookmark %s" old))))
+    (setq bookmark-alist
+          (mapcar (lambda (entry)
+                    (if (eq entry record) (cons new (cdr entry)) entry))
+                  bookmark-alist))
+    (setq bookmark-current-bookmark new)
+    (bookmark-save)))
+
+;;; The list
+
+(define bookmark-bmenu-mode-map (make-sparse-keymap))
+
+(define-derived-mode bookmark-bmenu-mode fundamental-mode "Bookmark Menu"
+  "Major mode for editing a list of bookmarks."
+  (use-local-map bookmark-bmenu-mode-map)
+  (setq truncate-lines t))
+
+(defun bookmark-bmenu--pad (text width)
+  (concat text (make-string (max 1 (- width (length text))) ?\s)))
+
+(defun bookmark-bmenu--fill ()
+  "Write the list of bookmarks in the current buffer."
+  (%buffer-set-read-only nil)
+  (erase-buffer)
+  (insert "% " (bookmark-bmenu--pad "Bookmark" 30) "File\n")
+  (put-text-property (point-min) (- (point) 1) 'face 'bold)
+  (dolist (record (sort (append bookmark-alist nil)
+                        (lambda (a b) (string< (car a) (car b)))))
+    (let ((start (point)))
+      (insert "  " (bookmark-bmenu--pad (car record) 30) (nth 1 record) "\n")
+      (put-text-property start (point) 'bookmark (car record))))
+  (goto-char (point-min))
+  (forward-line 1)
+  (set-buffer-modified-p nil)
+  (%buffer-set-read-only t))
+
+(defun bookmark-bmenu-list ()
+  "Display a list of existing bookmarks.
+The list is displayed in a buffer named `*Bookmark List*'."
+  (interactive)
+  (bookmark-load)
+  (switch-to-buffer (get-buffer-create "*Bookmark List*"))
+  (bookmark-bmenu-mode)
+  (bookmark-bmenu--fill))
+
+(defun bookmark-bmenu--bookmark ()
+  (or (get-text-property (line-beginning-position) 'bookmark)
+      (user-error "No bookmark on this line")))
+
+(defun bookmark-bmenu-this-window ()
+  "Select this line's bookmark in this window."
+  (interactive)
+  (bookmark-jump (bookmark-bmenu--bookmark)))
+
+(defun bookmark-bmenu-other-window ()
+  "Select this line's bookmark in other window, leaving bookmark menu visible."
+  (interactive)
+  (bookmark-jump (bookmark-bmenu--bookmark) t))
+
+(defun bookmark-bmenu-delete ()
+  "Mark bookmark on this line to be deleted by `x', and move down."
+  (interactive)
+  (let ((name (bookmark-bmenu--bookmark)) (at (line-beginning-position)))
+    (%buffer-set-read-only nil)
+    (goto-char at)
+    (delete-char 1)
+    (insert "D")
+    (put-text-property at (+ at 1) 'bookmark name)
+    (%buffer-set-read-only t)
+    (forward-line 1)))
+
+(defun bookmark-bmenu-execute-deletions ()
+  "Delete bookmarks flagged `D'."
+  (interactive)
+  (let ((flagged nil) (last -1))
+    (goto-char (point-min))
+    (while (> (point) last)
+      (setq last (point))
+      (when (looking-at "D")
+        (setq flagged (cons (get-text-property (point) 'bookmark) flagged)))
+      (forward-line 1))
+    (dolist (name flagged) (bookmark-delete name))
+    (bookmark-bmenu--fill)))
+
+(defun bookmark-bmenu-rename ()
+  "Rename bookmark on current line.  Prompts for a new name."
+  (interactive)
+  (bookmark-rename (bookmark-bmenu--bookmark))
+  (bookmark-bmenu--fill))
+
+(define-key bookmark-bmenu-mode-map "RET" bookmark-bmenu-this-window)
+(define-key bookmark-bmenu-mode-map "f" bookmark-bmenu-this-window)
+(define-key bookmark-bmenu-mode-map "o" bookmark-bmenu-other-window)
+(define-key bookmark-bmenu-mode-map "d" bookmark-bmenu-delete)
+(define-key bookmark-bmenu-mode-map "x" bookmark-bmenu-execute-deletions)
+(define-key bookmark-bmenu-mode-map "r" bookmark-bmenu-rename)
+(define-key bookmark-bmenu-mode-map "n" next-line)
+(define-key bookmark-bmenu-mode-map "p" previous-line)
+(define-key bookmark-bmenu-mode-map "q" quit-window)

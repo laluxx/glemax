@@ -1,7 +1,10 @@
-
-
 (define f False)
 (define t True)
+
+;; Monad's own makes a list of the bytes of a string first.
+(define (length [sequence] -> Int)
+  "Return the number of elements of SEQUENCE: characters, if it is a string."
+  (elisp--length sequence))
 
 ;; Emacs/Elisp spelling for Monad's sequencing form.  Keep this as a native
 ;; Syntax -> Syntax transformer so it has no evaluator-side special case.
@@ -42,10 +45,23 @@
 ;; The initializer and docstring lower to DEFINE's native variable
 ;; declaration form.  The module compiler therefore sees the same binding as
 ;; it would for `define`.
-(define (defvar [name] [initial-value] . [docstring] -> Syntax)
+(define (defvar [name] . [rest] -> Syntax)
+  (if (= (syntax-list-length (quote (begin . rest))) 1)
+      (syntax-list (syntax-symbol "begin") nil) ; Only a declaration
+    (syntax-list-append
+     (syntax-list (syntax-symbol "define") name)
+     (syntax-list-tail (quote (begin . rest))))))
+
+(define (defconst [name] . [rest] -> Syntax)
   (syntax-list-append
-   (syntax-list (syntax-symbol "define") name initial-value)
-   (syntax-list-tail (quote (begin . docstring)))))
+   (syntax-list (syntax-symbol "define") name)
+   (syntax-list-tail (quote (begin . rest)))))
+
+;; There is no user interface for options, so their keywords say nothing.
+(define (defcustom [name] [standard] [doc] . [arguments] -> Syntax)
+  (syntax-list (syntax-symbol "define") name standard doc))
+(define (defgroup [name] . [rest] -> Syntax)
+  (syntax-list (syntax-symbol "begin") nil))
 
 ;; Keep the Guile/Emacs spelling as a real Monad syntax transformer.  The host
 ;; setter preserves buffer-local variables and defines an unbound global.  The
@@ -173,3 +189,359 @@ Return the documentation property associated with `var'."
 (define (region-end)
   "Return the integer value of point or mark, whichever is larger."
   (max-int (point) (mark)))
+
+(define echo-keystrokes 1
+  "Nonzero means echo unfinished commands after this many seconds of pause.
+The value may be integer or floating point.
+If the value is zero, don't echo at all.")
+(define echo-keystrokes-help t
+  "Whether to append help text to echoed commands.
+When non-nil, a reference to `C-h' is printed after echoed
+keystrokes.")
+
+(define debug-on-error t
+  "Non-nil means enter debugger if an error is signaled by a command.
+Does not apply to the errors that `debug-ignored-errors' names: those only
+show a message.  If the value is a list, an error only means to enter the
+debugger if one of its condition symbols appears in the list.")
+(define debug-ignored-errors
+  '(beginning-of-line beginning-of-buffer end-of-line end-of-buffer end-of-file
+    buffer-read-only file-supersession mark-inactive user-error quit
+    search-failed scan-error)
+  "List of errors for which the debugger should not be called.")
+
+;;; Reading from the user
+
+(defun read-string (prompt &optional initial history default inherit)
+  "Read a string from the minibuffer, prompting with string PROMPT.
+If non-nil, INITIAL is a string to insert before reading.  HISTORY names a
+history variable.  DEFAULT, a string or a list of them, is returned if the
+user enters an empty string."
+  (let ((text (read-from-minibuffer prompt initial
+                                    (or history 'minibuffer-history))))
+    (if (and default (equal text ""))
+        (if (consp default) (car default) default)
+      text)))
+
+(defun read-number (prompt &optional default history)
+  "Read a numeric value in the minibuffer, prompting with PROMPT.
+DEFAULT specifies a default value to return if the user just types RET."
+  (let ((number nil))
+    (while (null number)
+      (let ((text (read-from-minibuffer
+                   (if default
+                       (replace-regexp-in-string
+                        "\\(:[ \t]*\\)?$" (format " (default %s): " default) prompt)
+                     prompt)
+                   nil (or history 'minibuffer-history))))
+        (cond ((and default (equal text "")) (setq number default))
+              ((string-match "^[ \t]*[-+]?[0-9.]+[ \t]*$" text)
+               (setq number (string-to-number text)))
+              (noninteractive (error "Not a number: %s" text))
+              (t (message "Please enter a number.")))))
+    number))
+
+(defun y-or-n-p (prompt)
+  "Ask user a \"y or n\" question.
+Return t if answer is \"y\" and nil if it is \"n\"."
+  (let* ((question (format "%s%s(y or n) " prompt
+                           (if (string-match "[ \t]$" prompt) "" " ")))
+         (shown question)
+         (answer 'none))
+    (while (eq answer 'none)
+      (let ((key (if (and noninteractive (not (executing-kbd-macro-p)))
+                     (read-from-minibuffer shown)
+                   (read-key shown))))
+        (cond ((member key '("y" "Y" "SPC")) (setq answer t))
+              ((member key '("n" "N" "DEL" "<backspace>")) (setq answer nil))
+              ((member key '("C-g" "ESC")) (message nil) (signal 'quit nil))
+              (t (setq shown (concat "Please answer y or n.  " question))))))
+    (message "%s%s" question (if answer "y" "n"))
+    answer))
+
+(defun yes-or-no-p (prompt)
+  "Ask user a yes-or-no question.
+The user must enter `yes' or `no' in full, unless `use-short-answers' is
+non-nil."
+  (let ((answer (if (symbol-value 'use-short-answers) (y-or-n-p prompt) 'none)))
+    (while (eq answer 'none)
+      (let ((text (read-from-minibuffer (concat prompt "(yes or no) "))))
+        (cond ((equal text "yes") (setq answer t))
+              ((equal text "no") (setq answer nil))
+              (t (message "Please answer yes or no.")))))
+    answer))
+
+;;; Text
+
+(defun insert-char (character &optional count inherit)
+  "Insert COUNT copies of CHARACTER."
+  (insert (make-string (or count 1) character)))
+
+(defun buffer-substring-no-properties (start end)
+  "Return the characters of part of the buffer, without the text properties."
+  (buffer-substring start end))
+
+(defun beep (&optional terminate)
+  "Call `ring-bell-function', which is all there is to hear."
+  (let ((function (symbol-value 'ring-bell-function)))
+    (when (functionp function) (funcall function))))
+(define ding beep)
+
+;;; Control structures
+
+(defun save-window-excursion-call (body)
+  "Call BODY, then restore the window configuration."
+  (let ((configuration (current-window-configuration)))
+    (unwind-protect (funcall body)
+      (set-window-configuration configuration))))
+
+(defun save-current-buffer-call (body)
+  "Call BODY, then make the current buffer current again."
+  (let ((buffer (current-buffer)))
+    (unwind-protect (funcall body)
+      (when (buffer-live-p buffer) (set-buffer buffer)))))
+
+;;; Printing
+
+(define princ display)
+
+(defun prin1-to-string (object)
+  "Return a string containing OBJECT's printed representation."
+  (format "%S" object))
+
+(defun filter (predicate items)
+  "Return the elements of ITEMS for which PREDICATE returns non-nil."
+  (let ((kept nil))
+    (dolist (item items)
+      (when (funcall predicate item) (setq kept (cons item kept))))
+    (reverse kept)))
+(define seq-filter filter)
+
+(defun seq-remove (predicate items)
+  "Return the elements of ITEMS for which PREDICATE returns nil."
+  (filter (lambda (item) (not (funcall predicate item))) items))
+
+(defun seq-some (predicate items)
+  "Return the first non-nil value of PREDICATE for an element of ITEMS."
+  (let ((found nil))
+    (while (and items (not found))
+      (setq found (funcall predicate (car items)))
+      (setq items (cdr items)))
+    found))
+
+;;; Minibuffer
+
+(define bufferp buffer?)
+
+(defun completing-read (prompt collection &optional predicate require-match
+                               initial history default)
+  "Read a string in the minibuffer, with completion.
+PROMPT is the prompt string.
+COLLECTION is a list of possible completions (strings or symbols).
+INITIAL is what the minibuffer starts with, HISTORY the variable that keeps
+the history, and DEFAULT what empty input stands for."
+  (let ((offered (if (consp default) (car default) default)))
+    (minibuffer--set-default offered)
+    (let ((text (unwind-protect
+                    (read-from-minibuffer-with-completion
+                     prompt (or initial "") collection nil
+                     (or history 'minibuffer-history))
+                  (minibuffer--set-default nil))))
+      (if (and offered (equal text "")) offered text))))
+
+(defun buffer-names--visible ()
+  (filter (lambda (name) (not (string-prefix-p " " name)))
+          (mapcar buffer-name (buffer-list))))
+
+(defun read-buffer (prompt &optional default require-match predicate)
+  "Read the name of a buffer and return it as a string."
+  (let ((default (if (bufferp default) (buffer-name default) default)))
+    (completing-read
+     (if default
+         (format "%s (default %s): "
+                 (replace-regexp-in-string ": *$" "" prompt) default)
+       prompt)
+     (buffer-names--visible) predicate require-match nil
+     'buffer-name-history default)))
+
+(defun read-directory-name (prompt &optional dir default-dirname mustmatch initial)
+  "Read directory name, prompting with PROMPT and completing."
+  (read-file-name prompt))
+
+(defun read-command (prompt)
+  "Read the name of a command and return as a symbol."
+  (intern (completing-read prompt (command-names))))
+
+(defun key-prefix-p (keys)
+  "Return non-nil if KEYS is the beginning of longer key sequences."
+  (let ((prefix (concat keys " ")) (found nil))
+    (unless (key-binding keys)
+      (dolist (entry (keychord-bindings))
+        (when (string-prefix-p prefix (car entry)) (setq found t))))
+    found))
+
+(defun read-key-sequence (prompt)
+  "Read a sequence of keystrokes and return it as a string.
+The sequence is as long as it has to be to name a binding."
+  (let* ((keys (read-key prompt)) (more t))
+    (while more
+      (setq more (key-prefix-p keys))
+      (when more
+        (setq keys (concat keys " " (read-key (concat prompt keys "-"))))))
+    keys))
+
+(defun interactive-read (code prompt)
+  "Read the argument that `interactive' code letter CODE stands for."
+  (cond ((equal code "T") t)
+        ((equal code "i") nil)
+        ((equal code "d") (point))
+        ((equal code "m") (or (mark) (user-error "The mark is not set now")))
+        ((equal code "c")
+         (let ((key (read-key prompt)))
+           (cond ((equal key "SPC") 32) ((equal key "RET") 13)
+                 ((equal key "TAB") 9) ((equal key "ESC") 27)
+                 ((= (length key) 1) (string-to-char key))
+                 (t (user-error "Non-character input-event")))))
+        ((equal code "D") (read-directory-name prompt))
+        ((equal code "G") (read-file-name prompt))
+        ((equal code "N")
+         (if current-prefix-arg (prefix-numeric-value current-prefix-arg)
+           (read-number prompt)))
+        ((equal code "C") (read-command prompt))
+        ((member code '("a" "v" "S")) (intern (completing-read prompt nil)))
+        ((equal code "M") (read-from-minibuffer prompt))
+        ((member code '("k" "K")) (read-key-sequence prompt))
+        ((member code '("x" "X"))
+         (let ((form (car (read-from-string (read-from-minibuffer prompt)))))
+           form))
+        (t (user-error "Invalid control letter `%s' in interactive calling string"
+                       code))))
+
+;;; Files and buffers
+
+(define file-directory-p file-directory?)
+
+(defun file-name-as-directory (file)
+  (if (string-suffix-p "/" file) file (concat file "/")))
+
+(defun file-relative-name (filename &optional directory)
+  "Convert FILENAME to be relative to DIRECTORY (default: `default-directory')."
+  (let* ((file (expand-file-name filename))
+         (base (file-name-as-directory
+                (expand-file-name (or directory default-directory))))
+         (up ""))
+    (while (not (string-prefix-p base file))
+      (setq up (concat "../" up))
+      (setq base (file-name-as-directory
+                  (or (file-name-directory (substring base 0 (- (length base) 1)))
+                      "/"))))
+    (let ((name (concat up (substring file (length base)))))
+      (if (equal name "") "." name))))
+
+(defun abbreviate-file-name (filename)
+  "Return a version of FILENAME shortened using `~' for the home directory."
+  (let ((home (getenv "HOME")))
+    (cond ((equal filename home) "~")
+          ((string-prefix-p (concat home "/") filename)
+           (concat "~" (substring filename (length home))))
+          (t filename))))
+
+(defun locate-dominating-file (file name)
+  "Starting at FILE, look up directory hierarchy for directory containing NAME.
+Return the directory, or nil if there is none."
+  (let ((dir (file-name-directory (expand-file-name file))) (found nil))
+    (while (and dir (not found))
+      (if (file-exists-p (concat dir name))
+          (setq found dir)
+        (setq dir (and (not (equal dir "/"))
+                       (file-name-directory
+                        (substring dir 0 (- (length dir) 1)))))))
+    found))
+
+(defun get-file-buffer (filename)
+  "Return the buffer visiting file FILENAME (a string)."
+  (let ((path (expand-file-name filename)) (found nil))
+    (dolist (buffer (buffer-list))
+      (when (equal (buffer-file-name buffer) path) (setq found buffer)))
+    found))
+
+(defun write-region (start end filename &optional append visit)
+  "Write current region into specified file.
+If START is a string, write it instead."
+  (interactive "r\nFWrite region to file: ")
+  (let ((path (expand-file-name filename)))
+    (write-text (cond ((stringp start) start)
+                      ((null start) (buffer-string))
+                      (t (buffer-substring start end)))
+                path append)
+    (unless visit
+      (message "%s %s" (if append "Added to" "Wrote") path))))
+
+(defun shell-command-to-string (command)
+  "Execute shell command COMMAND and return its output as a string."
+  (cdr (shell-command--run command nil default-directory)))
+
+(defun shell-quote-argument (argument)
+  "Quote ARGUMENT for passing as argument to a shell."
+  (if (string-match "^[-0-9a-zA-Z_./=@:]+$" argument)
+      argument
+    (concat "'" (replace-regexp-in-string "'" "'\\\\''" argument) "'")))
+
+(defun executable-find (command)
+  "Search for COMMAND in the PATH and return the absolute file name."
+  (let ((found nil))
+    (dolist (dir (split-string (or (getenv "PATH") "") ":" t))
+      (let ((file (concat dir "/" command)))
+        (when (and (not found) (file-executable-p file)
+                   (not (file-directory-p file)))
+          (setq found file))))
+    found))
+
+(defun with-help-window--fill (name text &optional mode)
+  "Show TEXT in the buffer NAME in some window, read-only, and return it."
+  (let ((buffer (get-buffer-create name)) (old (current-buffer)))
+    (set-buffer buffer)
+    (%buffer-set-read-only nil)
+    (erase-buffer)
+    (insert text)
+    (goto-char (point-min))
+    (when mode (funcall mode))
+    (set-buffer-modified-p nil)
+    (%buffer-set-read-only t)
+    (set-buffer old)
+    (display-buffer buffer)
+    buffer))
+
+(defun point-marker ()
+  "Return value of point, as a marker object."
+  (copy-marker (point)))
+
+(defun point-min-marker ()
+  "Return a marker to the minimum permissible value of point in this buffer."
+  (copy-marker (point-min)))
+
+(defun point-max-marker ()
+  "Return a marker to the maximum permissible value of point in this buffer."
+  (copy-marker (point-max)))
+
+;;; Overlays and invisible text
+
+(define buffer-invisibility-spec t)
+(make-variable-buffer-local 'buffer-invisibility-spec)
+(define selective-display-ellipsis nil)
+(define disable-point-adjustment nil)
+
+(defun add-to-invisibility-spec (element)
+  "Add ELEMENT to `buffer-invisibility-spec'.
+See documentation for `buffer-invisibility-spec' for the kind of elements
+that can be added."
+  (setq buffer-invisibility-spec
+        (cons element (if (eq buffer-invisibility-spec t) (list t)
+                        buffer-invisibility-spec))))
+
+(defun remove-from-invisibility-spec (element)
+  "Remove ELEMENT from `buffer-invisibility-spec'."
+  (setq buffer-invisibility-spec
+        (if (consp buffer-invisibility-spec)
+            (delete element buffer-invisibility-spec)
+          (list t))))

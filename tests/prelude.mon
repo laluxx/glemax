@@ -55,7 +55,7 @@
         (lambda (k args)
           ;; Host primitives may report a command-domain error after
           ;; accepting the argument count; only a genuine arity key rejects.
-          (if (eq? k 'wrong-number-of-args) 'rejected 'accepted))))]))
+          (if (memq k '(wrong-number-of-args wrong-number-of-arguments)) 'rejected 'accepted))))]))
 
 (define (arity-of name)
   (if (not (defined? (string->symbol name)))

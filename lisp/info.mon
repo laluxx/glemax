@@ -2017,7 +2017,6 @@
 (set-procedure-property! Info-index 'interactive-spec "sIndex entry: ")
 (set-procedure-property! Info-index-next 'interactive-spec "")
 (set-procedure-property! Info-follow-nearest-node 'interactive-spec "")
-(set-procedure-property! Info-follow-reference 'interactive-spec "")
 (set-procedure-property! Info-nth-menu-item 'interactive-spec "nMenu item number: ")
 (set-procedure-property! Info-undefined-command 'interactive-spec "")
 (set-procedure-property! info 'interactive-spec "sInfo manual: ")

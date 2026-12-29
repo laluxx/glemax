@@ -181,5 +181,4 @@
   (setq tab-width 4)
   (setq comment-start "// ")
   (setq comment-end "")
-  (rust-mode-setup-treesitter)
-  (run-hooks 'prog-mode-hook))
+  (rust-mode-setup-treesitter))

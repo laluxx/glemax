@@ -1,5 +1,6 @@
 #include "format.h"
 #include "rope.h"
+#include "string_props.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -9,7 +10,24 @@
 typedef struct Output {
   char *text;
   size_t length, capacity;
+  /* Strings with properties that went in, in bytes of the text */
+  struct Piece {
+    Lisp from; // Borrowed
+    size_t start, from_start, size;
+  } *pieces;
+  size_t piece_count;
 } Output;
+
+static void add_piece(Output *out, Lisp from, size_t from_start, size_t size) {
+  if (!size || !string_props_any(from))
+    return;
+  out->pieces =
+      realloc(out->pieces, (out->piece_count + 1) * sizeof(*out->pieces));
+  if (!out->pieces)
+    abort();
+  out->pieces[out->piece_count++] =
+      (struct Piece){from, out->length, from_start, size};
+}
 
 static void put(Output *out, const char *text, size_t length) {
   if (out->length + length + 1 > out->capacity) {
@@ -92,12 +110,14 @@ static size_t character_prefix(const char *text, int limit, int *characters) {
 }
 
 static void put_text(Output *out, const Directive *directive,
-                     const char *text) {
+                     const char *text, Lisp from) {
   int characters;
   size_t bytes = character_prefix(text, directive->precision, &characters);
   int padding = directive->width - characters;
   if (!directive->minus)
     put_repeated(out, ' ', padding);
+  if (from)
+    add_piece(out, from, 0, bytes);
   put(out, text, bytes);
   if (directive->minus)
     put_repeated(out, ' ', padding);
@@ -162,7 +182,9 @@ static void put_directive(Output *out, const Directive *directive,
   case 'S': {
     char *text = directive->conversion == 'S' ? lisp_write_to_string(value)
                                               : lisp_display_to_string(value);
-    put_text(out, directive, text ? text : "");
+    put_text(out, directive, text ? text : "",
+             directive->conversion == 's' && lisp_is_string(value) ? value
+                                                                   : NULL);
     free(text);
     return;
   }
@@ -173,7 +195,7 @@ static void put_directive(Output *out, const Directive *directive,
     text[utf8_encode((uint32_t)lisp_c_int(value), text)] = '\0';
     Directive character = *directive;
     character.precision = -1;
-    put_text(out, &character, text);
+    put_text(out, &character, text, NULL);
     return;
   }
   default:
@@ -181,12 +203,14 @@ static void put_directive(Output *out, const Directive *directive,
   }
 }
 
-char *lisp_format_arguments(const char *who, Lisp format, Lisp args) {
+static Output format_arguments(const char *who, Lisp format, Lisp args) {
   Output out = {0};
+  const char *start = lisp_c_string(format);
   put(&out, "", 0);
   int next = 0;
-  for (const char *at = lisp_c_string(format); *at;) {
+  for (const char *at = start; *at;) {
     size_t plain = strcspn(at, "%");
+    add_piece(&out, format, (size_t)(at - start), plain);
     put(&out, at, plain);
     at += plain;
     if (!*at)
@@ -199,6 +223,7 @@ char *lisp_format_arguments(const char *who, Lisp format, Lisp args) {
     }
     if (!directive.conversion || !strchr("sSdoxXceEfFgG", directive.conversion)) {
       free(out.text);
+      free(out.pieces);
       lisp_errorf(who, "Invalid format operation %%%c", directive.conversion);
     }
     if (directive.field)
@@ -206,9 +231,33 @@ char *lisp_format_arguments(const char *who, Lisp format, Lisp args) {
     Lisp value = nth_argument(args, next++);
     if (!value) {
       free(out.text);
+      free(out.pieces);
       lisp_errorf(who, "Not enough arguments for format string");
     }
     put_directive(&out, &directive, who, value);
   }
+  return out;
+}
+
+char *lisp_format_arguments(const char *who, Lisp format, Lisp args) {
+  Output out = format_arguments(who, format, args);
+  free(out.pieces);
   return out.text;
+}
+
+Lisp lisp_format_string(const char *who, Lisp format, Lisp args) {
+  Output out = format_arguments(who, format, args);
+  Lisp result = lisp_string_n(out.text, out.length);
+  for (size_t i = 0; i < out.piece_count; i++) {
+    struct Piece piece = out.pieces[i];
+    const char *from = lisp_c_string(piece.from);
+    size_t start = lisp_string_characters(from, piece.from_start);
+    size_t count =
+        lisp_string_characters(from + piece.from_start, piece.size);
+    string_props_copy(piece.from, start, start + count, result,
+                      lisp_string_characters(out.text, piece.start));
+  }
+  free(out.pieces);
+  free(out.text);
+  return result;
 }

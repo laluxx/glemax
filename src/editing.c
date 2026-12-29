@@ -1,6 +1,8 @@
 /* Editing commands: the kill ring, whitespace, lines, regions, comments,
  * filling, and files. */
 #define _GNU_SOURCE
+#include "hooks.h"
+#include "visit.h"
 #include "editing.h"
 #include "buffer.h"
 #include "buffer_edit.h"
@@ -9,14 +11,18 @@
 #include "lisp.h"
 #include "lisp_internal.h"
 #include "marker.h"
+#include "marks.h"
 #include "minibuf.h"
 #include "modeline.h"
+#include "narrow.h"
 #include "obsidian.h"
 #include "prefix_arg.h"
 #include "rope.h"
 #include "search.h"
 #include "wm.h"
 #include <errno.h>
+#include <ftw.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -34,7 +40,7 @@ static bool given(Lisp value) {
   return value && !LISP_UNBOUND_P(value) && !lisp_nil_p(value);
 }
 
-static size_t text_end(void) { return rope_char_length(current_buffer->rope); }
+static size_t text_end(void) { return buffer_end(current_buffer); }
 
 static uint32_t char_at(size_t at) {
   return rope_char_at(current_buffer->rope, at);
@@ -42,16 +48,20 @@ static uint32_t char_at(size_t at) {
 
 static bool blank(uint32_t c) { return c == ' ' || c == '\t'; }
 
+static size_t text_begin(void) { return buffer_begin(current_buffer); }
+
 static size_t line_start(size_t at) {
-  return line_start_for_line(current_buffer,
-                             line_index_at_pos(current_buffer, at));
+  size_t start = line_start_for_line(current_buffer,
+                                     line_index_at_pos(current_buffer, at));
+  return start > text_begin() ? start : text_begin();
 }
 
 static size_t next_line_start(size_t at) {
   size_t line = line_index_at_pos(current_buffer, at) + 1;
-  return line < buffer_line_count(current_buffer)
-             ? line_start_for_line(current_buffer, line)
-             : text_end();
+  if (line >= buffer_line_count(current_buffer))
+    return text_end();
+  size_t start = line_start_for_line(current_buffer, line);
+  return start < text_end() ? start : text_end();
 }
 
 static size_t line_end(size_t at) {
@@ -69,18 +79,14 @@ static size_t skip_blanks(size_t at) {
 }
 
 static size_t skip_blanks_back(size_t at) {
-  while (at > 0 && blank(char_at(at - 1)))
+  while (at > text_begin() && blank(char_at(at - 1)))
     at--;
   return at;
 }
 
 static size_t position(const char *who, int argument, Lisp value) {
-  if (lisp_is_marker(value))
-    return lisp_to_marker_checked(value)->position;
-  if (!lisp_is_int(value))
-    lisp_wrong_type_arg(who, argument, value);
-  int64_t at = lisp_c_int(value);
-  if (at < 0 || (size_t)at > text_end())
+  int64_t at = integer_or_marker(who, argument, value);
+  if (at < (int64_t)text_begin() || (size_t)at > text_end())
     lisp_throw("args-out-of-range", lisp_list_1(value));
   return (size_t)at;
 }
@@ -152,6 +158,7 @@ static void put(Text *out, const char *bytes, size_t length) {
 enum { KILL_RING_MAX = 120 };
 static Kill kills[KILL_RING_MAX]; /* Newest first */
 static int kill_count, yank_pointer;
+static char *rectangle_kill; /* The last kill that was a rectangle */
 static char *exported; /* What the clipboard got from here */
 
 static void kill_free(Kill *kill) {
@@ -177,7 +184,8 @@ static void add_kill(Kill kill, bool replace) {
 
 void kill_ring_add(Kill kill, bool replace) {
   add_kill(kill, replace);
-  setClipboardString(kill.text);
+  if (lisp_get_bool("select-enable-clipboard", true))
+    setClipboardString(kill.text);
 }
 
 static size_t characters(const char *text) {
@@ -185,7 +193,10 @@ static size_t characters(const char *text) {
 }
 
 const Kill *current_kill(int n, bool move) {
-  const char *clipboard = n == 0 ? getClipboardString() : NULL;
+  const char *clipboard =
+      n == 0 && lisp_get_bool("select-enable-clipboard", true)
+          ? getClipboardString()
+          : NULL;
   if (clipboard && *clipboard &&
       (!exported || strcmp(clipboard, exported) != 0))
     add_kill((Kill){strdup(clipboard), characters(clipboard), NULL, 0}, false);
@@ -218,6 +229,12 @@ void yank(void) {
   const Kill *kill = current_kill(n, true);
   if (!kill) {
     message("Kill ring is empty");
+    return;
+  }
+  push_mark(current_buffer->pt, false, false);
+  if (rectangle_kill && strcmp(kill->text, rectangle_kill) == 0) {
+    Lisp ignored = lisp_call_named("yank-rectangle", 0, NULL);
+    lisp_drop(&ignored);
     return;
   }
   insert_kill(kill, prefix.kind == PREFIX_REPEAT);
@@ -266,6 +283,21 @@ static Lisp kill_new(Lisp string, Lisp replaces) {
   const char *text = lisp_c_string(string);
   kill_ring_add((Kill){strdup(text), characters(text), NULL, 0},
                 given(replaces));
+  return LISP_NIL;
+}
+
+/* (kill--rectangle STRING): put the lines of a rectangle on the kill ring, for
+ * `yank' to insert as one. */
+static Lisp kill_rectangle(Lisp string) {
+  if (!lisp_is_string(string))
+    lisp_wrong_type_arg("kill--rectangle", 1, string);
+  free(rectangle_kill);
+  rectangle_kill = strdup(lisp_c_string(string));
+  return kill_new(string, LISP_NIL);
+}
+
+static Lisp set_region_rectangle(Lisp enabled) {
+  current_buffer->region.rectangle = given(enabled);
   return LISP_NIL;
 }
 
@@ -339,7 +371,7 @@ static Lisp zap_to_char(Lisp count, Lisp wanted) {
   int step = n < 0 ? -1 : 1;
   for (int left = n * step; left > 0; left--)
     for (;;) {
-      if (step > 0 ? at >= text_end() : at == 0) {
+      if (step > 0 ? at >= text_end() : at <= text_begin()) {
         char encoded[8] = "";
         encoded[utf8_encode(target, encoded)] = '\0';
         Lisp text = lisp_string(encoded);
@@ -379,7 +411,7 @@ static void fixup_whitespace(size_t at) {
 /* Join the line of AT to the one before it. */
 static void join_before(size_t at) {
   size_t start = line_start(at);
-  if (start == 0)
+  if (start <= text_begin())
     return;
   erase(start - 1, start);
   fixup_whitespace(start - 1);
@@ -416,7 +448,7 @@ static Lisp just_one_space(Lisp count) {
   int n = given(count) ? number(count, 1) : get_prefix_arg();
   size_t at = current_buffer->pt;
   if (n < 0) /* Newlines, too */
-    while (at > 0 && (blank(char_at(at - 1)) || char_at(at - 1) == '\n'))
+    while (at > text_begin() && (blank(char_at(at - 1)) || char_at(at - 1) == '\n'))
       at--;
   size_t start = skip_blanks_back(at), end = skip_blanks(current_buffer->pt);
   while (n < 0 && end < text_end() &&
@@ -486,14 +518,8 @@ static Lisp delete_trailing_whitespace(Lisp start_value, Lisp end_value) {
 
 /// Indentation
 
-static int tab_width(void) {
-  Lisp value = buffer_local_value(lisp_symbol("tab-width"), current_buffer);
-  int width = lisp_is_int(value) ? (int)lisp_c_int(value) : 8;
-  return width > 0 && width < 1000 ? width : 8;
-}
-
 static int column_at(size_t at) {
-  int column = 0, tab = tab_width();
+  int column = 0, tab = buffer_tab_width();
   for (size_t i = line_start(at); i < at; i++) {
     uint32_t c = char_at(i);
     int width = c < 128 ? 1 : wcwidth((wchar_t)c);
@@ -509,7 +535,7 @@ static int indentation(size_t at) {
 
 static size_t indent_text(int column, char *text, size_t capacity) {
   size_t length = 0;
-  int tab = tab_width();
+  int tab = buffer_tab_width();
   if (lisp_get_bool("indent-tabs-mode", false))
     for (; column >= tab && length < capacity; column -= tab)
       text[length++] = '\t';
@@ -550,7 +576,7 @@ static Lisp indent_to(Lisp column_value, Lisp minimum) {
   if (column < least)
     column = least;
   char text[1024];
-  int tab = tab_width(), at = from;
+  int tab = buffer_tab_width(), at = from;
   size_t length = 0;
   if (lisp_get_bool("indent-tabs-mode", false))
     while (at / tab < column / tab && length < sizeof(text)) {
@@ -565,21 +591,29 @@ static Lisp indent_to(Lisp column_value, Lisp minimum) {
 }
 
 static Lisp move_to_column(Lisp column_value, Lisp force) {
-  int column = number(column_value, 0), now = 0, tab = tab_width();
-  size_t at = line_start(current_buffer->pt), end = line_end(at);
-  for (; at < end && now < column; at++) {
-    uint32_t c = char_at(at);
-    int width = c < 128 ? 1 : wcwidth((wchar_t)c);
-    now = c == '\t' ? now + tab - now % tab : now + (width > 0 ? width : 0);
-  }
-  set_point(at);
-  if (now < column && lisp_is_eq(force, LISP_T)) {
+  int wanted = number(column_value, 0);
+  if (wanted < 0)
+    wanted = 0;
+  size_t reached = 0;
+  set_point(position_at_column(line_start(current_buffer->pt), (size_t)wanted,
+                               &reached));
+  if (given(force) && reached > (size_t)wanted &&
+      char_at(current_buffer->pt - 1) == '\t') {
+    /* Make the tab that crosses the column spaces. */
+    size_t tab = current_buffer->pt - 1;
+    set_point(tab);
+    size_t spaces = reached - current_column();
+    char text[1000];
+    memset(text, ' ', sizeof(text));
+    replace(tab, tab + 1, text, spaces < sizeof(text) ? spaces : sizeof(text));
+    set_point(position_at_column(line_start(tab), (size_t)wanted, &reached));
+  } else if (reached < (size_t)wanted && lisp_is_eq(force, LISP_T)) {
     Lisp ignored = indent_to(column_value, NULL);
     lisp_drop(&ignored);
-    now = column;
+    reached = (size_t)wanted;
   }
   update_goal_column();
-  return lisp_from_int(now);
+  return lisp_from_size_t(reached);
 }
 
 static Lisp indent_rigidly(Lisp start_value, Lisp end_value, Lisp count) {
@@ -622,7 +656,7 @@ static Lisp indent_relative(void) {
   while (at < end && !blank(char_at(at)) && column)
     at++;
   at = at < end ? skip_blanks(at) : at;
-  int target = at < end ? column_at(at) : (column / tab_width() + 1) * tab_width();
+  int target = at < end ? column_at(at) : (column / buffer_tab_width() + 1) * buffer_tab_width();
   size_t from = skip_blanks_back(point);
   int now = column_at(from);
   char text[1024];
@@ -636,15 +670,18 @@ static Lisp indent_relative(void) {
 static Lisp forward_line(Lisp count) {
   int64_t n = given(count) ? lisp_c_int(count) : get_prefix_arg();
   size_t point = current_buffer->pt;
-  int64_t line = (int64_t)line_index_at_pos(current_buffer, point);
-  int64_t lines = (int64_t)buffer_line_count(current_buffer);
-  int64_t target = line + n;
+  /* Lines of the accessible portion, from 0. */
+  int64_t first = (int64_t)line_index_at_pos(current_buffer, text_begin());
+  int64_t lines =
+      (int64_t)line_index_at_pos(current_buffer, text_end()) - first + 1;
+  int64_t target =
+      (int64_t)line_index_at_pos(current_buffer, point) - first + n;
   if (target < 0) {
-    set_point(0);
+    set_point(text_begin());
     return lisp_from_int(target);
   }
   if (target < lines) {
-    set_point(line_start_for_line(current_buffer, (size_t)target));
+    set_point(line_start_for_line(current_buffer, (size_t)(first + target)));
     return lisp_from_int(0);
   }
   set_point(text_end());
@@ -684,7 +721,7 @@ static Lisp goto_line(Lisp line_value) {
 
 static Lisp buffer_string(void) {
   size_t length;
-  char *text = copy_text(0, text_end(), &length);
+  char *text = copy_text(text_begin(), text_end(), &length);
   Lisp string = lisp_string_n(text, length);
   free(text);
   return string;
@@ -701,6 +738,7 @@ static Lisp delete_and_extract_region(Lisp start, Lisp end) {
 }
 
 static Lisp erase_buffer(void) {
+  widen(current_buffer);
   erase(0, text_end());
   set_point(0);
   return LISP_NIL;
@@ -806,7 +844,7 @@ static Lisp bol(void) {
 static Lisp eol(void) {
   return lisp_from_bool(current_buffer->pt == line_end(current_buffer->pt));
 }
-static Lisp bob(void) { return lisp_from_bool(current_buffer->pt == 0); }
+static Lisp bob(void) { return lisp_from_bool(current_buffer->pt <= buffer_begin(current_buffer)); }
 static Lisp eob(void) {
   return lisp_from_bool(current_buffer->pt == text_end());
 }
@@ -822,13 +860,6 @@ static Lisp preceding_char(void) {
 
 /// Mark
 
-static Lisp push_mark(Lisp location, Lisp quiet, Lisp activate) {
-  (void)quiet;
-  put_mark(given(location) ? position("push-mark", 1, location)
-                           : current_buffer->pt,
-           given(activate) || current_buffer->region.active);
-  return LISP_NIL;
-}
 
 static Lisp region_active(void) {
   return lisp_from_bool(current_buffer->region.active &&
@@ -843,7 +874,8 @@ static Lisp use_region(void) {
 }
 
 static Lisp mark_whole_buffer(void) {
-  put_mark(text_end(), true);
+  push_mark(current_buffer->pt, true, false);
+  push_mark(text_end(), true, true);
   set_point(0);
   return LISP_NIL;
 }
@@ -857,7 +889,10 @@ static Lisp mark_word(Lisp count) {
     at = end_of_word(current_buffer, at);
   for (; n < 0; n++)
     at = beginning_of_word(current_buffer, at);
-  put_mark(at, true);
+  if (extend)
+    put_mark(at, true);
+  else
+    push_mark(at, false, true);
   return LISP_NIL;
 }
 
@@ -872,17 +907,30 @@ static Range paragraph_at(size_t at) {
   while (start < text_end() && empty_line(start))
     start = next_line_start(start);
   size_t end = start;
-  while (start > 0 && !empty_line(line_start(start - 1)))
+  while (start > text_begin() && !empty_line(line_start(start - 1)))
     start = line_start(start - 1);
   while (end < text_end() && !empty_line(end))
     end = next_line_start(end);
   return (Range){start, end};
 }
 
-static Lisp mark_paragraph(void) {
-  Range r = paragraph_at(current_buffer->pt);
-  put_mark(r.end, true);
-  set_point(r.start > 0 ? line_start(r.start - 1) : 0);
+static Lisp mark_paragraph(Lisp count_value, Lisp extend) {
+  bool counted = given(count_value);
+  int count = counted ? number(count_value, 1) : 1;
+  if (count == 0)
+    lisp_errorf("mark-paragraph", "Cannot mark zero paragraphs");
+  if (given(extend) && current_buffer->region.mark >= 0 &&
+      (current_buffer->region.active ||
+       lisp_is_proc_named(last_command, "mark-paragraph"))) {
+    size_t mark = (size_t)current_buffer->region.mark;
+    if (!counted && mark < current_buffer->pt)
+      count = -1;
+    put_mark(paragraphs_from(mark, count), true);
+    return LISP_NIL;
+  }
+  size_t end = paragraphs_from(current_buffer->pt, count);
+  push_mark(end, false, true);
+  set_point(paragraphs_from(end, -count));
   return LISP_NIL;
 }
 
@@ -1085,7 +1133,7 @@ static void fill(Range r) {
     second = copy_text(next, skip_blanks(next), &second_length);
   }
   int limit = fill_column(), column = 0;
-  int second_width = 0, tab = tab_width();
+  int second_width = 0, tab = buffer_tab_width();
   for (size_t i = 0; i < second_length; i++)
     if ((second[i] & 0xC0) != 0x80)
       second_width = second[i] == '\t'
@@ -1175,7 +1223,7 @@ static Lisp fill_region(Lisp start, Lisp end) {
       continue;
     }
     size_t first = line;
-    while (first > r.start && first > 0 && !empty_line(line_start(first - 1)))
+    while (first > r.start && first > text_begin() && !empty_line(line_start(first - 1)))
       first = line_start(first - 1);
     fill((Range){first > r.start ? first : r.start, at});
     at = first;
@@ -1488,26 +1536,8 @@ static char *dabbrev_find(Buffer *buffer, size_t at) {
   return found;
 }
 
-static Lisp dabbrev_expand(Lisp argument) {
-  (void)argument;
-  bool again = lisp_is_proc_named(last_command, "dabbrev-expand") &&
-               dabbrev.buffer == current_buffer && dabbrev.prefix &&
-               dabbrev.end == current_buffer->pt;
-  if (!again) {
-    size_t start = current_buffer->pt;
-    while (start > 0 && part_of_symbol(char_at(start - 1)))
-      start--;
-    if (start == current_buffer->pt)
-      lisp_errorf("dabbrev-expand", "No possible abbreviation preceding point");
-    for (size_t i = 0; i < dabbrev.tried_count; i++)
-      free(dabbrev.tried[i]);
-    dabbrev.tried_count = 0;
-    free(dabbrev.prefix);
-    size_t length;
-    dabbrev.prefix = copy_text(start, current_buffer->pt, &length);
-    dabbrev.buffer = current_buffer;
-    dabbrev.start = start;
-  }
+/* The next expansion: in this buffer, else in the others. */
+static char *dabbrev_next(void) {
   char *word = dabbrev_find(current_buffer, dabbrev.start);
   for (Buffer *other = all_buffers; !word && other;) {
     if (other != current_buffer && strncmp(other->name, " ", 1) != 0)
@@ -1516,13 +1546,54 @@ static Lisp dabbrev_expand(Lisp argument) {
     if (other == all_buffers)
       break;
   }
+  return word;
+}
+
+static void dabbrev_forget_tried(void) {
+  for (size_t i = 0; i < dabbrev.tried_count; i++)
+    free(dabbrev.tried[i]);
+  dabbrev.tried_count = 0;
+}
+
+static void user_error(const char *format, ...) {
+  char text[512];
+  va_list arguments;
+  va_start(arguments, format);
+  vsnprintf(text, sizeof(text), format, arguments);
+  va_end(arguments);
+  lisp_throw("user-error", lisp_list_1(lisp_string(text)));
+}
+
+static Lisp dabbrev_expand(Lisp argument) {
+  (void)argument;
+  bool again = lisp_is_proc_named(last_command, "dabbrev-expand") &&
+               dabbrev.buffer == current_buffer && dabbrev.prefix &&
+               dabbrev.end == current_buffer->pt;
+  if (!again) {
+    size_t start = current_buffer->pt;
+    while (start > text_begin() && part_of_symbol(char_at(start - 1)))
+      start--;
+    if (start == current_buffer->pt)
+      user_error("No possible abbreviation preceding point");
+    dabbrev_forget_tried();
+    free(dabbrev.prefix);
+    size_t length;
+    dabbrev.prefix = copy_text(start, current_buffer->pt, &length);
+    dabbrev.buffer = current_buffer;
+    dabbrev.start = start;
+  }
+  char *word = dabbrev_next();
+  if (!word && dabbrev.tried_count) {
+    /* All were shown: go round to the first again. */
+    dabbrev_forget_tried();
+    word = dabbrev_next();
+  }
   const char *text = word ? word : dabbrev.prefix;
   size_t inserted =
       replace(dabbrev.start, current_buffer->pt, text, strlen(text));
   set_point(dabbrev.end = dabbrev.start + inserted);
   if (!word)
-    lisp_errorf("dabbrev-expand", "No %sdynamic expansion for `%s' found",
-                again ? "further " : "", dabbrev.prefix);
+    user_error("No dynamic expansion for `%s' found", dabbrev.prefix);
   dabbrev.tried = realloc(dabbrev.tried, (dabbrev.tried_count + 1) *
                                              sizeof(*dabbrev.tried));
   dabbrev.tried[dabbrev.tried_count++] = word;
@@ -1629,7 +1700,9 @@ static Lisp insert_file(Lisp name) {
   return LISP_NIL;
 }
 
-static Lisp write_file(Lisp name) {
+static bool confirmed(const char *question);
+
+static Lisp write_file(Lisp name, Lisp confirm) {
   char *path = expanded("write-file", name);
   struct stat info;
   if (stat(path, &info) == 0 && S_ISDIR(info.st_mode)) {
@@ -1646,9 +1719,20 @@ static Lisp write_file(Lisp name) {
     }
   }
   char *old = current_buffer->filename;
+  if (confirm && !LISP_UNBOUND_P(confirm) && !lisp_nil_p(confirm) &&
+      stat(path, &info) == 0) {
+    char question[1024];
+    snprintf(question, sizeof question, "File %s exists; overwrite?", path);
+    if (!confirmed(question)) {
+      free(path);
+      lisp_errorf("write-file", "Canceled");
+    }
+  }
   current_buffer->filename = path;
+  current_buffer->file_time = (struct timespec){0};
+  current_buffer->backed_up = false;
   char error[512] = "";
-  if (!fileio_save_buffer(current_buffer, error, sizeof(error))) {
+  if (!visit_save(current_buffer, error, sizeof(error))) {
     current_buffer->filename = old;
     free(path);
     lisp_errorf("write-file", "%s", error);
@@ -1693,6 +1777,7 @@ static Lisp revert_buffer(Lisp ignore_auto, Lisp noconfirm) {
            current_buffer->filename);
   if (!given(noconfirm) && !confirmed(question))
     return LISP_NIL;
+  run_hook("before-revert-hook");
   size_t length;
   char *text = read_file(current_buffer->filename, &length);
   if (!text)
@@ -1717,8 +1802,10 @@ static Lisp revert_buffer(Lisp ignore_auto, Lisp noconfirm) {
   replace(from, to, text + prefix, length - prefix - suffix);
   current_buffer->read_only = read_only;
   current_buffer->modified = false;
+  visit_note_file_time(current_buffer);
   free(old);
   free(text);
+  run_hook("after-revert-hook");
   message("Reverted buffer from %s", current_buffer->filename);
   return LISP_T;
 }
@@ -1731,9 +1818,8 @@ static Lisp save_some_buffers(Lisp all) {
       char question[1024], error[512] = "";
       snprintf(question, sizeof(question), "Save file %s?", buffer->filename);
       if (given(all) || confirmed(question)) {
-        if (!fileio_save_buffer(buffer, error, sizeof(error)))
+        if (!visit_save(buffer, error, sizeof(error)))
           lisp_errorf("save-some-buffers", "%s", error);
-        buffer->modified = false;
         saved++;
       }
     }
@@ -1770,16 +1856,37 @@ static Lisp rename_file(Lisp from, Lisp to, Lisp replace_existing) {
 
 static Lisp make_directory(Lisp name, Lisp parents) {
   char *path = expanded("make-directory", name);
-  for (char *slash = path + 1; given(parents) && (slash = strchr(slash, '/'));
-       slash++) {
-    *slash = '\0';
-    mkdir(path, 0777);
-    *slash = '/';
-  }
+  if (given(parents))
+    fileio_make_parents(path);
   struct stat info;
   if (mkdir(path, 0777) != 0 &&
       !(given(parents) && stat(path, &info) == 0 && S_ISDIR(info.st_mode)))
     file_error("Creating directory", path);
+  free(path);
+  return LISP_NIL;
+}
+
+static int remove_entry(const char *path, const struct stat *info, int type,
+                        struct FTW *position) {
+  (void)info;
+  (void)type;
+  (void)position;
+  return remove(path);
+}
+
+static Lisp delete_directory(Lisp name, Lisp recursive) {
+  char *path = expanded("delete-directory", name);
+  struct stat info;
+  /* A link to a directory is not one, and links inside are not followed. */
+  for (size_t end = strlen(path); end > 1 && path[end - 1] == '/';)
+    path[--end] = '\0';
+  if (lstat(path, &info) == 0 && !S_ISDIR(info.st_mode)) {
+    errno = ENOTDIR;
+    file_error("Removing directory", path);
+  }
+  if (given(recursive) ? nftw(path, remove_entry, 32, FTW_DEPTH | FTW_PHYS)
+                       : rmdir(path))
+    file_error("Removing directory", path);
   free(path);
   return LISP_NIL;
 }
@@ -1863,13 +1970,12 @@ void init_editing_bindings(void) {
       {"eobp", 0, 0, FN(eob), NULL, NULL},
       {"following-char", 0, 0, FN(following_char), NULL, NULL},
       {"preceding-char", 0, 0, FN(preceding_char), NULL, NULL},
-      {"push-mark", 0, 3, FN(push_mark), NULL, NULL},
       {"region-active-p", 0, 0, FN(region_active), NULL, NULL},
       {"use-region-p", 0, 0, FN(use_region), NULL, NULL},
       {"mark-whole-buffer", 0, 0, FN(mark_whole_buffer), "",
        "Put point at beginning and mark at end of buffer."},
       {"mark-word", 0, 1, FN(mark_word), "", "Set mark ARG words from point."},
-      {"mark-paragraph", 0, 0, FN(mark_paragraph), "",
+      {"mark-paragraph", 0, 2, FN(mark_paragraph), "Pp",
        "Put point at beginning of this paragraph, mark at end."},
       {"upcase-region", 2, 0, FN(upcase_region), "r",
        "Convert the region to upper case."},
@@ -1914,7 +2020,7 @@ void init_editing_bindings(void) {
       {"insert-file-contents", 1, 0, FN(insert_file_contents), NULL, NULL},
       {"insert-file", 1, 0, FN(insert_file), "fInsert file: ",
        "Insert contents of file FILENAME into buffer after point."},
-      {"write-file", 1, 0, FN(write_file), "fWrite file: ",
+      {"write-file", 1, 1, FN(write_file), "FWrite file: \nT",
        "Write current buffer into file FILENAME, and visit that file."},
       {"revert-buffer", 0, 2, FN(revert_buffer), "",
        "Replace current buffer text with the text of the visited file on "
@@ -1927,7 +2033,11 @@ void init_editing_bindings(void) {
        "Rename FILE as NEWNAME."},
       {"make-directory", 1, 1, FN(make_directory), "FMake directory: ",
        "Create the directory DIR."},
+      {"delete-directory", 1, 1, FN(delete_directory), "DDelete directory: ",
+       "Delete the directory named DIRECTORY."},
       {"file-exists-p", 1, 0, FN(file_exists), NULL, NULL},
+      {"kill--rectangle", 1, 0, FN(kill_rectangle), NULL, NULL},
+      {"rectangle-mark--set", 1, 0, FN(set_region_rectangle), NULL, NULL},
   };
 #undef FN
   for (size_t i = 0; i < sizeof(functions) / sizeof(*functions); i++) {

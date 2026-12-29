@@ -4,6 +4,7 @@
  * former runtime API to the single embedded Monad image.  They deliberately
  * contain no second evaluator and no external language runtime. */
 
+#include "string_props.h"
 #include "lisp_internal.h"
 #include "monad_image.h"
 
@@ -13,16 +14,6 @@
 #include <string.h>
 
 extern int pclose(FILE *stream);
-
-typedef struct HashEntry {
-  Lisp key;
-  Lisp value;
-  struct HashEntry *next;
-} HashEntry;
-
-typedef struct HashTable {
-  HashEntry *entries;
-} HashTable;
 
 Lisp lisp_open_output_string(void) { return lisp_open_output_string_port(); }
 
@@ -159,10 +150,6 @@ Lisp lisp_list_p(Lisp v) { return lisp_bool(lisp_nil_p(v) || lisp_is_cons(v)); }
 bool lisp_is_keyword(Lisp v) {
   return lisp_is_symbol(v) && lisp_symbol_name(v)[0] == ':';
 }
-bool lisp_is_vector(Lisp v) {
-  (void)v;
-  return false;
-}
 bool lisp_is_unsigned_integer(Lisp v, uint64_t minimum, uint64_t maximum) {
   if (!lisp_is_int(v))
     return false;
@@ -176,16 +163,6 @@ Lisp lisp_c_string_ref(Lisp v, size_t index) {
     return lisp_own(LISP_NIL);
   return lisp_int((unsigned char)text[index]);
 }
-size_t lisp_c_vector_length(Lisp v) {
-  (void)v;
-  return 0;
-}
-Lisp lisp_c_vector_ref(Lisp v, size_t index) {
-  (void)v;
-  (void)index;
-  return lisp_own(LISP_NIL);
-}
-
 Lisp lisp_symbol_to_string(Lisp symbol) {
   return lisp_string(lisp_symbol_name(symbol));
 }
@@ -450,23 +427,10 @@ Lisp lisp_substring(Lisp value, Lisp start, Lisp end) {
                            : lisp_string_byte_offset(text + begin,
                                                      length - begin,
                                                      (size_t)(to - from));
-  return lisp_string_n(text + begin, size);
-}
-
-void lisp_wrong_type_arg(const char *subr, int argno, Lisp value) {
-  char *shown = lisp_write_to_string(value);
-  const char *name = subr ? subr : "argument";
-  const char *text = shown ? shown : "value";
-  size_t size = strlen(name) + strlen(text) + 32;
-  char *message = malloc(size);
-  if (message)
-    snprintf(message, size, "%s: wrong argument type: %s", name, text);
-  (void)argno;
-  free(shown);
-  Lisp symbol = lisp_symbol(name);
-  Lisp data = lisp_list2(symbol, value);
-  lisp_drop(&symbol);
-  lisp_throw_with_message("wrong-type-argument", data, message);
+  Lisp result = lisp_string_n(text + begin, size);
+  if (string_props_any(value))
+    string_props_copy(value, (size_t)from, (size_t)to, result, 0);
+  return result;
 }
 
 /* Each ~A or ~S in MESSAGE stands for the next of IRRITANTS. */
@@ -754,58 +718,6 @@ void lisp_set_procedure_property_x(Lisp procedure, Lisp property, Lisp value) {
   lisp_set_property(procedure, name, value);
   remember_named_procedure_property(procedure, name, value);
 }
-Lisp lisp_make_hash_table(Lisp size) {
-  (void)size;
-  HashTable *table = calloc(1, sizeof(*table));
-  if (!table)
-    lisp_errorf("make-hash-table", "out of memory");
-  return lisp_intern_host_ref("hash-table", table, 1);
-}
-Lisp lisp_hashq_ref(Lisp table, Lisp key, Lisp fallback) {
-  HashTable *hash = lisp_foreign_object_ref(table, 0);
-  if (!hash)
-    return lisp_own(fallback);
-  for (HashEntry *entry = hash->entries; entry; entry = entry->next)
-    if (lisp_eq(entry->key, key))
-      return lisp_own(entry->value);
-  return lisp_own(fallback);
-}
-void lisp_hashq_set_x(Lisp table, Lisp key, Lisp value) {
-  HashTable *hash = lisp_foreign_object_ref(table, 0);
-  if (!hash)
-    lisp_wrong_type_arg("hash-set!", 1, table);
-  for (HashEntry *entry = hash->entries; entry; entry = entry->next) {
-    if (lisp_eq(entry->key, key)) {
-      lisp_ref(&entry->value, value);
-      return;
-    }
-  }
-  HashEntry *entry = calloc(1, sizeof(*entry));
-  if (!entry)
-    lisp_errorf("hash-set!", "out of memory");
-  entry->key = lisp_own(key);
-  entry->value = lisp_own(value);
-  entry->next = hash->entries;
-  hash->entries = entry;
-}
-Lisp lisp_hash_map_to_list(Lisp procedure, Lisp table) {
-  if (!lisp_is_procedure(procedure))
-    lisp_wrong_type_arg("hash-map->list", 1, procedure);
-  HashTable *hash = lisp_foreign_object_ref(table, 0);
-  if (!hash)
-    lisp_wrong_type_arg("hash-map->list", 2, table);
-
-  Lisp result = lisp_own(LISP_NIL);
-  for (HashEntry *entry = hash->entries; entry; entry = entry->next) {
-    Lisp args[] = {entry->key, entry->value};
-    Lisp mapped = lisp_call(procedure, 2, args);
-    Lisp next = lisp_cons(mapped, result);
-    lisp_drop(&mapped);
-    lisp_drop(&result);
-    result = next;
-  }
-  return result;
-}
 Lisp lisp_from_uintptr_t(uintptr_t value) { return lisp_int((int64_t)value); }
 Lisp lisp_gc_stats(void) { return lisp_own(LISP_NIL); }
 void lisp_gc(void) {}
@@ -826,6 +738,7 @@ Lisp lisp_c_catch(Lisp tag, Lisp (*body)(void *), void *data, ...) {
 
   ProtectedFrame frame;
   frame.previous = lisp_protected_top;
+  frame.calls = glemax_profile_depth();
   lisp_protected_top = &frame;
   if (setjmp(frame.target) == 0) {
     Lisp result = body ? body(data) : lisp_own(LISP_NIL);
@@ -859,31 +772,60 @@ typedef struct KeepValue {
   Lisp value;
   struct KeepValue *next;
 } KeepValue;
-static KeepValue *kept_values;
+/* By address: there are as many of these as there is text with properties. */
+static struct {
+  KeepValue **buckets;
+  size_t size, count;
+} kept;
+
+static KeepValue **kept_bucket(KeepValue **buckets, size_t size, Lisp object) {
+  uint64_t hash = (uint64_t)(uintptr_t)object * 0x9E3779B97F4A7C15ull;
+  return &buckets[(hash >> 32) & (size - 1)];
+}
+
+static bool kept_grow(void) {
+  size_t size = kept.size ? kept.size * 2 : 1024;
+  KeepValue **buckets = calloc(size, sizeof(*buckets));
+  if (!buckets)
+    return kept.size > 0;
+  for (size_t i = 0; i < kept.size; i++)
+    for (KeepValue *keep = kept.buckets[i], *next; keep; keep = next) {
+      next = keep->next;
+      KeepValue **bucket = kept_bucket(buckets, size, keep->value);
+      keep->next = *bucket;
+      *bucket = keep;
+    }
+  free(kept.buckets);
+  kept.buckets = buckets;
+  kept.size = size;
+  return true;
+}
 
 void lisp_gc_protect_object(Lisp object) {
-  if (!object)
+  if (!object || (kept.count >= kept.size && !kept_grow()))
     return;
   KeepValue *keep = calloc(1, sizeof(*keep));
   if (!keep)
     return;
   keep->value = lisp_own(object);
-  keep->next = kept_values;
-  kept_values = keep;
+  KeepValue **bucket = kept_bucket(kept.buckets, kept.size, keep->value);
+  keep->next = *bucket;
+  *bucket = keep;
+  kept.count++;
 }
-
 void lisp_gc_unprotect_object(Lisp object) {
-  KeepValue **link = &kept_values;
-  while (*link) {
+  if (!object || !kept.size)
+    return;
+  KeepValue **link = kept_bucket(kept.buckets, kept.size, object);
+  for (; *link; link = &(*link)->next)
     if ((*link)->value == object) {
       KeepValue *dead = *link;
       *link = dead->next;
       lisp_drop(&dead->value);
       free(dead);
+      kept.count--;
       return;
     }
-    link = &(*link)->next;
-  }
 }
 
 Lisp lisp_make_foreign_object_type(Lisp name, Lisp slots,

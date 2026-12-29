@@ -4,8 +4,12 @@
  * Lists are immutable once they are in the image, so the functions that may
  * reuse their argument in Emacs return a new list here. */
 #include "lisp.h"
+#include "keymaps.h"
+#include "marker.h"
+#include "tables.h"
 #include "lisp_internal.h"
 #include "rope.h"
+#include "string_props.h"
 #include <ctype.h>
 #include <float.h>
 #include <math.h>
@@ -34,6 +38,9 @@ static int64_t integer_of(const char *function, int position, Lisp value) {
 }
 
 static double number_of(const char *function, int position, Lisp value) {
+  Marker *marker = marker_of(value);
+  if (marker)
+    return (double)marker->position;
   if (!lisp_is_number(value))
     lisp_wrong_type_arg(function, position, value);
   return lisp_c_double(value);
@@ -47,6 +54,8 @@ static void need_list(const char *function, int position, Lisp value) {
 /* The elements of a sequence. */
 static LispVec items_of(const char *function, int position, Lisp sequence) {
   LispVec items = {0};
+  if (lisp_is_keymap(sequence)) /* A list in Emacs; nobody wants its parts */
+    return items;
   if (lisp_is_string(sequence)) {
     const char *text = lisp_c_string(sequence);
     size_t length = lisp_string_length(sequence);
@@ -99,6 +108,45 @@ static Lisp mapcar(Lisp f, Lisp sequence) {
     lisp_drop(&items.items[i]);
     items.items[i] = value;
   }
+  lisp_drop(&called);
+  return list_of(&items, 0, LISP_NIL);
+}
+
+/* The elements of SEQUENCE for which PREDICATE holds. */
+static Lisp reversed(Lisp sequence) {
+  if (lisp_is_string(sequence)) {
+    LispVec characters = items_of("reverse", 1, sequence);
+    char *text = malloc(characters.count * 4 + 1), *end = text;
+    for (size_t i = characters.count; i--;) {
+      end += utf8_encode((uint32_t)lisp_to_int(characters.items[i]), end);
+      lisp_drop(&characters.items[i]);
+    }
+    *end = '\0';
+    characters.count = 0;
+    Lisp empty = list_of(&characters, 0, LISP_NIL), result = lisp_string(text);
+    lisp_drop(&empty);
+    free(text);
+    return result;
+  }
+  if (!lisp_is_cons(sequence) && !lisp_nil_p(sequence))
+    lisp_wrong_type_arg("reverse", 1, sequence);
+  return lisp_reverse(sequence);
+}
+
+static Lisp filter(Lisp predicate, Lisp sequence) {
+  LispVec items = items_of("seq-filter", 2, sequence);
+  Lisp called = lisp_called_function("seq-filter", predicate);
+  size_t kept = 0;
+  for (size_t i = 0; i < items.count; i++) {
+    Lisp item = items.items[i];
+    Lisp value = lisp_call(called, 1, &item);
+    if (lisp_is_true(value))
+      items.items[kept++] = item;
+    else
+      lisp_drop(&item);
+    lisp_drop(&value);
+  }
+  items.count = kept;
   lisp_drop(&called);
   return list_of(&items, 0, LISP_NIL);
 }
@@ -192,6 +240,15 @@ static Lisp butlast(Lisp list, Lisp count) {
 static Lisp copy_sequence(Lisp sequence) {
   if (lisp_is_string(sequence))
     return lisp_string_n(lisp_c_string(sequence), lisp_string_length(sequence));
+  Vector *vector = vector_of(sequence);
+  if (vector) {
+    LispVec all = {0};
+    for (size_t i = 0; i < vector->count; i++)
+      lisp_vec_push(&all, lisp_own(vector->items[i]));
+    Lisp copy = vector_create(all.count, all.items);
+    free(all.items);
+    return copy;
+  }
   LispVec items = items_of("copy-sequence", 1, sequence);
   return list_of(&items, 0, LISP_NIL);
 }
@@ -335,6 +392,31 @@ static Lisp sort(Lisp sequence, Lisp predicate) {
   return list_of(&items, 0, LISP_NIL);
 }
 
+/* The list, vector or string SEQUENCE without what is `equal' to ITEM. */
+static Lisp without(Lisp item, Lisp sequence) {
+  LispVec items = items_of("delete", 2, sequence), kept = {0};
+  for (size_t i = 0; i < items.count; i++)
+    if (lisp_equal(item, items.items[i]))
+      lisp_drop(&items.items[i]);
+    else
+      lisp_vec_push(&kept, items.items[i]);
+  bool all = kept.count == items.count;
+  free(items.items);
+  Lisp list = list_of(&kept, 0, LISP_NIL);
+  if (!all && (lisp_is_pair(sequence) || lisp_nil_p(sequence)))
+    return list;
+  Lisp result;
+  if (all) {
+    result = lisp_own(sequence);
+  } else {
+    Lisp kind = lisp_symbol(lisp_is_string(sequence) ? "string" : "vector");
+    result = lisp_call_named("seq-into", 2, (Lisp[]){list, kind});
+    lisp_drop(&kind);
+  }
+  lisp_drop(&list);
+  return result;
+}
+
 static Lisp delete_dups(Lisp list) {
   LispVec items = items_of("delete-dups", 1, list), kept = {0};
   for (size_t i = 0; i < items.count; i++) {
@@ -387,6 +469,8 @@ static Lisp functionp(Lisp v) {
 }
 
 static Lisp boundp(Lisp symbol) {
+  if (lisp_nil_p(symbol) || lisp_is_eq(symbol, LISP_T))
+    return lisp_own(LISP_T);
   if (!lisp_is_symbol(symbol))
     lisp_wrong_type_arg("boundp", 1, symbol);
   bool found = false;
@@ -428,7 +512,8 @@ static Lisp extreme(const char *function, Lisp first, Lisp rest, int sign) {
       value = other;
     }
   }
-  return lisp_own(best);
+  Marker *marker = marker_of(best); /* The number, not the marker */
+  return marker ? lisp_from_size_t(marker->position) : lisp_own(best);
 }
 static Lisp greatest(Lisp first, Lisp rest) {
   return extreme("max", first, rest, 1);
@@ -588,8 +673,14 @@ static Lisp upcase_initials(Lisp value) {
   return capitalized("upcase-initials", value, false);
 }
 
+/* A symbol stands for its name in comparisons, nil too. */
+static const char *name_of(const char *function, int argument, Lisp value) {
+  return lisp_nil_p(value)      ? "nil"
+         : lisp_is_symbol(value) ? lisp_symbol_name(value)
+                                 : string_of(function, argument, value);
+}
 static int compare(const char *function, Lisp a, Lisp b) {
-  return strcmp(string_of(function, 1, a), string_of(function, 2, b));
+  return strcmp(name_of(function, 1, a), name_of(function, 2, b));
 }
 static Lisp string_equal(Lisp a, Lisp b) {
   return lisp_bool(compare("string-equal", a, b) == 0);
@@ -777,6 +868,20 @@ static Lisp concat(Lisp sequences) {
   }
   Lisp result = lisp_string_n(text, length);
   free(text);
+  size_t characters = 0;
+  for (Lisp at = sequences; lisp_is_cons(at); at = lisp_cdr_borrowed(at)) {
+    Lisp sequence = lisp_car_borrowed(at);
+    if (lisp_is_string(sequence)) {
+      size_t more = lisp_string_characters(lisp_c_string(sequence),
+                                           lisp_string_length(sequence));
+      string_props_copy(sequence, 0, more, result, characters);
+      characters += more;
+    } else {
+      LispVec items = items_of("concat", 1, sequence);
+      characters += items.count;
+      lisp_vec_free(&items);
+    }
+  }
   return result;
 }
 
@@ -803,7 +908,10 @@ void init_fns(void) {
       {"assoc", 2, 1, 0, assoc},
       {"concat", 0, 0, 1, concat},
       {"builtin-concat", 0, 0, 1, concat},
+      {"elisp--concat", 0, 0, 1, concat},
       {"builtin-assoc", 2, 1, 0, assoc},
+      {"builtin-filter", 2, 0, 0, filter},
+      {"builtin-reverse", 1, 0, 0, reversed},
       {"rassoc", 2, 0, 0, rassoc},
       {"rassq", 2, 0, 0, rassq},
       {"alist-get", 2, 3, 0, alist_get},
@@ -813,6 +921,7 @@ void init_fns(void) {
       {"remq", 2, 0, 0, lisp_delq},
       {"sort", 2, 0, 0, sort},
       {"delete-dups", 1, 0, 0, delete_dups},
+      {"elisp--delete", 2, 0, 0, without},
       {"car-safe", 1, 0, 0, car_safe},
       {"cdr-safe", 1, 0, 0, cdr_safe},
       {"cdar", 1, 0, 0, cdar},

@@ -1,157 +1,63 @@
+;; Sampling, and that a profile stopped, saved and read again is the same.
+;; tests/emacs/profiler.el compares the report itself with that of Emacs.
 (primitive-load "init.mon")
 
-(setq profiler-save-on-exit f)
-
-(unless (and (commandp (keymap-binding-command profiler-report-mode-map "TAB"))
-             (commandp (keymap-binding-command profiler-report-mode-map "RET"))
-             (commandp (keymap-binding-command profiler-report-mode-map "f"))
-             (commandp (keymap-binding-command profiler-report-mode-map "C"))
-             (commandp (keymap-binding-command profiler-report-mode-map "B"))
-             (commandp (keymap-binding-command profiler-report-mode-map "A"))
-             (commandp (keymap-binding-command profiler-report-mode-map "D"))
-             (commandp (keymap-binding-command profiler-report-mode-map "d"))
-             (commandp (keymap-binding-command profiler-report-mode-map "?"))
-             (commandp (keymap-binding-command profiler-report-mode-map "q")))
-  (error "Profiler-Report keymap contains a non-command binding"))
+(for-each
+ (lambda (key)
+   (unless (commandp (lookup-key profiler-report-mode-map key))
+     (error (string-append "Profiler-Report has no command on " key))))
+ '("TAB" "RET" "f" "C" "B" "A" "D" "d" "n" "p" "i"))
 
 (define (profiler-api-test-allocate)
   (list 11 22 33 44 55 66 77 88))
 
-(define (profiler-api-test-contains-name? records name)
-  (if (nil? records)
-      f
-    (let ([record (car records)])
-      (or (member name (car record))
-          (profiler-api-test-contains-name? (cdr records) name)))))
-
-(define (profiler-api-test-weight records name)
-  (if (nil? records)
-      0
-    (let ([entry (car records)])
-      (if (equal? name (car (car entry)))
-          (profiler--entry-weight entry)
-        (profiler-api-test-weight (cdr records) name)))))
+(define (profiler-api-test-names log)
+  (let ([names ""])
+    (maphash (lambda (stack weight)
+               (set! names (string-append names (prin1-to-string stack))))
+             log)
+    names))
 
 (profiler-start 'mem)
-(unless (and (profiler-running-p)
-             (profiler-memory-running-p)
+(unless (and (profiler-running-p) (profiler-memory-running-p)
              (not (profiler-cpu-running-p)))
   (error "mem mode did not activate only the memory profiler"))
 (profiler-reset)
-(unless (profiler-memory-running-p)
-  (error "profiler-reset stopped the active sampler"))
+(profiler-start 'mem)
 (profiler-api-test-allocate)
-(define profiler-api-test-first (profiler-stop))
-(unless (and (not (profiler-running-p))
-             (eq? (profiler--profile-field profiler-api-test-first 3) 'mem)
-             (profiler-api-test-contains-name?
-              (profiler--profile-field profiler-api-test-first 6)
-              "profiler-api-test-allocate"))
-  (error "stopped memory profile has incorrect mode or stack attribution"))
+(profiler-stop)
+(when (profiler-running-p) (error "profiler-stop did not"))
+(unless (string-contains (buffer-name (current-buffer))
+                         "Memory-Profiler-Report")
+  (error "profiler-stop did not show its report"))
+(unless (eq? (key-binding "q") 'kill-buffer-and-window)
+  (error "q does not close the report"))
+(define profiler-api-test-profile (profiler-memory-profile))
+(unless (string-contains
+         (profiler-api-test-names
+          (profiler-profile-log profiler-api-test-profile))
+         "profiler-api-test-allocate")
+  (error "the allocating function is not in the memory profile"))
 
-(profiler-write-profile profiler-api-test-first
-                        "/tmp/glemax-profiler-api.profile")
-(define profiler-api-test-loaded
-  (profiler-read-profile "/tmp/glemax-profiler-api.profile"))
-(unless (equal? profiler-api-test-first profiler-api-test-loaded)
-  (error "saved profile did not round-trip"))
+(define profiler-api-test-file "/tmp/glemax-profiler-api.profile")
+(profiler-write-profile profiler-api-test-profile profiler-api-test-file nil)
+(unless (string=? (profiler-api-test-names
+                   (profiler-profile-log
+                    (profiler-read-profile profiler-api-test-file)))
+                  (profiler-api-test-names
+                   (profiler-profile-log profiler-api-test-profile)))
+  (error "a saved profile is not the same when read"))
 
 (profiler-start 'cpu)
-(unless (and (profiler-cpu-running-p)
-             (not (profiler-memory-running-p)))
-  (error "cpu mode did not stop memory sampling"))
+(unless (and (profiler-cpu-running-p) (not (profiler-memory-running-p)))
+  (error "cpu mode did not start only the CPU profiler"))
 (profiler-stop)
-
 (profiler-start 'cpu+mem)
 (unless (and (profiler-cpu-running-p) (profiler-memory-running-p))
-  (error "cpu+mem mode did not start both samplers"))
-(profiler-api-test-allocate)
-(define profiler-api-test-second (profiler-stop))
-(define profiler-api-test-diff
-  (profiler-compare-profiles profiler-api-test-second
-                             profiler-api-test-first))
-(unless (eq? (profiler--profile-field profiler-api-test-diff 3) 'diff)
-  (error "profile comparison did not produce a diff profile"))
-(let ([profiler-api-test-log-diff
-       (profiler--log-difference
-        '((("shared") . 9) (("left-only") . 3))
-        '((("shared") . 4) (("right-only") . 2)))])
-  (unless (and (= (profiler-api-test-weight profiler-api-test-log-diff
-                                             "shared")
-                  5)
-               (= (profiler-api-test-weight profiler-api-test-log-diff
-                                             "left-only")
-                  3)
-               (= (profiler-api-test-weight profiler-api-test-log-diff
-                                             "right-only")
-                  -2))
-    (error "profile comparison did not subtract matching and one-sided stacks")))
+  (error "cpu+mem mode did not start both profilers"))
+(profiler-stop)
 
-(profiler-report-profile profiler-api-test-first)
-(let ([report (get-buffer "*Profiler Report*")])
-  (unless report (error "profiler report buffer was not created"))
-  (set-buffer report)
-  (unless (string-contains? (buffer-substring 0 (buffer-size-current))
-                            "Monad arena allocation bytes")
-    (error "profiler-report-profile did not select the profile's memory view")))
-(profiler-report)
-(let ([report (get-buffer "*Profiler Report*")])
-  (set-buffer report)
-  (unless (string-contains? (buffer-substring 0 (buffer-size-current))
-                            "Monad arena allocation bytes")
-    (error "profiler-report did not select the active profile's mode")))
-
-(define profiler-api-test-tree-profile
-  (list 'profiler-profile 1 "tree-fixture" 'cpu (monotonic-time)
-        '((("outer" "inner" "leaf") . 4) (("other") . 2)) '()))
-(unless (and (string=? (car (car (profiler--tree-from-log
-                                  (profiler--profile-field
-                                   profiler-api-test-tree-profile 5)
-                                  f)))
-                       "outer")
-             (string=? (car (car (profiler--tree-from-log
-                                  (profiler--profile-field
-                                   profiler-api-test-tree-profile 5)
-                                  t)))
-                       "leaf"))
-  (error "forward/reverse call trees have incorrect roots"))
-
-(setq profiler-report-order 'descending)
-(profiler-report-profile profiler-api-test-tree-profile)
-(let ([report (get-buffer "*Profiler Report*")])
-  (set-buffer report)
-  (let ([text (buffer-substring 0 (buffer-size-current))])
-    (unless (and (string-contains? text "Profiler Report")
-                 (string-contains? text "outer")
-                 (string-contains? text "other"))
-      (error "Profiler-Report did not render its call-tree roots")))
-  (goto-char 0)
-  (next-line 5)
-  (keychord-process-key "TAB")
-  (unless (string-contains? (buffer-substring 0 (buffer-size-current))
-                            "inner")
-    (error "TAB-equivalent report toggle did not reveal child calls"))
-  (setq profiler-report--expanded '())
-  (profiler-report-refresh)
-  (goto-char 0)
-  (next-line 5)
-  (profiler-report-toggle-entry t)
-  (unless (string-contains? (buffer-substring 0 (buffer-size-current))
-                            "leaf")
-    (error "prefix report toggle did not expand all descendant calls"))
-  (profiler-report-render-reversed-calltree)
-  (unless (string-contains? (buffer-substring 0 (buffer-size-current))
-                            "Reverse Call Tree")
-    (error "reverse-tree report command did not rerender the report"))
-  (setq profiler-report-order 'ascending)
-  (profiler-report-refresh)
-  (let ([sorted-text (buffer-substring 0 (buffer-size-current))])
-    (unless (and (string-contains? sorted-text "other")
-                 (< (string-position sorted-text "other")
-                    (string-position sorted-text "leaf")))
-      (error "ascending report sort did not put the lighter entry first"))))
-
-(display "ok: profiler mode switching, reset, attribution, persistence, comparison, and report\n")
+(display "ok: profiler modes, attribution, report on stop and persistence\n")
 
 (define profiler-api-startup-report-path
   "/tmp/glemax-startup-profile-report.trace")

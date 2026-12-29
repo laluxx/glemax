@@ -1,0 +1,339 @@
+;;; replace.mon --- occur and lines that match, after replace.el  -*- mode: monad -*-
+
+(defface 'match '((((class color) (background light)) (:background "khaki1"))
+                  (t (:background "RoyalBlue3")))
+  "Face used to highlight matches permanently.")
+
+(define regexp-history nil "History list for some commands that read regexps.")
+
+(defun read-regexp (prompt &optional default)
+  "Read and return a regular expression as a string."
+  (let* ((offered (or default (car regexp-history)))
+         (text (read-from-minibuffer
+                (if offered (format "%s (default %s): " prompt offered)
+                  (concat prompt ": "))
+                "" 'regexp-history)))
+    (if (and offered (equal text "")) offered text)))
+
+;;; Occur
+
+(define occur-mode-map (make-sparse-keymap))
+(define next-error-last-buffer nil "The most recent buffer with locations.")
+
+(define-derived-mode occur-mode fundamental-mode "Occur"
+  "Major mode for output from \\[occur]."
+  (use-local-map occur-mode-map)
+  (setq truncate-lines t))
+
+(define occur--arguments nil "The last arguments of `occur', for `g'.")
+
+(defun occur--matching-lines (regexp nlines)
+  "Return a list of (LINE START TEXT MATCHES) of the current buffer."
+  (let ((found nil) (line 1) (at (point-min)))
+    (save-excursion
+      (goto-char (point-min))
+      (while (and (< (point) (point-max)) (re-search-forward regexp nil t))
+        (when (= (match-beginning 0) (match-end 0))
+          (goto-char (match-beginning 0)))
+        (goto-char (match-beginning 0))
+        (let* ((start (line-beginning-position)) (end (line-end-position))
+               (matches nil) (searching t))
+          (setq line (+ line (count-lines at start)))
+          (setq at start)
+          (goto-char start)
+          (while (and searching (<= (point) end)
+                      (re-search-forward regexp end t))
+            (setq matches (cons (cons (- (match-beginning 0) start)
+                                      (- (match-end 0) start))
+                                matches))
+            (when (= (match-beginning 0) (match-end 0))
+              (if (< (point) end) (forward-char 1) (setq searching nil))))
+          (setq found (cons (list line start (buffer-substring start end)
+                                  (reverse matches))
+                            found))
+          (goto-char (min (+ end 1) (point-max)))
+          (when (= end (point-max)) (goto-char (point-max))))))
+    (reverse found)))
+
+(defun occur (regexp &optional nlines)
+  "Show all lines in the current buffer containing a match for REGEXP.
+The lines are shown in a buffer named `*Occur*'.
+It serves as a menu to find any of the occurrences in this buffer.
+\\<occur-mode-map>\\[occur-mode-goto-occurrence] there goes to one."
+  (interactive (list (read-regexp "List lines matching regexp")
+                     current-prefix-arg))
+  (when (equal regexp "") (user-error "Occur doesn't work with the empty regexp"))
+  (let* ((source (current-buffer)) (lines (occur--matching-lines regexp nlines))
+         (matches (apply '+ 0 (mapcar (lambda (entry) (length (nth 3 entry)))
+                                      lines)))
+         (count (length lines)))
+    (setq occur--arguments (list regexp source))
+    (if (null lines)
+        (progn
+          (message "Searched 1 buffer; no matches for \"%s\"" regexp)
+          (let ((old (get-buffer "*Occur*")))
+            (when old (kill-buffer old))))
+      (let ((buffer (get-buffer-create "*Occur*")))
+        (with-current-buffer buffer
+          (%buffer-set-read-only nil)
+          (erase-buffer)
+          (occur-mode)
+          (insert (format "%d match%s%s for \"%s\" in buffer: %s\n"
+                          matches (if (= matches 1) "" "es")
+                          (if (= matches count) ""
+                            (format " in %d line%s" count
+                                    (if (= count 1) "" "s")))
+                          regexp (buffer-name source)))
+          (put-text-property (point-min) (- (point) 1) 'face 'underline)
+          (dolist (entry lines)
+            (let ((start (point)) text)
+              (insert (format "%7d:" (car entry)))
+              (put-text-property start (point) 'face 'shadow)
+              (setq text (point))
+              (insert (nth 2 entry) "\n")
+              (dolist (hit (nth 3 entry))
+                (when (< (car hit) (cdr hit))
+                  (put-text-property (+ text (car hit)) (+ text (cdr hit))
+                                     'face 'match)))
+              (put-text-property
+               start (point) 'occur-target
+               (with-current-buffer source
+                 (copy-marker (+ (nth 1 entry)
+                                 (car (car (nth 3 entry)))))))
+              (put-text-property start (- (point) 1) 'mouse-face 'highlight)))
+          (goto-char (point-min))
+          (set-buffer-modified-p nil)
+          (%buffer-set-read-only t))
+        (setq next-error-last-buffer buffer)
+        (display-buffer buffer)
+        (message "Searched 1 buffer; %d match%s for \"%s\"" matches
+                 (if (= matches 1) "" "es") regexp)))))
+
+(defun occur--target ()
+  "Return the marker of the occurrence of the current line."
+  (or (get-text-property (line-beginning-position) 'occur-target)
+      (user-error "No occurrence on this line")))
+
+(defun occur-mode-goto-occurrence ()
+  "Go to the occurrence specified by point, in another window."
+  (interactive)
+  (let ((target (occur--target)))
+    (unless (buffer-live-p (marker-buffer target))
+      (user-error "Buffer for this occurrence was killed"))
+    (switch-to-buffer-other-window (marker-buffer target))
+    (goto-char (marker-position target))))
+
+(defun occur-mode-display-occurrence ()
+  "Display in another window the occurrence the current line describes."
+  (interactive)
+  (let ((window (selected-window)))
+    (occur-mode-goto-occurrence)
+    (recenter)
+    (select-window window)))
+
+(defun occur-next (&optional n)
+  "Move to the Nth (default 1) next match in an Occur mode buffer."
+  (interactive "p")
+  (dotimes (i n)
+    (let ((here (point)))
+      (goto-char (line-end-position))
+      (unless (eobp) (forward-line 1))
+      (unless (get-text-property (point) 'occur-target)
+        (goto-char here)
+        (user-error "No more matches")))))
+
+(defun occur-prev (&optional n)
+  "Move to the Nth (default 1) previous match in an Occur mode buffer."
+  (interactive "p")
+  (dotimes (i n)
+    (let ((here (point)))
+      (forward-line -1)
+      (unless (get-text-property (point) 'occur-target)
+        (goto-char here)
+        (user-error "No earlier matches")))))
+
+(defun occur-revert ()
+  "Search again for the matches that this buffer lists."
+  (interactive)
+  (let ((arguments occur--arguments) (line (line-number-at-pos (point))))
+    (with-current-buffer (cadr arguments) (occur (car arguments)))
+    (goto-char (point-min))
+    (forward-line (- line 1))))
+
+(define-key occur-mode-map "RET" occur-mode-goto-occurrence)
+(define-key occur-mode-map "C-c C-c" occur-mode-goto-occurrence)
+(define-key occur-mode-map "o" occur-mode-goto-occurrence)
+(define-key occur-mode-map "C-o" occur-mode-display-occurrence)
+(define-key occur-mode-map "n" occur-next)
+(define-key occur-mode-map "p" occur-prev)
+(define-key occur-mode-map "M-n" occur-next)
+(define-key occur-mode-map "M-p" occur-prev)
+(define-key occur-mode-map "g" occur-revert)
+(define-key occur-mode-map "q" quit-window)
+
+(defun next-error--locations-p (buffer)
+  (with-current-buffer buffer
+    (memq major-mode '(occur-mode grep-mode xref--xref-buffer-mode))))
+
+;;; Next error
+;;
+;; A buffer with locations is one whose lines have an `occur-target', a marker,
+;; or a `location', (FILE LINE COLUMN).
+
+(defun next-error--source ()
+  "Return the buffer whose locations `next-error' visits."
+  (cond ((next-error--locations-p (current-buffer)) (current-buffer))
+        ((and next-error-last-buffer (buffer-live-p next-error-last-buffer))
+         next-error-last-buffer)
+        (t (user-error "No buffers contain error message locations"))))
+
+(defun next-error--at-point ()
+  (or (get-text-property (line-beginning-position) 'occur-target)
+      (get-text-property (line-beginning-position) 'location)))
+
+(defun next-error--visit (target)
+  "Show the location TARGET in a window that doesn't show the list."
+  (let ((list-window (selected-window)))
+    (if (consp target)
+        (progn
+          (switch-to-buffer-other-window (find-file-noselect (car target)))
+          (goto-char (point-min))
+          (forward-line (- (cadr target) 1))
+          (goto-char (min (+ (point) (or (caddr target) 0))
+                          (line-end-position))))
+      (switch-to-buffer-other-window (marker-buffer target))
+      (goto-char (marker-position target)))))
+
+(defun next-error (&optional arg reset)
+  "Visit next `next-error' message and corresponding source code.
+A prefix ARG specifies how many error messages to move;
+negative means move back to previous error messages.
+Just \\[universal-argument] as a prefix means start at the first error."
+  (interactive "P")
+  (let* ((source (next-error--source)) (start (or reset (consp arg)))
+         (count (if (or (null arg) (consp arg)) 1 (prefix-numeric-value arg)))
+         (step (if (< count 0) -1 1)) (left (abs count)) (target nil))
+    (setq next-error-last-buffer source)
+    (with-current-buffer source
+      (when start (goto-char (point-min)))
+      (let ((window (get-buffer-window source)) (here (point)))
+        (when (and window (not start))
+          (goto-char (window-point window)))
+        (while (> left 0)
+          (let ((moving t))
+            (while moving
+              (let ((at (line-beginning-position)))
+                (forward-line step)
+                (cond ((or (= at (line-beginning-position)) (eobp))
+                       (goto-char here)
+                       (user-error (if (> step 0) "Moved past last error"
+                                     "Moved back before first error")))
+                      ((next-error--at-point) (setq moving nil))))))
+          (setq left (- left 1)))
+        (setq target (next-error--at-point))
+        (goto-char (line-beginning-position))
+        (when window (set-window-point window (point)))))
+    (next-error--visit target)))
+
+(defun previous-error (&optional n)
+  "Visit previous `next-error' message and corresponding source code."
+  (interactive "p")
+  (next-error (- 0 (or n 1))))
+
+(defun first-error (&optional n)
+  "Restart at the first error, and visit corresponding source code."
+  (interactive "p")
+  (next-error (or n 1) t))
+
+;;; Hi-lock
+
+(defface 'hi-yellow '((t (:background "yellow1" :foreground "black")))
+  "Default face for hi-lock mode.")
+(defface 'hi-pink '((t (:background "pink" :foreground "black")))
+  "Face for hi-lock mode.")
+(defface 'hi-green '((t (:background "light green" :foreground "black")))
+  "Face for hi-lock mode.")
+(defface 'hi-blue '((t (:background "light blue" :foreground "black")))
+  "Face for hi-lock mode.")
+(defface 'hi-salmon '((t (:background "light salmon" :foreground "black")))
+  "Face for hi-lock mode.")
+(defface 'hi-aquamarine '((t (:background "aquamarine" :foreground "black")))
+  "Face for hi-lock mode.")
+
+(define hi-lock-face-defaults
+  '(hi-yellow hi-pink hi-green hi-blue hi-salmon hi-aquamarine)
+  "Default faces for hi-lock interactive functions.")
+
+(define hi-lock-interactive-patterns nil
+  "Patterns provided to hi-lock by user, a list of (REGEXP . FACE).")
+(make-variable-buffer-local 'hi-lock-interactive-patterns)
+
+(defun hi-lock--each-match (regexp function)
+  "Call FUNCTION with the start and end of each match for REGEXP."
+  (save-excursion
+    (goto-char (point-min))
+    (while (and (< (point) (point-max)) (re-search-forward regexp nil t))
+      (if (= (match-beginning 0) (match-end 0))
+          (if (eobp) nil (forward-char 1))
+        (funcall function (match-beginning 0) (match-end 0))))))
+
+(defun hi-lock--next-face ()
+  "Return the first of the default faces that isn't in use."
+  (let ((used (mapcar cdr hi-lock-interactive-patterns)) (face nil))
+    (dolist (candidate hi-lock-face-defaults)
+      (unless (or face (memq candidate used)) (setq face candidate)))
+    (or face (car hi-lock-face-defaults))))
+
+(defun unhighlight-regexp--1 (regexp)
+  "Remove the highlighting of REGEXP."
+  (let ((entry (assoc regexp hi-lock-interactive-patterns)))
+    (when entry
+      (hi-lock--each-match
+       regexp (lambda (start end)
+                (font-lock--remove-face-from-text-property
+                 start end 'face (cdr entry))))
+      (setq hi-lock-interactive-patterns
+            (filter (lambda (other) (not (eq other entry)))
+                    hi-lock-interactive-patterns)))))
+
+(defun highlight-regexp (regexp &optional face)
+  "Set face of each match of REGEXP to FACE.
+Use the next unused face of `hi-lock-face-defaults' unless FACE is given."
+  (interactive (list (read-regexp "Regexp to highlight") nil))
+  (let ((face (or face (hi-lock--next-face))))
+    (unhighlight-regexp--1 regexp)
+    (hi-lock--each-match regexp
+                         (lambda (start end)
+                           (add-face-text-property start end face)))
+    (setq hi-lock-interactive-patterns
+          (cons (cons regexp face) hi-lock-interactive-patterns))))
+
+(defun highlight-phrase (regexp &optional face)
+  "Set face of each match of phrase REGEXP to FACE.
+Blanks in REGEXP match any whitespace, and case is ignored."
+  (interactive (list (read-regexp "Phrase to highlight") nil))
+  (highlight-regexp (replace-regexp-in-string " +" "[ \t\n]+" regexp) face))
+
+(defun highlight-lines-matching-regexp (regexp &optional face)
+  "Set face of all lines containing a match of REGEXP to FACE."
+  (interactive (list (read-regexp "Regexp to highlight line") nil))
+  (highlight-regexp (concat "^.*\\(?:" regexp "\\).*$") face))
+
+(defun highlight-symbol-at-point ()
+  "Highlight each instance of the symbol at point."
+  (interactive)
+  (let ((symbol (symbol-at-point)))
+    (unless symbol (user-error "No symbol at point"))
+    (highlight-regexp (concat "\\_<" (regexp-quote (format "%s" symbol))
+                              "\\_>"))))
+
+(defun unhighlight-regexp (regexp)
+  "Remove highlighting of each match to REGEXP set by hi-lock."
+  (interactive
+   (list (if hi-lock-interactive-patterns
+             (completing-read "Regexp to unhighlight: "
+                              (mapcar car hi-lock-interactive-patterns)
+                              nil t nil nil
+                              (car (car hi-lock-interactive-patterns)))
+           (user-error "No highlighting to remove"))))
+  (unhighlight-regexp--1 regexp))

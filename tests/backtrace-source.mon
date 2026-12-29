@@ -1,4 +1,5 @@
 (primitive-load "init.mon")
+(debugger-keep-calls t)
 (primitive-load "tests/fixtures/backtrace-source.mon")
 (keychord-process-key "C-c S")
 (set-buffer (get-buffer "*Backtrace*"))

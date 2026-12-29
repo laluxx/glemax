@@ -24,6 +24,6 @@
 
 (check "built in" (list (key-binding "C-f") (key-binding "C-x C-f")) '(forward-char find-file))
 
-(check "undefined command" (condition-case problem (progn (global-set-key (kbd "C-c z") 'no-such-command) 'bound) (error 'refused)) 'refused)
+(check "a command defined later" (condition-case problem (progn (global-set-key (kbd "C-c z") 'no-such-command) 'bound) (error 'refused)) 'bound)
 
 (display "ok: global-set-key, local-set-key, define-key and key-binding work as in Emacs\n")

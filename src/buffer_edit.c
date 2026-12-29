@@ -1,4 +1,8 @@
+#include "fontify.h"
+#include "hooks.h"
+#include "monad_image.h"
 #include "buffer_edit.h"
+#include "narrow.h"
 #include "buffer.h"
 #include "faces.h"
 #include "frame.h"
@@ -276,25 +280,57 @@ static void adjust_window_points(Buffer *buffer, size_t pos, ptrdiff_t delta) {
   } while (frame && frame != head);
 }
 
+/* OLD_LENGTH is SIZE_MAX if there is no such argument. */
+static void run_change_hook(const char *hook, size_t start, size_t end,
+                            size_t old_length) {
+  if (glemax_monad_image_binding_is_nil(lisp_monad_image(), hook))
+    return;
+  Lisp from = lisp_from_size_t(start), to = lisp_from_size_t(end);
+  if (old_length == SIZE_MAX) {
+    run_hook2(hook, from, to);
+  } else {
+    Lisp length = lisp_from_size_t(old_length);
+    run_hook3(hook, from, to, length);
+    lisp_drop(&length);
+  }
+  lisp_drop(&from);
+  lisp_drop(&to);
+}
+
+/* Text goes in after a character that is read-only only if it is
+ * `rear-nonsticky', and before one unless it is `front-sticky'.  The prompt of
+ * the minibuffer has neither: there it may not go before one. */
+static bool insertion_is_read_only(Buffer *buffer, size_t pos,
+                                   Lisp read_only) {
+  static Lisp s_rear, s_front;
+  bool after = lisp_is_true(get_text_property(buffer, pos, read_only));
+  Window *mini = selected_frame ? selected_frame->wm.minibuffer_window : NULL;
+  if (mini && mini->buffer == buffer)
+    return after;
+  if (pos > 0 &&
+      lisp_is_true(get_text_property(buffer, pos - 1, read_only)) &&
+      !lisp_is_true(get_text_property(
+          buffer, pos - 1, lisp_cached_symbol(&s_rear, "rear-nonsticky"))))
+    return true;
+  return after && lisp_is_true(get_text_property(
+                      buffer, pos, lisp_cached_symbol(&s_front, "front-sticky")));
+}
+
 static bool edit_is_read_only(Buffer *buffer, size_t pos, size_t delete_chars,
                               size_t insert_chars) {
-  if (buffer->read_only) {
+  static Lisp s_readonly;
+  lisp_cached_symbol(&s_readonly, "read-only");
+  bool text =
+      (delete_chars && is_range_readonly(buffer, pos, pos + delete_chars)) ||
+      (insert_chars && insertion_is_read_only(buffer, pos, s_readonly));
+  if ((!buffer->read_only && !text) ||
+      lisp_get_bool("inhibit-read-only", false))
+    return false;
+  if (buffer->read_only)
     message("Buffer is read-only: #<buffer %s>", buffer->name);
-    return true;
-  }
-  if (delete_chars && is_range_readonly(buffer, pos, pos + delete_chars)) {
+  else
     message("Text is read-only");
-    return true;
-  }
-  if (insert_chars) {
-    static Lisp s_readonly = 0;
-    lisp_cached_symbol(&s_readonly, "read-only");
-    if (lisp_is_true(get_text_property(buffer, pos, s_readonly))) {
-      message("Text is read-only");
-      return true;
-    }
-  }
-  return false;
+  return true;
 }
 
 void buffer_edit_transaction_begin(Buffer *buffer) {
@@ -335,6 +371,14 @@ bool buffer_edit_replace(Buffer *buffer, size_t pos, size_t delete_chars,
       return false;
     if (delete_chars > text_len - pos)
       delete_chars = text_len - pos;
+    if (buffer_narrowed(buffer) && (flags & BUFFER_EDIT_CHECK_READ_ONLY)) {
+      /* Commands change nothing they can't see. */
+      size_t stop = pos + delete_chars;
+      size_t begin = buffer_begin(buffer), end = buffer_end(buffer);
+      pos = pos < begin ? begin : pos > end ? end : pos;
+      stop = stop < pos ? pos : stop > end ? end : stop;
+      delete_chars = stop - pos;
+    }
     if (!insert_text)
       insert_bytes = 0;
     insert_chars =
@@ -342,6 +386,11 @@ bool buffer_edit_replace(Buffer *buffer, size_t pos, size_t delete_chars,
     if ((flags & BUFFER_EDIT_CHECK_READ_ONLY) &&
         edit_is_read_only(buffer, pos, delete_chars, insert_chars))
       return false;
+    if (buffer == current_buffer && (delete_chars || insert_chars))
+      run_change_hook("before-change-functions", pos, pos + delete_chars,
+                      SIZE_MAX);
+    if (buffer_narrowed(buffer))
+      narrow_apply_edit(buffer, pos, delete_chars, insert_chars);
   }
   if (!delete_chars && !insert_chars)
     return true;
@@ -440,18 +489,24 @@ bool buffer_edit_replace(Buffer *buffer, size_t pos, size_t delete_chars,
     TRACE_SCOPE(TRACE_EDIT_POSITIONS);
     if (buffer->region.mark >= 0) {
       size_t mark = (size_t)buffer->region.mark;
-      if (delete_chars)
+      if (delete_chars && insert_chars && mark >= delete_end)
+        mark = mark - delete_chars + insert_chars;
+      else if (delete_chars && insert_chars)
+        mark = mark > pos ? pos : mark;
+      else if (delete_chars)
         adjust_position_delete(&mark, pos, delete_end);
-      if (insert_chars)
+      else
         adjust_position_insert(&mark, pos, insert_chars, false);
       buffer->region.mark = (ssize_t)mark;
     }
   }
   {
     TRACE_SCOPE(TRACE_EDIT_MARKERS);
-    if (delete_chars)
+    if (delete_chars && insert_chars)
+      marker_adjust_replace(buffer, pos, delete_end, insert_chars);
+    else if (delete_chars)
       marker_adjust_delete(buffer, pos, delete_end);
-    if (insert_chars)
+    else
       marker_adjust_insert(buffer, pos, insert_chars);
   }
 
@@ -475,6 +530,10 @@ bool buffer_edit_replace(Buffer *buffer, size_t pos, size_t delete_chars,
       textprop_adjust_delete(buffer, pos, delete_end);
     if (insert_chars)
       textprop_adjust_insert(buffer, pos, insert_chars);
+    if (buffer->overlays.count) {
+      overlays_adjust_delete(buffer, pos, delete_end);
+      overlays_adjust_insert(buffer, pos, insert_chars);
+    }
     if (properties_to_restore && insert_chars)
       textprop_snapshot_restore(buffer, pos, properties_to_restore);
   }
@@ -504,18 +563,19 @@ bool buffer_edit_replace(Buffer *buffer, size_t pos, size_t delete_chars,
   if ((flags & BUFFER_EDIT_VISUAL_EVENT) && insert_chars)
     record_shader_insert_event(buffer, pos, insert_chars);
 
+  buffer->edit_serial++; // What the caches below are for
   {
     TRACE_SCOPE(TRACE_EDIT_CACHE);
     newline_cache_apply_edit(buffer, pos, delete_chars, insert_text,
                              insert_bytes, insert_chars);
     wrap_cache_apply_edit(buffer, pos, delete_chars, insert_chars);
+    fontify_note_edit(buffer, pos, delete_chars, insert_chars);
   }
   {
     TRACE_SCOPE(TRACE_EDIT_STATE);
     buffer->last_edit_pos = pos;
     buffer->last_edit_insert_chars = insert_chars;
     buffer->last_edit_delete_chars = delete_chars;
-    buffer->edit_serial++;
     buffer->modified = true;
     if (buffer->undo_state && (flags & BUFFER_EDIT_RECORD_UNDO)) {
       if (buffer->edit_transaction_depth)
@@ -531,15 +591,8 @@ bool buffer_edit_replace(Buffer *buffer, size_t pos, size_t delete_chars,
 
   if (buffer == current_buffer) {
     TRACE_SCOPE(TRACE_EDIT_HOOK);
-    Lisp change_args[] = {
-        lisp_from_size_t(pos),
-        lisp_from_size_t(pos + insert_chars),
-        lisp_from_size_t(delete_chars),
-    };
-    run_scheme_hook3("after-change-functions", change_args[0], change_args[1],
-                     change_args[2]);
-    for (size_t i = 0; i < 3; i++)
-      lisp_drop(&change_args[i]);
+    run_change_hook("after-change-functions", pos, pos + insert_chars,
+                    delete_chars);
   }
 
   textprop_snapshot_free(&preserved_properties);

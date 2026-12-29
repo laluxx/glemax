@@ -6,6 +6,13 @@
 
 extern const char *test_last_runtime_callback_error;
 
+/* What the image uses from files that are not linked here. */
+void profiler_keep_call_stack(bool keep) { (void)keep; }
+void lisp_wrong_type_arg(const char *subr, int argno, Lisp value) {
+    (void)value;
+    lisp_errorf(subr, "Wrong type argument %d", argno);
+}
+
 static unsigned bridge_reentry_calls;
 
 static Lisp bridge_reenter(Lisp procedure) {

@@ -27,6 +27,34 @@
       (point)
       (line-beginning-position 2)))
 
+;; `transpose-lines' leaves point after both lines, as Emacs does; this keeps it
+;; on the line that moves.
+(define (laluxx--move-line arg)
+  "Move the current line ARG lines down, or up if ARG is negative."
+  (let* ([column (current-column)]
+         [beg (line-beginning-position)]
+         [end (line-beginning-position 2)]
+         [line (buffer-substring beg end)]
+         [ends? (string-suffix? "\n" line)])
+    (goto-char beg)
+    (when (and (= 0 (forward-line arg)) (or ends? (< arg 0)))
+      (let ([to (point)])
+        (cond
+         [(< arg 0)
+          (delete-region beg end)
+          (goto-char to)
+          (insert (if ends? line (string-append line "\n")))
+          (goto-char to)]
+         [else
+          (goto-char (line-beginning-position 2))
+          (let ([last? (not (bolp))])
+            (when last? (insert "\n"))
+            (let ([start (point)])
+              (insert (if last? (substring line 0 (- (string-length line) 1)) line))
+              (goto-char start)))
+          (delete-region beg end)])))
+    (laluxx--move-to-column column)))
+
 (define (laluxx/transpose arg)
   "Transpose the current line or active region by ARG lines."
   (if (mark-active?)
@@ -64,7 +92,7 @@
         (exchange-point-and-mark)
         (laluxx--move-to-column column)
         (setq deactivate-mark f))
-    (transpose-lines arg)))
+    (laluxx--move-line arg)))
 
 (keymap-global-set "C-S-n" (lambda () (interactive) (laluxx/transpose 1)))
 (keymap-global-set "C-S-p" (lambda () (interactive) (laluxx/transpose -1)))
@@ -86,8 +114,8 @@
 (keymap-global-set "C-<right>" forward-word)
 (keymap-global-set "C-<left>" backward-word)
 (keymap-global-set "M-d" kill-word)
-(keymap-global-set "C-e" end-of-line)
-(keymap-global-set "C-a" beginning-of-line)
+(keymap-global-set "C-e" move-end-of-line)
+(keymap-global-set "C-a" move-beginning-of-line)
 (keymap-global-set "C-A" beginning-of-visual-line)
 (keymap-global-set "C-E" end-of-visual-line)
 (keymap-global-set "M-<" beginning-of-buffer)
@@ -225,7 +253,7 @@
       (keymap-global-set (String (Char code)) self-insert-command)
       (loop (+ code 1))))]) (loop 160))
 
-  (keymap-global-set "TAB" self-insert-command)
+  (keymap-global-set "TAB" indent-for-tab-command)
   (keymap-global-set "SPC" self-insert-command))
 
 (setup-self-insert-keys)
@@ -752,7 +780,7 @@ a t value in your init file, non pixelwise resizing doesn't work on wayland.")
 
 (make-variable-buffer-local 'default-directory)
 (define startup-default-directory
-  (string-append (expand-file-name "./") "/"))
+  (file-name-as-directory (expand-file-name "./")))
 (set-default! 'default-directory startup-default-directory)
 (setq-impl 'default-directory startup-default-directory)
 (make-variable-buffer-local 'fringe-indicator-alist)
@@ -998,7 +1026,6 @@ map keeps accepting the same adjustment keys until another command is used."
 (keymap-global-set "C-x C-0" text-scale-adjust)
 
 
-(define text-mode-map (make-sparse-keymap))
 (define fill-column 80)
 
 (define (text-test-1)
@@ -1010,14 +1037,6 @@ map keeps accepting the same adjustment keys until another command is used."
 ;; Preserve the original demo bindings while the C-c p conflict is resolved.
 (define-key text-mode-map "C-c 1" text-test-1)
 (define-key text-mode-map "C-c 2" text-test-2)
-
-
-(define text-mode
-  (lambda ()
-    "Major mode for editing text."
-    (use-local-map text-mode-map)
-    (setq fill-column 80)
-    (message "Text mode enabled")))
 
 
 (define (test-faces interval-length)
@@ -1049,7 +1068,6 @@ INTERVAL-LENGTH specifies how many characters each face segment should be."
 (load-theme 'kaolin-galaxy)
 (primitive-load "lisp/rainbow-mode.mon")
 (primitive-load "lisp/rainbow-delimiters.mon")
-(primitive-load "lisp/diredfl.mon")
 (primitive-load "lisp/info.mon")
 (primitive-load "lisp/live-markers.mon")
 (primitive-load "lisp/hl-todo.mon")
@@ -1059,6 +1077,15 @@ INTERVAL-LENGTH specifies how many characters each face segment should be."
   (when hl-todo--global-enabled
     (hl-todo--turn-on-if-desired)))
 (add-hook 'prog-mode-hook 'enable-rainbow-delimiters-in-prog-mode)
+;; Headings in comments: /// and more in C, ;;; in Lisp, ### in Python.  TAB on
+;; one folds it, S-TAB folds everything, C-c C-n and C-c C-p move between them.
+(setq porg-blocks-files '("file.ciao"))
+(setq porg-blocks-padding 2)
+(add-hook 'prog-mode-hook 'porg-mode)
+(add-hook 'yaml-mode-hook 'porg-mode)
+
+;; Stopping the profiler shows what it found.
+(setq profiler-report-on-stop t)
 (define scratch-mode-map (make-sparse-keymap))
 (define-key scratch-mode-map "C-j" eval-print-last-sexp)
 (define-derived-mode scratch-mode scheme-mode "Scratch"
@@ -1083,7 +1110,8 @@ INTERVAL-LENGTH specifies how many characters each face segment should be."
       (scratch-mode)
       (rainbow-mode 1))
     result))
-(set-procedure-property! scratch-aware-switch-to-buffer 'interactive-spec "b")
+(set-procedure-property! scratch-aware-switch-to-buffer 'interactive-spec
+                         "BSwitch to buffer: ")
 (keymap-global-set "C-x b" scratch-aware-switch-to-buffer)
 
 (define (scratch-buffer)
@@ -1096,42 +1124,115 @@ INTERVAL-LENGTH specifies how many characters each face segment should be."
 (set-procedure-property! scratch-buffer 'interactive-spec "")
 (set-procedure-property! eval-print-last-sexp 'interactive-spec "P")
 
-(defface 'marginalia-key
-  '((t (:inherit font-lock-keyword-face)))
-  "Face used to highlight keys in completion annotations.")
-(defface 'marginalia-size
-  '((t (:inherit marginalia-number)))
-  "Face used to highlight sizes in completion annotations.")
-(defface 'marginalia-date
-  '((t (:inherit marginalia-key)))
-  "Face used to highlight dates in completion annotations.")
-(defface 'marginalia-mode
-  '((t (:inherit marginalia-key)))
-  "Face used to highlight buffer major modes in completion annotations.")
-(defface 'marginalia-file-priv-read
-  '((t (:inherit font-lock-type-face)))
-  "Face used to highlight the permissions of a file.")
-(defface 'marginalia-type
-  '((t (:foreground "#ef6787")))
-  "Face used to highlight types.")
-(defface 'marginalia-string
-  '((t (:inherit font-lock-string-face)))
-  "Face used to highlight string values.")
-(defface 'marginalia-null
-  '((t (:inherit font-lock-comment-face)))
-  "Face used to highlight null or unbound variable values.")
-(defface 'marginalia-documentation
-  '((t (:inherit font-lock-doc-face)))
-  "Face used to highlight documentation strings.")
-(defface 'marginalia-file-name
-  '((t (:inherit marginalia-documentation)))
-  "Face used to highlight file names.")
-(defface 'marginalia-number
-  '((t (:foreground "#41b0f3")))
-  "Face used to highlight numeric values.")
-(defface 'marginalia-value
-  '((t (:foreground "#eed891")))
-  "Face used to highlight general variable values.")
+;;; Dired: colors, icons and no uninteresting files, as in my Emacs
+(diredfl-global-mode 1)
+(setq dired-omit-files (concat dired-omit-files "\\|\\.d\\'"))
+(defun laluxx-dired-setup ()
+  (nerd-icons-dired-mode 1)
+  (dired-omit-mode 1))
+(add-hook 'dired-mode-hook 'laluxx-dired-setup)
+(dired-auto-revert-mode 1)
+
+(defun laluxx/dired--shebang-interpreter (file)
+  "Return the interpreter named on FILE's #! line, or nil."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (goto-char (point-min))
+    (let ((line (buffer-substring (point) (line-end-position))))
+      (and (string-prefix-p "#!" line) (string-trim (substring line 2))))))
+
+(defun laluxx/dired--build-run-command (file)
+  "Return the shell command that runs FILE.
+A Makefile is given to make, with arguments that are asked for.  An executable
+file or an AppImage runs by itself, and others with what their #! line names."
+  (let ((quoted (shell-quote-argument file)))
+    (cond ((equal (file-name-nondirectory file) "Makefile")
+           (string-trim (concat "make " (read-string "make arguments: "))))
+          ((string-match "\\.appimage\\'" (downcase file))
+           ;; Most of these want a keyring.
+           (concat "busctl --user call org.freedesktop.DBus /org/freedesktop/DBus"
+                   " org.freedesktop.DBus StartServiceByName su"
+                   " org.freedesktop.secrets 0 >/dev/null 2>&1; chmod +x "
+                   quoted " && " quoted))
+          ((file-executable-p file) quoted)
+          (t (concat (or (laluxx/dired--shebang-interpreter file)
+                         (user-error "%s has no shebang and isn't executable" file))
+                     " " quoted)))))
+
+(defun laluxx/dired-run-file-at-point ()
+  "Run the file at point in Dired, and show its output."
+  (interactive)
+  (let ((file (or (dired--current-file-full-path)
+                  (user-error "No file on this line"))))
+    (when (file-directory? file) (user-error "%s is a directory" file))
+    (compile--run (laluxx/dired--build-run-command file)
+                  (file-name-directory file)
+                  (format "*run: %s*" (file-name-nondirectory file)))))
+(define-key dired-mode-map "r" 'laluxx/dired-run-file-at-point)
+
+;; Saving a file in a new directory creates that directory.
+(setq create-missing-directories t)
+
+(global-ewm-mode 1)
+
+(global-set-key "C-x 8 n" 'nerd-icons-insert)
+(nerd-icons-set-directory "\\.git" "nf-cod-github_alt" 'font-lock-comment-face)
+(nerd-icons-set-extension "apl" "nf-dev-apl" 'nerd-icons-green)
+(nerd-icons-set-extension "luau" "nf-seti-lua" 'nerd-icons-dblue)
+(nerd-icons-set-extension "mon" "nf-fa-modx" 'nerd-icons-blue)
+(nerd-icons-set-extension "ny" "nf-fa-lemon" 'nerd-icons-yellow)
+(nerd-icons-set-extension "gyp" "nf-cod-json" 'nerd-icons-yellow)
+(nerd-icons-set-extension "xhtml" "nf-dev-html5" 'nerd-icons-orange)
+(nerd-icons-set-extension "typ" "nf-linux-typst" 'nerd-icons-blue-alt)
+(nerd-icons-set-extension "ll" "nf-dev-llvm" 'nerd-icons-blue)
+(nerd-icons-set-extension "glth" "nf-md-pentagram" 'nerd-icons-dred)
+(nerd-icons-set-extension "amor" "nf-md-bottle_tonic_skull" 'nerd-icons-green)
+(nerd-icons-set-extension "bc" "nf-md-hexadecimal" 'nerd-icons-dsilver)
+(nerd-icons-set-extension "janet" "nf-md-code_parentheses" 'nerd-icons-yellow)
+(nerd-icons-set-extension "mate" "nf-md-lambda" 'nerd-icons-red)
+(nerd-icons-set-extension "s" "nf-seti-asm" 'nerd-icons-silver)
+(nerd-icons-set-extension "diff" "nf-oct-diff" 'nerd-icons-green)
+(nerd-icons-set-file "^places$" "nf-fa-arrow_pointer")
+(nerd-icons-set-file "^recentf$" "nf-fa-file_arrow_up")
+(nerd-icons-set-file "^history$" "nf-md-progress_clock" 'nerd-icons-blue-alt)
+(nerd-icons-set-extension "imp" "nf-md-emoticon_devil" 'nerd-icons-purple)
+(nerd-icons-set-extension "odin" "nf-cod-debug_restart_frame" 'nerd-icons-blue)
+(nerd-icons-set-extension "jade" "nf-pom-external_interruption" 'nerd-icons-yellow)
+(nerd-icons-set-extension "sxp" "nf-md-code_parentheses" 'nerd-icons-yellow)
+(nerd-icons-set-mode 'erc-mode "nf-md-chat_processing")
+(nerd-icons-set-mode 'hexl-mode "nf-md-hexadecimal")
+(nerd-icons-set-mode 'objdump-mode "nf-fae-hexagon" 'nerd-icons-red)
+(nerd-icons-set-mode 'haskell-interactive-mode "nf-fa-undo" 'nerd-icons-red)
+
+(defvar laluxx-language-faces
+  '(("\\.[ch]\\'" . nerd-icons-blue) ("\\.[ch]pp\\'" . nerd-icons-dblue)
+    ("\\.rs\\'" . nerd-icons-dred) ("\\`go\\.mod\\'" . nerd-icons-lcyan)
+    ("\\.zig\\'" . nerd-icons-yellow) ("\\.el\\'" . nerd-icons-purple)
+    ("\\.clj\\'" . nerd-icons-lgreen) ("\\.rkt\\'" . nerd-icons-red)
+    ("\\.mon\\'" . nerd-icons-purple-alt) ("\\.hs\\'" . nerd-icons-lpurple)
+    ("\\.ml\\'" . nerd-icons-dorange) ("\\.py\\'" . nerd-icons-dgreen)
+    ("\\.rb\\'" . nerd-icons-red) ("\\.lua\\'" . nerd-icons-blue)
+    ("\\.js\\'\\|\\`package\\.json\\'" . nerd-icons-yellow)
+    ("\\.ts\\'" . nerd-icons-lblue) ("\\.java\\'" . nerd-icons-dmaroon)
+    ("\\.scala\\'" . nerd-icons-dred) ("\\.kt\\'" . nerd-icons-lpurple)
+    ("\\.cr\\'" . nerd-icons-silver) ("\\.ex\\'" . nerd-icons-dpurple)
+    ("\\.nim\\'" . nerd-icons-lyellow))
+  "The icon colors of repositories with files that match a regexp.")
+
+(defun laluxx-language-face (names languages)
+  "Return the face of the first of LANGUAGES that one of the file NAMES is in."
+  (cond ((null languages) 'nerd-icons-orange)
+        ((seq-some (lambda (name) (string-match (car (car languages)) name)) names)
+         (cdr (car languages)))
+        (t (laluxx-language-face names (cdr languages)))))
+
+(defun laluxx-project-face (directory)
+  "Return the face for the icon of the repository DIRECTORY, by its language."
+  (let ((source (concat directory "/src")))
+    (laluxx-language-face
+     (directory-files (if (file-directory-p source) source directory))
+     laluxx-language-faces)))
+(setq nerd-icons-project-face-function 'laluxx-project-face)
 
 (set-face-attribute 'default f :shader-on-delete f)
 
@@ -1160,6 +1261,8 @@ INTERVAL-LENGTH specifies how many characters each face segment should be."
 (setq vertico-count 20)
 (setq completion-styles '(orderless basic))
 (vertico-mode 1)
+(define-key vertico-minibuffer-mode-map "C-c n" vertico-last)
+(define-key vertico-minibuffer-mode-map "C-c p" vertico-first)
 
 
 

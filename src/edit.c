@@ -1,17 +1,25 @@
+#define _GNU_SOURCE
+#include "electric.h"
+#include "line_numbers.h"
+#include "hooks.h"
 #include "edit.h"
+#include "indent.h"
+#include "kmacro.h"
+#include "marks.h"
 #include "editing.h"
 #include "buffer.h"
 #include "buffer_edit.h"
 #include "faces.h"
 #include "fileio.h"
 #include "frame.h"
-#include "keychords.h"
+#include "function_keys.h"
 #include "lisp.h"
 #include "minibuf.h"
 #include "trace.h"
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <wctype.h>
 
 const char *last_notation = NULL;
@@ -39,16 +47,12 @@ static Lisp edit_symbol(Lisp *slot, const char *name) {
   return *slot;
 }
 
-#define USER_EDIT_FLAGS                                                        \
-  (BUFFER_EDIT_RECORD_UNDO | BUFFER_EDIT_CHECK_READ_ONLY |                     \
-   BUFFER_EDIT_VISUAL_EVENT)
-
 void read_only_mode() {
   current_buffer->read_only = !current_buffer->read_only;
 }
 
 static void run_post_self_insert_hook() {
-  run_scheme_hook("post-self-insert-hook");
+  run_hook("post-self-insert-hook");
 }
 
 static void hide_cursor_if_available(void) {
@@ -187,7 +191,7 @@ static bool build_kill_payload(size_t start, size_t end, bool prepend,
   return true;
 }
 
-static void insert_repeated(const char *text, int insert_count) {
+void insert_times(const char *text, int insert_count) {
   if (!text || insert_count <= 0)
     return;
   size_t len = strlen(text);
@@ -232,7 +236,7 @@ void insert(const char *text) {
    * prefix argument must never multiply its input.  Repetition belongs to
    * `self-insert-command' (and to the handful of commands that explicitly
    * define prefix repetition). */
-  insert_repeated(text, 1);
+  insert_times(text, 1);
 }
 
 bool quoted_insert_pending = false;
@@ -260,190 +264,75 @@ bool quoted_insert_interceptor(int key, int action, int mods) {
   return true;
 }
 
-// Add this function in main.c or edit.c
-// Helper function to check if there are unmatched closing characters of a
-// specific type after point
-static bool has_unmatched_closing_after(Buffer *buffer, size_t point,
-                                        char opening, char closing) {
-  size_t buf_len = rope_char_length(buffer->rope);
-  if (point >= buf_len)
-    return false;
-
-  int balance = 0;
-
-  // Scan from beginning to current point to get initial balance
-  rope_iter_t iter;
-  rope_iter_init(&iter, buffer->rope, 0);
-  uint32_t ch;
-
-  while (iter.char_pos < point) {
-    if (!rope_iter_next_char(&iter, &ch))
+/* What COUNT characters typed in Overwrite mode replace.  A tab stays until
+ * they fill it. */
+static void delete_overwritten(int count) {
+  size_t start = current_buffer->pt, end = start;
+  size_t limit = buffer_end(current_buffer);
+  size_t column = current_column(), width = buffer_tab_width();
+  while (count-- > 0 && end < limit) {
+    uint32_t next = rope_char_at(current_buffer->rope, end);
+    if (next == '\n')
       break;
-
-    if (ch == (uint32_t)opening) {
-      balance++;
-    } else if (ch == (uint32_t)closing) {
-      balance--;
-    }
+    if (next != '\t' || (column + 1) % width == 0)
+      end++;
+    column++;
   }
-
-  // Now scan from point to end, checking if balance ever goes negative
-  while (iter.char_pos < buf_len) {
-    if (!rope_iter_next_char(&iter, &ch))
-      break;
-
-    if (ch == (uint32_t)opening) {
-      balance++;
-    } else if (ch == (uint32_t)closing) {
-      balance--;
-      // If balance goes negative, we found an unmatched closing char
-      if (balance < 0) {
-        rope_iter_destroy(&iter);
-        return true;
-      }
-    }
+  if (end > start) {
+    undo_record_position(current_buffer, start);
+    buffer_edit_delete(current_buffer, start, end - start, USER_EDIT_FLAGS);
   }
+}
 
-  rope_iter_destroy(&iter);
-  return false;
+static void hide_pointer(void) {
+  if (!lisp_hot_bool(LISP_HOT_BOOL_MAKE_POINTER_INVISIBLE) ||
+      !lisp_hot_bool(LISP_HOT_BOOL_POINTER_VISIBLE))
+    return;
+  hide_cursor_if_available();
+  lisp_c_define("pointer-visible", LISP_NIL);
+}
+
+/* The only character of TEXT, or 0. */
+static uint32_t single_character(const char *text) {
+  size_t bytes = 0;
+  uint32_t c = utf8_decode(text, strlen(text), &bytes);
+  return bytes && !text[bytes] ? c : 0;
 }
 
 // TODO OBSIDIAN Capslock doesn't work
 // CAPS j notation should come as J
-void self_insert_command() {
-  bool delete_selection_mode =
-      lisp_hot_bool(LISP_HOT_BOOL_DELETE_SELECTION_MODE);
-  if (delete_selection_mode && current_buffer->region.active) {
-    delete_active_region();
-  } else {
-    deactivate_mark(); // TODO Replace region if...
-  }
-
-  clear_minibuffer_message();
-
-  int arg = get_prefix_arg();
-  int repeat = arg == 0 ? 0 : abs(arg);
-  if (repeat == 0)
+static void insert_typed(void) {
+  if (!last_notation) /* Called from Lisp before any key was typed */
     return;
-
-  // Translate special key notations to actual characters
-  const char *text_to_insert = last_notation;
-  char special_char[2] = {0};
-
-  if (strcmp(last_notation, "SPC") == 0 || strcmp(last_notation, " ") == 0) {
-    special_char[0] = ' ';
-    text_to_insert = special_char;
-  } else if (strcmp(last_notation, "TAB") == 0) {
-    special_char[0] = '\t';
-    text_to_insert = special_char;
+  int times = abs(get_prefix_arg());
+  const char *text = strcmp(last_notation, "SPC") == 0   ? " "
+                     : strcmp(last_notation, "TAB") == 0 ? "\t"
+                                                         : last_notation;
+  clear_minibuffer_message();
+  if (times && lisp_hot_bool(LISP_HOT_BOOL_ELECTRIC_PAIR_MODE) &&
+      electric_pair_insert(single_character(text), text, times)) {
+    hide_pointer();
+    return;
   }
+  if (lisp_hot_bool(LISP_HOT_BOOL_DELETE_SELECTION_MODE) &&
+      current_buffer->region.active)
+    delete_active_region();
+  else
+    deactivate_mark();
+  if (!times)
+    return;
+  if (current_buffer->overwrite && *text != '\n')
+    delete_overwritten(times);
+  insert_times(text, times);
+  hide_pointer();
+}
 
-  bool electric_pair_mode = lisp_hot_bool(LISP_HOT_BOOL_ELECTRIC_PAIR_MODE);
-
-  // Handle electric pairing (only for single-byte characters)
-  if (electric_pair_mode && text_to_insert[1] == '\0') {
-    char ch = text_to_insert[0];
-    char closing_char = 0;
-    bool should_pair = false;
-    bool is_closing = false;
-
-    switch (ch) {
-    case '(':
-      closing_char = ')';
-      should_pair = true;
-      break;
-    case '[':
-      closing_char = ']';
-      should_pair = true;
-      break;
-    case '{':
-      closing_char = '}';
-      should_pair = true;
-      break;
-    case '<':
-      closing_char = '>';
-      should_pair = true;
-      break;
-    case '"':
-      closing_char = '"';
-      should_pair = true;
-      break;
-    case '\'':
-      closing_char = '\'';
-      should_pair = true;
-      break;
-    case '`':
-      closing_char = '`';
-      should_pair = true;
-      break;
-
-    case ')':
-    case ']':
-    case '}':
-    case '>':
-      is_closing = true;
-      break;
-    }
-
-    // If we typed a closing character, check if it matches the next character
-    if (is_closing) {
-      size_t buf_len = rope_char_length(current_buffer->rope);
-      if (current_buffer->pt < buf_len) {
-        uint32_t next_char =
-            rope_char_at(current_buffer->rope, current_buffer->pt);
-
-        if (next_char == (uint32_t)ch) {
-          set_point(current_buffer->pt + 1);
-
-          if (lisp_hot_bool(LISP_HOT_BOOL_MAKE_POINTER_INVISIBLE) &&
-              lisp_hot_bool(LISP_HOT_BOOL_POINTER_VISIBLE)) {
-            hide_cursor_if_available();
-            lisp_c_define("pointer-visible", LISP_NIL);
-          }
-          return;
-        }
-      }
-    }
-
-    if (should_pair) {
-      bool has_unmatched = has_unmatched_closing_after(
-          current_buffer, current_buffer->pt, ch, closing_char);
-
-      if (has_unmatched) {
-        insert_repeated(text_to_insert, repeat);
-
-        if (lisp_hot_bool(LISP_HOT_BOOL_MAKE_POINTER_INVISIBLE) &&
-            lisp_hot_bool(LISP_HOT_BOOL_POINTER_VISIBLE)) {
-          hide_cursor_if_available();
-          lisp_c_define("pointer-visible", LISP_NIL);
-        }
-        return;
-      }
-
-      // Insert both characters at once
-      char pair_str[3] = {ch, closing_char, '\0'};
-      insert_repeated(pair_str, repeat);
-
-      // Move point back one position (between the pair)
-      set_point(current_buffer->pt - 1);
-
-      if (lisp_hot_bool(LISP_HOT_BOOL_MAKE_POINTER_INVISIBLE) &&
-          lisp_hot_bool(LISP_HOT_BOOL_POINTER_VISIBLE)) {
-        hide_cursor_if_available();
-        lisp_c_define("pointer-visible", LISP_NIL);
-      }
-      return;
-    }
-  }
-
-  // Normal insertion - insert the (possibly translated) text
-  insert_repeated(text_to_insert, repeat);
-
-  if (lisp_hot_bool(LISP_HOT_BOOL_MAKE_POINTER_INVISIBLE) &&
-      lisp_hot_bool(LISP_HOT_BOOL_POINTER_VISIBLE)) {
-    hide_cursor_if_available();
-    lisp_c_define("pointer-visible", LISP_NIL);
-  }
+void self_insert_command() {
+  uint64_t serial = current_buffer->edit_serial;
+  insert_typed();
+  if (current_buffer->edit_serial != serial && current_buffer->pt)
+    indent_after_typing(
+        rope_char_at(current_buffer->rope, current_buffer->pt - 1));
 }
 
 // Returned by delete_impl() when the delete was refused because the text is
@@ -458,7 +347,7 @@ void self_insert_command() {
 // install a setjmp and left all their locals indeterminate across the jump.
 // Propagating a status code instead is both cheaper and correct.
 static size_t delete_impl(size_t pos, size_t count) {
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
   if (count == 0) {
     if (pos == 0)
       message("Beginning of buffer");
@@ -493,13 +382,6 @@ static size_t delete_impl(size_t pos, size_t count) {
     }                                                                          \
   } while (0)
 
-bool is_pair(uint32_t left, uint32_t right) {
-  return (left == '(' && right == ')') || (left == '[' && right == ']') ||
-         (left == '{' && right == '}') || (left == '<' && right == '>') ||
-         (left == '"' && right == '"') || (left == '\'' && right == '\'') ||
-         (left == '`' && right == '`');
-}
-
 void delete_backward_char() {
   int arg = get_prefix_arg();
   if (arg == 0)
@@ -510,60 +392,20 @@ void delete_backward_char() {
     return;
   }
 
-  bool electric_pair_mode = lisp_get_bool("electric-pair-mode", false);
   int count = abs(arg);
 
   if (arg > 0) {
-    // Delete backward
-    if ((size_t)count > current_buffer->pt) {
-      count = current_buffer->pt;
-    }
-
-    // Check for pairs to delete
-    if (electric_pair_mode) {
-      size_t buffer_len = rope_char_length(current_buffer->rope);
-      int pairs_deleted = 0;
-
-      for (int i = 0; i < count; i++) {
-        size_t pos = current_buffer->pt - i - 1 - pairs_deleted;
-
-        // Check if we can look at both chars
-        if (pos < buffer_len && pos + 1 < buffer_len) {
-          uint32_t char_before = rope_char_at(current_buffer->rope, pos);
-          uint32_t char_after = rope_char_at(current_buffer->rope, pos + 1);
-
-          if (is_pair(char_before, char_after)) {
-            pairs_deleted++;
-          }
-        }
-      }
-
-      // Delete the characters plus the paired closing ones
-      delete(current_buffer->pt - count, count + pairs_deleted);
-      set_point(current_buffer->pt - count);
-    } else {
-      delete(current_buffer->pt - count, count);
-      set_point(current_buffer->pt - count);
-    }
+    if ((size_t)count > current_buffer->pt)
+      count = (int)current_buffer->pt;
+    size_t start = current_buffer->pt - (size_t)count;
+    bool pair = count == 1 && lisp_get_bool("electric-pair-mode", false) &&
+                electric_pair_around_point();
+    delete(start, count + pair);
+    set_point(start);
   } else {
     // Negative arg: delete forward
     delete(current_buffer->pt, count);
   }
-}
-
-void save_buffer() {
-  if (!current_buffer)
-    return;
-
-  char err[512];
-  if (!fileio_save_buffer(current_buffer, err, sizeof(err))) {
-    message("%s", err[0] ? err : "Unable to save buffer");
-    return;
-  }
-
-  current_buffer->modified = false;
-  update_vc_mode(current_buffer);
-  message("Wrote %s", current_buffer->filename);
 }
 
 void delete_char() {
@@ -607,7 +449,7 @@ void open_line() {
 }
 
 void split_line() {
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
 
   // Skip forward over spaces and tabs
   while (current_buffer->pt < text_len) {
@@ -669,7 +511,7 @@ static size_t constrain_to_field(size_t target_pos, size_t original_pos) {
     return target_pos;
   }
 
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
   bool moving_backward = target_pos < original_pos;
 
   if (moving_backward) {
@@ -710,7 +552,9 @@ static size_t line_motion_target_line(int n) {
 }
 
 size_t line_beginning_position(int n) {
-  return line_start_for_line(current_buffer, line_motion_target_line(n));
+  size_t start = line_start_for_line(current_buffer, line_motion_target_line(n));
+  size_t begin = buffer_begin(current_buffer), end = buffer_end(current_buffer);
+  return start < begin ? begin : start > end ? end : start;
 }
 
 size_t line_end_position(int n) {
@@ -719,13 +563,69 @@ size_t line_end_position(int n) {
 
   // The last line has no terminating newline, so it ends at the buffer end.
   if (target + 1 >= buffer_line_count(buf))
-    return rope_char_length(buf->rope);
-  return line_start_for_line(buf, target + 1) - 1;
+    return buffer_end(buf);
+  size_t end = line_start_for_line(buf, target + 1) - 1;
+  return end < buffer_begin(buf) ? buffer_begin(buf)
+         : end > buffer_end(buf) ? buffer_end(buf)
+                                 : end;
+}
+
+int buffer_tab_width(void) {
+  static Lisp symbol;
+  Lisp value =
+      buffer_local_value(edit_symbol(&symbol, "tab-width"), current_buffer);
+  int width = lisp_is_int(value) ? (int)lisp_c_int(value) : 8;
+  return width > 0 ? width : 8;
+}
+
+/* The column after C, which starts at COLUMN. */
+static size_t column_after(uint32_t c, size_t column, size_t tab) {
+  if (c == '\t')
+    return column + tab - column % tab;
+  if (c < 0x80)
+    return column + 1;
+  int width = wcwidth((wchar_t)c);
+  return column + (size_t)(width > 0 ? width : 0);
+}
+
+size_t buffer_column_of(const Buffer *buffer, size_t position) {
+  size_t at = position, column = 0;
+  while (at > 0 && rope_char_at(buffer->rope, at - 1) != '\n')
+    at--;
+  size_t tab = (size_t)buffer_tab_width();
+  rope_iter_t text;
+  rope_iter_init(&text, buffer->rope, at);
+  for (uint32_t c; at < position && rope_iter_next_char(&text, &c); at++)
+    column = column_after(c, column, tab);
+  rope_iter_destroy(&text);
+  return column;
 }
 
 size_t current_column() {
-  size_t line_start = line_beginning_position(1);
-  return current_buffer->pt - line_start;
+  size_t at = line_beginning_position(1), column = 0;
+  size_t tab = (size_t)buffer_tab_width();
+  rope_iter_t text;
+  rope_iter_init(&text, current_buffer->rope, at);
+  for (uint32_t c; at < current_buffer->pt && rope_iter_next_char(&text, &c);
+       at++)
+    column = column_after(c, column, tab);
+  rope_iter_destroy(&text);
+  return column;
+}
+
+size_t position_at_column(size_t line, size_t wanted, size_t *reached) {
+  size_t end = buffer_end(current_buffer), column = 0;
+  size_t tab = (size_t)buffer_tab_width();
+  rope_iter_t text;
+  rope_iter_init(&text, current_buffer->rope, line);
+  for (uint32_t c; column < wanted && line < end &&
+                   rope_iter_next_char(&text, &c) && c != '\n';
+       line++)
+    column = column_after(c, column, tab);
+  rope_iter_destroy(&text);
+  if (reached)
+    *reached = column;
+  return line;
 }
 
 // Freeze the current column in `goal-column' so vertical motion keeps it
@@ -819,132 +719,63 @@ void line_move() {
   }
 }
 
+/* A line motion can't go further: leave point at the edge, without setting the
+ * mark as `end-of-buffer' does. */
+static void stop_at_edge(bool end) {
+  set_point(end ? buffer_end(current_buffer) : buffer_begin(current_buffer));
+  message(end ? "End of buffer" : "Beginning of buffer");
+  kmacro_abort();
+}
+
 void line_move_logical() {
   int arg = get_prefix_arg();
   if (arg == 0)
     return;
 
-  int direction = arg > 0 ? 1 : -1;
-  int count = abs(arg);
-
-  size_t text_len = rope_char_length(current_buffer->rope);
-  size_t starting_pt = current_buffer->pt;
-
-  for (int i = 0; i < count; i++) {
-    if (direction > 0) {
-      // Move down
-      size_t pos = current_buffer->pt;
-      while (pos < text_len &&
-             rope_char_at(current_buffer->rope, pos) != '\n') {
-        pos++;
+  Buffer *buffer = current_buffer;
+  size_t end = buffer_end(buffer), begin = buffer_begin(buffer);
+  size_t line = buffer->pt;
+  Visibility visibility = visibility_of(buffer);
+  for (int i = 0; i < abs(arg); i++) {
+    if (arg > 0) {
+      size_t next = visible_next_line(&visibility, line);
+      if (next <= end && next > line &&
+          rope_char_at(buffer->rope, next - 1) == '\n') {
+        line = next;
+        continue;
       }
-
-      if (pos >= text_len) {
-        // Can't move any further - we're at the last line
-        bool add_newlines = lisp_get_bool("next-line-add-newlines", false);
-
-        if (add_newlines) {
-          set_point(text_len);
-          insert("\n");
-          text_len++;
-        } else {
-          end_of_buffer();
-          message("End of buffer");
-        }
+      if (!lisp_get_bool("next-line-add-newlines", false)) {
+        stop_at_edge(true);
         return;
       }
-
-      pos++; // Move past newline
-
-      size_t line_start = pos;
-      size_t line_end = pos;
-      while (line_end < text_len &&
-             rope_char_at(current_buffer->rope, line_end) != '\n') {
-        line_end++;
-      }
-
-      size_t line_length = line_end - line_start;
-      if (get_effective_goal_column() <= line_length) {
-        set_point(line_start + get_effective_goal_column());
-      } else {
-        set_point(line_end);
-      }
+      set_point(end);
+      insert("\n");
+      line = ++end;
     } else {
-      // Move up
-      size_t pos = current_buffer->pt;
-      while (pos > 0 && rope_char_at(current_buffer->rope, pos - 1) != '\n') {
-        pos--;
-      }
-
-      if (pos == 0) {
-        if (current_buffer->pt == starting_pt) {
-          message("Beginning of buffer");
-        }
+      size_t start = visible_line_start(&visibility, line);
+      if (start <= begin) {
+        stop_at_edge(false);
         return;
       }
-
-      pos--; // Move before newline
-
-      size_t line_start = pos;
-      while (line_start > 0 &&
-             rope_char_at(current_buffer->rope, line_start - 1) != '\n') {
-        line_start--;
-      }
-
-      size_t line_length = pos - line_start;
-      if (get_effective_goal_column() <= line_length) {
-        set_point(line_start + get_effective_goal_column());
-      } else {
-        set_point(pos);
-      }
+      line = visible_line_start(&visibility, start - 1);
+      if (line < begin)
+        line = begin;
     }
   }
+  set_point(position_at_column(line, get_effective_goal_column(), NULL));
 }
 
-static float get_char_advance(Buffer *buffer, size_t i, uint32_t ch,
-                              Font *char_font, float current_x,
-                              float line_start_x) {
-  if (ch == '\t') {
-    Lisp tab_width_sym = lisp_from_utf8_symbol("tab-width");
-    Lisp tab_width_val = buffer_local_value(tab_width_sym, buffer);
-    int tab_width = lisp_to_int(tab_width_val);
-    float tab_pixel_width = tab_width * selected_frame->column_width;
-
-    Lisp display_prop =
-        get_text_property(buffer, i, lisp_from_utf8_symbol("display"));
-    if (lisp_is_pair(display_prop) && lisp_is_symbol(lisp_car(display_prop))) {
-      char *head_str =
-          lisp_to_locale_string(lisp_symbol_to_string(lisp_car(display_prop)));
-      bool is_space_spec = strcmp(head_str, "space") == 0;
-      free(head_str);
-
-      if (is_space_spec) {
-        Lisp plist = lisp_cdr(display_prop);
-        while (lisp_is_pair(plist) && lisp_is_pair(lisp_cdr(plist))) {
-          Lisp key = lisp_car(plist);
-          Lisp val = lisp_cadr(plist);
-          if (lisp_is_symbol(key)) {
-            char *key_str = lisp_to_locale_string(lisp_symbol_to_string(key));
-            if (strcmp(key_str, ":align-to") == 0 && lisp_is_number(val)) {
-              free(key_str);
-              float target_x = line_start_x + (float)lisp_to_double(val);
-              float advance = target_x - current_x;
-              return advance < 0 ? 0 : advance;
-            } else if (strcmp(key_str, ":width") == 0 && lisp_is_number(val)) {
-              free(key_str);
-              return (float)lisp_to_double(val) * selected_frame->column_width;
-            }
-            free(key_str);
-          }
-          plist = lisp_cddr(plist);
-        }
-      }
-    }
-    return tab_pixel_width;
-  }
-
-  Character *char_info = font_get_character(char_font, ch);
-  return char_info ? char_info->ax : character_width(char_font, ch);
+void leave_hidden_text(size_t before) {
+  Visibility visibility = visibility_of(current_buffer);
+  size_t point = current_buffer->pt;
+  if (!visibility.used)
+    return;
+  size_t end = hidden_end(&visibility, point, NULL);
+  if (end == point)
+    return;
+  size_t start = hidden_start(&visibility, point);
+  if (start < point)
+    set_point(before > point ? start : end);
 }
 
 void line_move_visual() {
@@ -953,271 +784,40 @@ void line_move_visual() {
     return;
 
   Window *win = selected_frame->wm.selected;
-  if (!win) {
+  if (!win || !get_face(FACE_DEFAULT)) {
     line_move_logical();
     return;
   }
+  Buffer *buffer = current_buffer;
+  float start_x = window_text_left(win);
+  Rows rows = rows_of_lines(buffer, window_text_width(win), false);
 
-  Face *default_face = get_face(FACE_DEFAULT);
-  Font *default_font = default_face ? get_face_font(default_face) : NULL;
-  if (!default_font) {
-    line_move_logical();
-    return;
-  }
-
-  float start_x = win->x + selected_frame->left_fringe_width;
-  float max_x = start_x + (win->width - (selected_frame->left_fringe_width +
-                                         selected_frame->right_fringe_width));
-  float window_width = max_x - start_x;
-
-  wrap_cache_ensure(current_buffer, window_width, max_x - start_x);
-  WrapCache *wcache = &current_buffer->wrap_cache;
-
-  int direction = arg > 0 ? 1 : -1;
-  int count = abs(arg);
-
-  size_t text_len = rope_char_length(current_buffer->rope);
-
-  // --- Goal x management ---
-  // We store the visual goal x position as a buffer-local float.
-  // This is what Emacs does internally for line-move-visual.
-  Lisp visual_goal_sym =
+  /* The goal is in pixels, so that it holds for proportional text. */
+  Lisp goal_symbol =
       edit_symbol(&line_move_visual_goal_x_symbol, "line-move-visual-goal-x");
-  Lisp visual_goal_val = buffer_local_value(visual_goal_sym, current_buffer);
-
+  Lisp goal = buffer_local_value(goal_symbol, buffer);
   float goal_x;
-  bool have_visual_goal = lisp_is_true(lisp_real_p(visual_goal_val)) ||
-                          lisp_is_true(lisp_integer_p(visual_goal_val));
-
-  if (!have_visual_goal) {
-    size_t pos = current_buffer->pt;
-
-    // Find start of current visual line via wrap cache — O(log n)
-    size_t visual_line_start = pos;
-    if (wcache->count > 0) {
-      size_t lo = 0, hi = wcache->count;
-      while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (wcache->wrap_positions[mid] < pos)
-          lo = mid + 1;
-        else
-          hi = mid;
-      }
-      // lo = first wrap >= pos; the wrap before it (lo-1) is the start of our
-      // visual line
-      visual_line_start = (lo > 0) ? wcache->wrap_positions[lo - 1] : 0;
-      // but only if it's on the same logical line
-      size_t log_start = line_at_char(current_buffer, pos);
-      if (visual_line_start < log_start)
-        visual_line_start = log_start;
-    } else {
-      visual_line_start = line_at_char(current_buffer, pos);
-    }
-
-    // Walk only from visual line start to pos — O(visual line width)
-    float x = start_x;
-    rope_iter_t rit;
-    rope_iter_init(&rit, current_buffer->rope, visual_line_start);
-    uint32_t ch;
-    size_t i = visual_line_start;
-    while (i < pos && rope_iter_next_char(&rit, &ch)) {
-      int face_id = get_text_property_face(current_buffer, i);
-      Face *face = face_for_id(face_id, default_face);
-      // Memoise the font per face run: get_face_font() otherwise walks
-      // the font registry for every character on the visual line.
-      static int memo_face_id = -1;
-      static Font *memo_font = NULL;
-      if (face_id != memo_face_id) {
-        memo_face_id = face_id;
-        memo_font = get_face_font(face);
-        if (!memo_font)
-          memo_font = default_font;
-      }
-      x += get_char_advance(current_buffer, i, ch, memo_font, x, start_x);
-      i++;
-    }
-    rope_iter_destroy(&rit);
-    goal_x = x;
-
-    lisp_setq_impl(visual_goal_sym, lisp_from_double((double)goal_x));
+  if (lisp_is_true(lisp_real_p(goal)) || lisp_is_true(lisp_integer_p(goal))) {
+    goal_x = (float)lisp_to_double(goal);
   } else {
-    goal_x = (float)lisp_to_double(visual_goal_val);
+    goal_x = start_x + row_x_of(&rows, buffer->pt);
+    lisp_setq_impl(goal_symbol, lisp_from_double((double)goal_x));
   }
 
-  for (int iter = 0; iter < count; iter++) {
-    size_t pos = current_buffer->pt;
-
-    // Use wrap cache to find current visual line bounds — O(log n)
-    // Binary search for the largest wrap_position <= pos
-    size_t vis_line_start, vis_line_end;
-    {
-      size_t lo = 0, hi = wcache->count;
-      while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (wcache->wrap_positions[mid] <= pos)
-          lo = mid + 1;
-        else
-          hi = mid;
-      }
-      // lo-1 is index of last wrap <= pos (that's our visual line start)
-      // lo   is index of first wrap > pos (that's our visual line end)
-      size_t log_start = line_at_char(current_buffer, pos);
-      size_t log_end = next_line_at_char(current_buffer, pos);
-      // log_end points past the '\n', we want the '\n' position
-      if (log_end > 0 && log_end <= text_len &&
-          rope_char_at(current_buffer->rope, log_end - 1) == '\n')
-        log_end--;
-
-      vis_line_start = (lo > 0 && wcache->wrap_positions[lo - 1] >= log_start)
-                           ? wcache->wrap_positions[lo - 1]
-                           : log_start;
-      vis_line_end =
-          (lo < wcache->count && wcache->wrap_positions[lo] <= log_end)
-              ? wcache->wrap_positions[lo]
-              : log_end;
-    }
-
-#define FIND_POS_AT_GOAL_X_ITER(seg_start, seg_end, out_pos)                   \
-  do {                                                                         \
-    float _x = start_x;                                                        \
-    size_t _p = (seg_start);                                                   \
-    rope_iter_t _rit;                                                          \
-    rope_iter_init(&_rit, current_buffer->rope, _p);                           \
-    uint32_t _ch;                                                              \
-    while (_p < (seg_end) && rope_iter_next_char(&_rit, &_ch)) {               \
-      int _fid = get_text_property_face(current_buffer, _p);                   \
-      Face *_face = (_fid == FACE_DEFAULT) ? default_face : get_face(_fid);    \
-      if (!_face)                                                              \
-        _face = default_face;                                                  \
-      Font *_font = get_face_font(_face);                                      \
-      if (!_font)                                                              \
-        _font = default_font;                                                  \
-      float _cw =                                                              \
-          get_char_advance(current_buffer, _p, _ch, _font, _x, start_x);       \
-      if (_x + _cw * 0.5f >= goal_x)                                           \
-        break;                                                                 \
-      _x += _cw;                                                               \
-      _p++;                                                                    \
-    }                                                                          \
-    rope_iter_destroy(&_rit);                                                  \
-    (out_pos) = _p;                                                            \
-  } while (0)
-
-    if (direction > 0) {
-      if (vis_line_end < text_len &&
-          rope_char_at(current_buffer->rope, vis_line_end) != '\n') {
-        // Next visual line is a wrap within the same logical line
-        size_t next_vis_start = vis_line_end;
-        // Find its end: next wrap after next_vis_start
-        size_t lo2 = 0, hi2 = wcache->count;
-        while (lo2 < hi2) {
-          size_t mid = lo2 + (hi2 - lo2) / 2;
-          if (wcache->wrap_positions[mid] <= next_vis_start)
-            lo2 = mid + 1;
-          else
-            hi2 = mid;
-        }
-        size_t log_end2 = next_line_at_char(current_buffer, next_vis_start);
-        if (log_end2 > 0 && log_end2 <= text_len &&
-            rope_char_at(current_buffer->rope, log_end2 - 1) == '\n')
-          log_end2--;
-        size_t next_vis_end =
-            (lo2 < wcache->count && wcache->wrap_positions[lo2] <= log_end2)
-                ? wcache->wrap_positions[lo2]
-                : log_end2;
-        size_t target_pos;
-        FIND_POS_AT_GOAL_X_ITER(next_vis_start, next_vis_end, target_pos);
-        set_point(target_pos);
-      } else {
-        // Move to next logical line
-        size_t log_end = next_line_at_char(current_buffer, pos);
-        if (log_end >= text_len) {
-          bool add_newlines = lisp_get_bool("next-line-add-newlines", false);
-          if (add_newlines) {
-            set_point(text_len);
-            insert("\n");
-          } else {
-            end_of_buffer();
-            message("End of buffer");
-          }
-          return;
-        }
-        // log_end is start of next logical line
-        // Find its first visual line end via wrap cache
-        size_t lo2 = 0, hi2 = wcache->count;
-        while (lo2 < hi2) {
-          size_t mid = lo2 + (hi2 - lo2) / 2;
-          if (wcache->wrap_positions[mid] <= log_end)
-            lo2 = mid + 1;
-          else
-            hi2 = mid;
-        }
-        size_t next_log_end = next_line_at_char(current_buffer, log_end);
-        if (next_log_end > 0 && next_log_end <= text_len &&
-            rope_char_at(current_buffer->rope, next_log_end - 1) == '\n')
-          next_log_end--;
-        size_t first_vis_end =
-            (lo2 < wcache->count && wcache->wrap_positions[lo2] <= next_log_end)
-                ? wcache->wrap_positions[lo2]
-                : next_log_end;
-        size_t target_pos;
-        FIND_POS_AT_GOAL_X_ITER(log_end, first_vis_end, target_pos);
-        set_point(target_pos);
-      }
-    } else {
-      if (pos == 0) {
-        message("Beginning of buffer");
-        return;
-      }
-      if (vis_line_start > line_at_char(current_buffer, pos)) {
-        // Previous visual line is a wrap within the same logical line
-        size_t prev_vis_end = vis_line_start;
-        // Find its start: largest wrap < prev_vis_end
-        size_t lo2 = 0, hi2 = wcache->count;
-        while (lo2 < hi2) {
-          size_t mid = lo2 + (hi2 - lo2) / 2;
-          if (wcache->wrap_positions[mid] < prev_vis_end)
-            lo2 = mid + 1;
-          else
-            hi2 = mid;
-        }
-        size_t log_start2 = line_at_char(current_buffer, prev_vis_end);
-        size_t prev_vis_start =
-            (lo2 > 0 && wcache->wrap_positions[lo2 - 1] >= log_start2)
-                ? wcache->wrap_positions[lo2 - 1]
-                : log_start2;
-        size_t target_pos;
-        FIND_POS_AT_GOAL_X_ITER(prev_vis_start, prev_vis_end, target_pos);
-        set_point(target_pos);
-      } else {
-        // Move to previous logical line
-        size_t log_start = line_at_char(current_buffer, pos);
-        if (log_start == 0) {
-          message("Beginning of buffer");
-          return;
-        }
-        size_t prev_log_end = log_start - 1; // the '\n'
-        size_t prev_log_start = line_at_char(current_buffer, prev_log_end);
-        // Find last visual line of previous logical line
-        size_t lo2 = 0, hi2 = wcache->count;
-        while (lo2 < hi2) {
-          size_t mid = lo2 + (hi2 - lo2) / 2;
-          if (wcache->wrap_positions[mid] < prev_log_end)
-            lo2 = mid + 1;
-          else
-            hi2 = mid;
-        }
-        size_t last_vis_start =
-            (lo2 > 0 && wcache->wrap_positions[lo2 - 1] >= prev_log_start)
-                ? wcache->wrap_positions[lo2 - 1]
-                : prev_log_start;
-        size_t target_pos;
-        FIND_POS_AT_GOAL_X_ITER(last_vis_start, prev_log_end, target_pos);
-        set_point(target_pos);
-      }
-    }
-
-#undef FIND_POS_AT_GOAL_X_ITER
+  bool down = arg > 0;
+  size_t count = (size_t)abs(arg), row = row_at_position(&rows, buffer->pt);
+  size_t room = down ? rows_last(&rows) - row : row - rows_first(&rows);
+  size_t moved = count < room ? count : room;
+  if (moved)
+    set_point(row_position_at(&rows, down ? row + moved : row - moved,
+                              goal_x - start_x, true));
+  if (moved == count)
+    return;
+  if (down && lisp_get_bool("next-line-add-newlines", false)) {
+    set_point(buffer_end(buffer));
+    insert("\n");
+  } else {
+    stop_at_edge(down);
   }
 }
 
@@ -1272,7 +872,7 @@ static void logical_line_bounds(size_t pos, size_t *start_out,
   if (line + 1 < buffer_line_count(buf))
     *end_out = line_start_for_line(buf, line + 1) - 1;
   else
-    *end_out = rope_char_length(buf->rope);
+    *end_out = buffer_end(buf);
 }
 
 /* Characters that fit on one visual line of the selected window. Matches the
@@ -1282,9 +882,8 @@ static size_t visual_line_columns() {
   Window *win = selected_frame->wm.selected;
   if (!win)
     return 1;
-  float start_x = win->x + selected_frame->left_fringe_width;
-  float max_x = start_x + (win->width - (selected_frame->left_fringe_width +
-                                         selected_frame->right_fringe_width));
+  float start_x = window_text_left(win);
+  float max_x = start_x + window_text_width(win);
   float char_width = selected_frame->column_width;
   if (char_width <= 0.0f)
     return 1;
@@ -1332,13 +931,26 @@ void end_of_visual_line() {
 }
 
 // TODO Support ARG
-void beginning_of_buffer() { set_point(0); }
-
-// TODO Support ARG
-void end_of_buffer() {
-  size_t text_len = rope_char_length(current_buffer->rope); // O(1) cached!
-  set_point(text_len);
+/* With a numeric argument N, N tenths of the way from the start, or from the
+ * end if FROM_END. */
+static void buffer_edge(bool from_end) {
+  PrefixArg argument = prefix_arg();
+  size_t begin = buffer_begin(current_buffer), end = buffer_end(current_buffer);
+  if (argument.kind != PREFIX_REPEAT)
+    push_mark_if_inactive();
+  if (argument.kind == PREFIX_NONE || argument.kind == PREFIX_REPEAT) {
+    set_point(from_end ? end : begin);
+    return;
+  }
+  int64_t offset = (int64_t)(end - begin) * get_prefix_arg() / 10;
+  int64_t target = from_end ? (int64_t)end - offset : (int64_t)begin + offset;
+  goto_char(target < 0 ? 0 : (size_t)target);
+  set_point(line_beginning_position(2));
 }
+
+void beginning_of_buffer() { buffer_edge(false); }
+
+void end_of_buffer() { buffer_edge(true); }
 
 // Helper function to check if a line is blank (only whitespace or empty)
 static bool is_line_blank(Buffer *buffer, size_t line_start, size_t line_end) {
@@ -1352,7 +964,7 @@ static bool is_line_blank(Buffer *buffer, size_t line_start, size_t line_end) {
 }
 
 void delete_blank_lines() {
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
   if (text_len == 0)
     return;
 
@@ -1397,7 +1009,7 @@ void delete_blank_lines() {
   while (pos > 0) {
     size_t prev_end = pos - 1;
     size_t prev_start = prev_end;
-    while (prev_start > 0 &&
+    while (prev_start > buffer_begin(current_buffer) &&
            rope_char_at(current_buffer->rope, prev_start - 1) != '\n') {
       prev_start--;
     }
@@ -1463,7 +1075,7 @@ void delete_blank_lines() {
 
 void back_to_indentation() {
   beginning_of_line();
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
 
   // Skip forward over spaces and tabs
   while (current_buffer->pt < text_len) {
@@ -1480,75 +1092,6 @@ void back_to_indentation() {
 /// REGION
 
 bool transient_mark_mode_should_be_disabled = false;
-
-/* A small per-buffer local mark ring.  The native Buffer only needs the
- * current mark for ordinary region operations; keep the history here so
- * C-u C-SPC can pop exactly the positions set by C-SPC without making every
- * buffer carry a large allocation. */
-typedef struct LocalMarkHistory {
-  Buffer *buffer;
-  size_t positions[16];
-  size_t count;
-  struct LocalMarkHistory *next;
-} LocalMarkHistory;
-
-static LocalMarkHistory *local_mark_histories;
-
-static LocalMarkHistory *local_mark_history(Buffer *buffer) {
-  for (LocalMarkHistory *it = local_mark_histories; it; it = it->next)
-    if (it->buffer == buffer)
-      return it;
-  LocalMarkHistory *history = calloc(1, sizeof(*history));
-  if (!history)
-    return NULL;
-  history->buffer = buffer;
-  history->next = local_mark_histories;
-  local_mark_histories = history;
-  return history;
-}
-
-static void local_mark_push(Buffer *buffer, size_t position) {
-  LocalMarkHistory *history = local_mark_history(buffer);
-  if (!history)
-    return;
-  if (history->count < 16)
-    history->count++;
-  memmove(history->positions + 1, history->positions,
-          (history->count - 1) * sizeof(*history->positions));
-  history->positions[0] = position;
-}
-
-void set_mark_command(bool explicit_prefix) {
-  bool transient_mark_mode = lisp_get_bool("transient-mark-mode", false);
-
-  if (explicit_prefix && current_buffer->region.mark >= 0) {
-    LocalMarkHistory *history = local_mark_history(current_buffer);
-    size_t old_point = current_buffer->pt;
-    size_t destination = (history && history->count > 0)
-                             ? history->positions[0]
-                             : (size_t)current_buffer->region.mark;
-    if (history && history->count > 0) {
-      memmove(history->positions, history->positions + 1,
-              (history->count - 1) * sizeof(*history->positions));
-      history->count--;
-    }
-    current_buffer->region.mark = (ssize_t)old_point;
-    set_point(destination);
-    activate_mark();
-    message("Mark popped");
-    return;
-  }
-
-  if (current_buffer->region.mark >= 0)
-    local_mark_push(current_buffer, (size_t)current_buffer->region.mark);
-  current_buffer->region.mark = current_buffer->pt;
-  message("Mark set");
-  if (transient_mark_mode) {
-    current_buffer->region.active = true;
-  } else if (lisp_is_proc_named(last_command, "set-mark-command")) {
-    activate_mark();
-  }
-}
 
 void set_mark(size_t pos) {
   current_buffer->region.mark = pos;
@@ -1574,7 +1117,7 @@ void deactivate_mark() {
     lisp_variable_set_x(var, lisp_from_bool(false));
     transient_mark_mode_should_be_disabled = false;
   }
-  current_buffer->region.active = false;
+  current_buffer->region.active = current_buffer->region.rectangle = false;
 }
 
 void exchange_point_and_mark() {
@@ -1665,6 +1208,10 @@ void copy_region_as_kill() {
 // Returns false if the removal was refused (read-only), so the caller can
 // abort without having moved point.
 static bool rkill_impl(size_t start, size_t end, bool prepend) {
+  if (start < buffer_begin(current_buffer))
+    start = buffer_begin(current_buffer);
+  if (end > buffer_end(current_buffer))
+    end = buffer_end(current_buffer);
   if (start >= end)
     return true;
 
@@ -1677,10 +1224,11 @@ static bool rkill_impl(size_t start, size_t end, bool prepend) {
 
   size_t length = end - start;
   bool removed = delete_impl(start, length) != DELETE_FAILED;
-  if (removed)
+  if (removed) {
+    killed_by_this_command = true;
     kill_ring_add((Kill){text, chars, spans, span_count},
                   last_command_was_kill);
-  else {
+  } else {
     free(text);
     textprop_free_spans(spans, span_count);
   }
@@ -1695,7 +1243,7 @@ static bool rkill_impl(size_t start, size_t end, bool prepend) {
   } while (0)
 
 void kill_line() {
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
 
   int arg = get_prefix_arg();
   if (arg == 0) {
@@ -1711,8 +1259,7 @@ void kill_line() {
     return;
   }
 
-  if (arg == 1) {
-    // No prefix arg: default behavior
+  if (!prefix_arg_is_set()) {
     size_t line_end = line_end_position(1);
     size_t start = current_buffer->pt;
     size_t end;
@@ -1762,8 +1309,8 @@ void kill_line() {
     return;
   }
 
-  if (arg > 1) {
-    // Positive arg > 1: kill arg lines forward (always including newlines)
+  if (arg > 0) {
+    // Kill arg lines forward (always including newlines)
     // This is equivalent to forward-line arg times
     size_t start = current_buffer->pt;
     size_t pos = start;
@@ -1799,7 +1346,7 @@ void kill_line() {
 
   for (int i = 0; i < -arg; i++) {
     // Move to beginning of current line
-    while (pos > 0 && rope_char_at(current_buffer->rope, pos - 1) != '\n') {
+    while (pos > buffer_begin(current_buffer) && rope_char_at(current_buffer->rope, pos - 1) != '\n') {
       pos--;
     }
 
@@ -1811,7 +1358,7 @@ void kill_line() {
 
   // Now pos is at the beginning of the line we want to start killing from
   // We need to move back to the beginning of that line
-  while (pos > 0 && rope_char_at(current_buffer->rope, pos - 1) != '\n') {
+  while (pos > buffer_begin(current_buffer) && rope_char_at(current_buffer->rope, pos - 1) != '\n') {
     pos--;
   }
 
@@ -1893,7 +1440,7 @@ void duplicate_line() {
   // Where to move point based on duplicate-line-final-position
   int final_pos = lisp_get_int("duplicate-line-final-position", 0);
 
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
 
   if (final_pos == 0) {
     // Back to original line, same column
@@ -1997,7 +1544,7 @@ bool isWordChar(uint32_t c) {
 }
 
 size_t end_of_word(Buffer *buffer, size_t pos) {
-  size_t text_len = rope_char_length(buffer->rope);
+  size_t text_len = buffer_end(buffer);
   if (pos >= text_len)
     return text_len;
 
@@ -2011,7 +1558,7 @@ size_t end_of_word(Buffer *buffer, size_t pos) {
   uint32_t ch = 0;
   bool found_word = false;
 
-  while (rope_iter_next_char(&iter, &ch)) {
+  while (iter.char_pos < text_len && rope_iter_next_char(&iter, &ch)) {
     if (isWordChar(ch)) {
       found_word = true;
       break;
@@ -2023,7 +1570,7 @@ size_t end_of_word(Buffer *buffer, size_t pos) {
     return text_len;
   }
 
-  while (rope_iter_next_char(&iter, &ch)) {
+  while (iter.char_pos < text_len && rope_iter_next_char(&iter, &ch)) {
     if (!isWordChar(ch)) {
       size_t boundary = iter.char_pos - 1;
       rope_iter_destroy(&iter);
@@ -2036,11 +1583,12 @@ size_t end_of_word(Buffer *buffer, size_t pos) {
 }
 
 size_t beginning_of_word(Buffer *buffer, size_t pos) {
-  size_t text_len = rope_char_length(buffer->rope);
+  size_t text_len = buffer_end(buffer);
   if (pos > text_len)
     pos = text_len;
-  if (pos == 0)
-    return 0;
+  size_t begin = buffer_begin(buffer);
+  if (pos <= begin)
+    return begin;
 
   rope_iter_t iter;
   rope_iter_init(&iter, buffer->rope, pos);
@@ -2049,7 +1597,7 @@ size_t beginning_of_word(Buffer *buffer, size_t pos) {
   size_t boundary = 0;
 
   /* Skip delimiters immediately before point, then walk the preceding word. */
-  while (rope_iter_prev_char(&iter, &ch)) {
+  while (iter.char_pos > begin && rope_iter_prev_char(&iter, &ch)) {
     if (isWordChar(ch)) {
       found_word = true;
       boundary = iter.char_pos;
@@ -2059,10 +1607,10 @@ size_t beginning_of_word(Buffer *buffer, size_t pos) {
 
   if (!found_word) {
     rope_iter_destroy(&iter);
-    return 0;
+    return begin;
   }
 
-  while (rope_iter_prev_char(&iter, &ch)) {
+  while (iter.char_pos > begin && rope_iter_prev_char(&iter, &ch)) {
     if (!isWordChar(ch)) {
       boundary = iter.char_pos + 1;
       rope_iter_destroy(&iter);
@@ -2349,70 +1897,100 @@ void upcase_word() { case_word(true); }
 
 /// PARAGRAPHS
 
-void forward_paragraph() {
-  int arg = get_prefix_arg();
-  if (arg == 0)
-    return;
+/* Paragraphs as `paragraph-start' and `paragraph-separate' define them by
+ * default: a line of only spaces, tabs and form feeds separates them, and a
+ * form feed also starts one.  After forward-paragraph in Emacs's
+ * paragraphs.el. */
 
-  size_t text_len = rope_char_length(current_buffer->rope);
-  int count = abs(arg);
+static uint32_t text_at(size_t position) {
+  return rope_char_at(current_buffer->rope, position);
+}
 
-  if (arg > 0) {
-    for (int i = 0; i < count; i++) {
-      if (current_buffer->pt >= text_len)
-        break;
-
-      size_t pos = current_buffer->pt;
-      bool found_text = false;
-
-      while (pos < text_len) {
-        if (rope_char_at(current_buffer->rope, pos) == '\n') {
-          size_t next_line_start = pos + 1;
-          if (next_line_start < text_len &&
-              rope_char_at(current_buffer->rope, next_line_start) == '\n') {
-            if (found_text) {
-              set_point(next_line_start);
-              break;
-            }
-          } else if (next_line_start < text_len) {
-            found_text = true;
-          }
-        }
-        pos++;
-      }
-
-      if (pos >= text_len) {
-        set_point(text_len);
-        break;
-      }
-    }
-  } else {
-    for (int i = 0; i < count; i++) {
-      if (current_buffer->pt == 0)
-        break;
-
-      size_t pos = current_buffer->pt - 1;
-      bool found_text = false;
-
-      while (pos > 0) {
-        if (rope_char_at(current_buffer->rope, pos) == '\n' &&
-            rope_char_at(current_buffer->rope, pos - 1) == '\n') {
-          if (found_text) {
-            set_point(pos);
-            break;
-          }
-        } else if (rope_char_at(current_buffer->rope, pos) != '\n') {
-          found_text = true;
-        }
-        pos--;
-      }
-
-      if (pos == 0) {
-        set_point(0);
-        break;
-      }
-    }
+/* Is there only blank text from POSITION to the end of its line? */
+static bool separates(size_t position) {
+  size_t end = buffer_end(current_buffer);
+  for (; position < end; position++) {
+    uint32_t c = text_at(position);
+    if (c == '\n')
+      return true;
+    if (c != ' ' && c != '\t' && c != '\f')
+      return false;
   }
+  return true;
+}
+
+static size_t line_start_of(size_t position) {
+  size_t begin = buffer_begin(current_buffer);
+  while (position > begin && text_at(position - 1) != '\n')
+    position--;
+  return position;
+}
+
+static size_t line_after(size_t position) {
+  size_t end = buffer_end(current_buffer);
+  while (position < end && text_at(position) != '\n')
+    position++;
+  return position < end ? position + 1 : end;
+}
+
+static bool starts_paragraph(size_t line) {
+  return separates(line) ||
+         (line < buffer_end(current_buffer) && text_at(line) == '\f');
+}
+
+static size_t paragraph_forward(size_t at) {
+  size_t end = buffer_end(current_buffer);
+  size_t line = line_start_of(at);
+  while (line < end && separates(line))
+    line = line_after(line);
+  if (line >= end)
+    return end;
+  for (line = line_after(line); line < end && !starts_paragraph(line);)
+    line = line_after(line);
+  return line;
+}
+
+/* The start of the paragraph before AT, or of the blank line before it.  False
+ * if only separators precede AT. */
+static bool paragraph_backward(size_t *at) {
+  size_t begin = buffer_begin(current_buffer), end = buffer_end(current_buffer);
+  size_t position = *at;
+  if (!separates(position) && text_at(position - 1) == '\n' &&
+      (position - 1 == begin || text_at(position - 2) == '\n')) {
+    *at = position - 1;
+    return true;
+  }
+  size_t line = line_start_of(position - 1);
+  while (line > begin && separates(line))
+    line = line_start_of(line - 1);
+  if (line == begin) {
+    *at = begin;
+    return false;
+  }
+  while (line > begin && !starts_paragraph(line))
+    line = line_start_of(line - 1);
+  if (starts_paragraph(line)) {
+    while (line < end && separates(line))
+      line = line_after(line);
+    /* The line before may be blank, and then belongs to the paragraph. */
+    if (line > begin && (line - 1 == begin || text_at(line - 2) == '\n'))
+      line--;
+  }
+  *at = line;
+  return true;
+}
+
+size_t paragraphs_from(size_t at, int64_t count) {
+  for (; count > 0 && at < buffer_end(current_buffer); count--)
+    at = paragraph_forward(at);
+  while (count < 0 && at > buffer_begin(current_buffer))
+    if (paragraph_backward(&at))
+      count++;
+  return at;
+}
+
+void forward_paragraph() {
+  set_point(paragraphs_from(current_buffer->pt, get_prefix_arg()));
 }
 
 void backward_paragraph() {
@@ -2433,11 +2011,11 @@ static size_t next_line_start(Buffer *buffer, size_t pos) {
 }
 
 static bool is_page_boundary(Buffer *buffer, size_t pos) {
-  size_t text_len = rope_char_length(buffer->rope);
+  size_t text_len = buffer_end(buffer);
   if (pos >= text_len)
     return false;
   // Must be at start of a line
-  if (pos > 0 && rope_char_at(buffer->rope, pos - 1) != '\n')
+  if (pos > buffer_begin(buffer) && rope_char_at(buffer->rope, pos - 1) != '\n')
     return false;
   // Check first char is form feed \014 = 0x0C = 12
   uint32_t ch = rope_char_at(buffer->rope, pos);
@@ -2451,7 +2029,7 @@ void forward_page() {
   int direction = arg > 0 ? 1 : -1;
   int count = abs(arg);
 
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
   size_t pos = current_buffer->pt;
 
   for (int i = 0; i < count; i++) {
@@ -2498,7 +2076,7 @@ void mark_page() {
   int arg = get_prefix_arg();
   if (arg == 0)
     arg = 1;
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
 
   if (arg != 1) {
     set_prefix_arg(arg > 0 ? arg - 1 : arg);
@@ -2566,7 +2144,7 @@ void mark_page() {
 }
 
 void count_lines_page() {
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
   size_t pos = current_buffer->pt;
 
   // Find opening boundary: walk backward to nearest ^L or BOB
@@ -2655,15 +2233,15 @@ static bool replace_swapped_ranges(size_t first_start, size_t first_end,
 
 void transpose_chars() {
   int arg = get_prefix_arg();
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
   if (!text_len)
     return;
 
   if (current_buffer->pt < text_len) {
     uint32_t ch = rope_char_at(current_buffer->rope, current_buffer->pt);
-    if (ch == '\n' && current_buffer->pt > 0)
+    if (ch == '\n' && current_buffer->pt > buffer_begin(current_buffer))
       set_point(current_buffer->pt - 1);
-  } else if (current_buffer->pt == text_len && current_buffer->pt > 0) {
+  } else if (current_buffer->pt == text_len && current_buffer->pt > buffer_begin(current_buffer)) {
     set_point(current_buffer->pt - 1);
   }
 
@@ -2714,7 +2292,7 @@ void transpose_chars() {
   set_point(pos - 1);
 
   size_t target = current_buffer->pt;
-  size_t remaining = rope_char_length(current_buffer->rope);
+  size_t remaining = buffer_end(current_buffer);
   if (arg > 0) {
     for (int i = 0; i < arg && target < remaining; i++)
       target++;
@@ -2733,7 +2311,7 @@ void transpose_chars() {
 
 void transpose_words() {
   int arg = get_prefix_arg();
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
   if (!text_len)
     return;
 
@@ -2896,688 +2474,19 @@ transpose_words_negative_done:
   buffer_fragment_free(&word);
 }
 
-void transpose_lines() {
-  int arg = get_prefix_arg();
-  if (arg == 0)
-    return;
-
-  int direction = arg > 0 ? 1 : -1;
-  unsigned int count = (unsigned int)(arg > 0 ? arg : -arg);
-
-  for (unsigned int i = 0; i < count; i++) {
-    size_t current_line = line_index_at_pos(current_buffer, current_buffer->pt);
-    size_t line_count = buffer_line_count(current_buffer);
-    size_t first_line;
-    size_t second_line;
-
-    if (direction > 0) {
-      if (current_line + 1 >= line_count)
-        break;
-      first_line = current_line;
-      second_line = current_line + 1;
-    } else {
-      if (current_line == 0)
-        break;
-      first_line = current_line - 1;
-      second_line = current_line;
-    }
-
-    size_t first_start = line_start_for_line(current_buffer, first_line);
-    size_t second_start = line_start_for_line(current_buffer, second_line);
-    size_t second_end =
-        second_line + 1 < line_count
-            ? line_start_for_line(current_buffer, second_line + 1)
-            : rope_char_length(current_buffer->rope);
-    size_t point_offset = direction > 0 ? current_buffer->pt - first_start
-                                        : current_buffer->pt - second_start;
-
-    if (!replace_swapped_ranges(first_start, second_start, second_start,
-                                second_end))
-      break;
-
-    /* Keep point attached to the line that was transposed, as Emacs does.
-     * The line moved down for a positive argument and up for a negative
-     * argument. */
-    size_t moved_start =
-        direction > 0 ? first_start + (second_end - second_start) : first_start;
-    size_t moved_end = moved_start + (second_start - first_start);
-    set_point(moved_start + (point_offset < moved_end - moved_start
-                                 ? point_offset
-                                 : moved_end - moved_start));
-  }
-}
-
-/// LISTS
-
-// NOTE We don’t handle <> because they are used as operators
-// in many languages. We should make list scanning more sophisticated
-// later when we have treesitter, Emacs determines this based on the syntax
-// table
-static bool is_opening_paren(uint32_t c) {
-  return c == '(' || c == '[' || c == '{';
-}
-
-static bool is_closing_paren(uint32_t c) {
-  return c == ')' || c == ']' || c == '}';
-}
-
-// Core symbol chars (alphanumeric, underscore, dash)
-static bool is_core_symbol_char(uint32_t c) {
-  return isalnum(c) || c == '_' || c == '-';
-}
-
-// Symbols include alphanumeric, underscore, and dash
-// but _ and - are only valid if followed by more symbol chars
-static bool glemax_is_symbol_char(uint32_t c) {
-  if (c >= 128)
-    return false;
-  if (isspace(c))
-    return false;
-  if (c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' ||
-      c == '"' || c == '\'' || c == ';' || c == '`' || c == ',') {
-    return false;
-  }
-  // Exclude operators (including >)
-  if (c == '=' || c == '|' || c == '&' || c == '<' || c == '>' || c == '+' ||
-      c == '*' || c == '/' || c == '%' || c == '!' || c == '~' || c == '^' ||
-      c == '?' || c == ':' || c == '@') {
-    return false;
-  }
-  return true;
-}
-
-// TODO It behaves bad with arg
-// TODO It's wrong with complex lists
-static size_t scan_lists(Buffer *buffer, size_t from, int count, int depth,
-                         bool sexpflag) {
-  size_t text_len = rope_char_length(buffer->rope);
-  int min_depth = depth;
-
-  if (depth > 0)
-    min_depth = 0;
-
-  if (count > 0) {
-    // Scan forward
-    rope_iter_t iter;
-    rope_iter_init(&iter, buffer->rope, from);
-    uint32_t ch;
-
-    while (count > 0) {
-      while (iter.char_pos < text_len) {
-        if (!rope_iter_next_char(&iter, &ch))
-          break;
-
-        // Skip escaped characters
-        if (ch == '\\') {
-          if (rope_iter_next_char(&iter, &ch)) {
-            continue;
-          } else {
-            break;
-          }
-        }
-
-        // Handle strings
-        if (ch == '"') {
-          bool escaped = false;
-          bool found_end = false;
-
-          while (rope_iter_next_char(&iter, &ch)) {
-            if (escaped) {
-              escaped = false;
-              continue;
-            }
-            if (ch == '\\') {
-              escaped = true;
-              continue;
-            }
-            if (ch == '"') {
-              found_end = true;
-              break;
-            }
-          }
-
-          if (!found_end) {
-            rope_iter_destroy(&iter);
-            return SIZE_MAX;
-          }
-
-          if (depth == 0 && sexpflag) {
-            count--;
-            if (count == 0)
-              break;
-          }
-          continue;
-        }
-
-        // Skip comments
-        if (ch == ';') {
-          while (rope_iter_next_char(&iter, &ch)) {
-            if (ch == '\n')
-              break;
-          }
-          continue;
-        }
-
-        // Handle symbols in sexp mode
-        if (sexpflag && depth == 0 && glemax_is_symbol_char(ch)) {
-          // Special case: if we start on -, check if it's part of ->
-          if (ch == '-' && iter.char_pos < text_len) {
-            uint32_t next_ch = rope_char_at(buffer->rope, iter.char_pos);
-            if (next_ch == '>') {
-              // Skip the -> operator entirely
-              iter.char_pos++; // skip the >
-              continue;        // don't count as a sexp, just skip it
-            }
-          }
-
-          while (rope_iter_next_char(&iter, &ch)) {
-            if (ch == '\\') {
-              rope_iter_next_char(&iter, &ch);
-              continue;
-            }
-            if (!glemax_is_symbol_char(ch)) {
-              iter.char_pos--;
-              break;
-            }
-            // Stop before _ or - if not followed by more symbol chars
-            if (ch == '_' || ch == '-') {
-              size_t peek_pos = iter.char_pos;
-              uint32_t next_ch;
-              if (peek_pos < text_len) {
-                next_ch = rope_char_at(buffer->rope, peek_pos);
-                // Special case: -> is a single operator, skip both chars
-                if (ch == '-' && next_ch == '>') {
-                  iter.char_pos--;
-                  break;
-                }
-                if (!is_core_symbol_char(next_ch)) {
-                  iter.char_pos--;
-                  break;
-                }
-              } else {
-                iter.char_pos--;
-                break;
-              }
-            }
-          }
-          count--;
-          if (count == 0)
-            break;
-          continue;
-        }
-
-        // Handle opening parens
-        if (is_opening_paren(ch)) {
-          depth++;
-          if (depth == 0) {
-            count--;
-            if (count == 0)
-              break;
-          }
-          continue;
-        }
-
-        // Handle closing parens
-        if (is_closing_paren(ch)) {
-          depth--;
-          if (depth == 0) {
-            count--;
-            if (count == 0)
-              break;
-          }
-          if (depth < min_depth) {
-            rope_iter_destroy(&iter);
-            return SIZE_MAX;
-          }
-          continue;
-        }
-      }
-
-      if (iter.char_pos >= text_len) {
-        rope_iter_destroy(&iter);
-        if (depth != 0) {
-          return SIZE_MAX;
-        }
-        return text_len;
-      }
-    }
-
-    size_t result = iter.char_pos;
-    rope_iter_destroy(&iter);
-    return result;
-
-  } else {
-    // Scan backward
-    rope_iter_t iter;
-    rope_iter_init(&iter, buffer->rope, from);
-    uint32_t ch;
-
-    while (count < 0) {
-      while (iter.char_pos > 0) {
-        if (!rope_iter_prev_char(&iter, &ch))
-          break;
-
-        // Handle strings when scanning backward
-        if (ch == '"') {
-          bool is_escaped = false;
-          if (iter.char_pos > 0) {
-            size_t check_pos = iter.char_pos - 1;
-            int backslash_count = 0;
-            while (check_pos > 0 &&
-                   rope_char_at(buffer->rope, check_pos) == '\\') {
-              backslash_count++;
-              check_pos--;
-            }
-            is_escaped = (backslash_count % 2 == 1);
-          }
-
-          if (!is_escaped) {
-            bool found_start = false;
-            while (rope_iter_prev_char(&iter, &ch)) {
-              if (ch == '"') {
-                if (iter.char_pos > 0) {
-                  size_t check_pos = iter.char_pos - 1;
-                  int backslash_count = 0;
-                  while (check_pos > 0 &&
-                         rope_char_at(buffer->rope, check_pos) == '\\') {
-                    backslash_count++;
-                    check_pos--;
-                  }
-                  if (backslash_count % 2 == 1) {
-                    continue;
-                  }
-                }
-                found_start = true;
-                break;
-              }
-            }
-
-            if (!found_start) {
-              rope_iter_destroy(&iter);
-              return SIZE_MAX;
-            }
-
-            if (depth == 0 && sexpflag) {
-              count++;
-              if (count == 0)
-                break;
-            }
-            continue;
-          }
-        }
-
-        // Handle symbols when scanning backward
-        if (sexpflag && depth == 0 && glemax_is_symbol_char(ch)) {
-          // Check if this is a trailing _ or - that shouldn't be included
-          if (ch == '_' || ch == '-') {
-            size_t peek_pos = iter.char_pos;
-            if (peek_pos < text_len) {
-              uint32_t next_ch = rope_char_at(buffer->rope, peek_pos);
-              if (!is_core_symbol_char(next_ch)) {
-                continue;
-              }
-            } else {
-              continue;
-            }
-          }
-
-          while (rope_iter_prev_char(&iter, &ch)) {
-            if (ch == '\\') {
-              continue;
-            }
-            if (!glemax_is_symbol_char(ch)) {
-              iter.char_pos++;
-              break;
-            }
-          }
-
-          if (iter.char_pos == 0 &&
-              glemax_is_symbol_char(rope_char_at(buffer->rope, 0))) {
-            // Already at start
-          }
-
-          count++;
-          if (count == 0)
-            break;
-          continue;
-        }
-
-        // Handle closing parens
-        if (is_closing_paren(ch)) {
-          depth++;
-          if (depth == 0) {
-            count++;
-            if (count == 0)
-              break;
-          }
-          continue;
-        }
-
-        // Handle opening parens
-        if (is_opening_paren(ch)) {
-          depth--;
-          if (depth == 0) {
-            count++;
-            if (count == 0)
-              break;
-          }
-          if (depth < min_depth) {
-            rope_iter_destroy(&iter);
-            return SIZE_MAX;
-          }
-          continue;
-        }
-      }
-
-      if (iter.char_pos == 0) {
-        rope_iter_destroy(&iter);
-        if (depth != 0) {
-          return SIZE_MAX;
-        }
-        return 0;
-      }
-    }
-
-    size_t result = iter.char_pos;
-    rope_iter_destroy(&iter);
-    return result;
-  }
-}
-
-//                v doesn' go here v
-// BUG int main() {message("MEOW");}
-//                    because of  ^
-void forward_list() {
-  int arg = get_prefix_arg();
-  if (arg == 0)
-    return;
-
-  size_t result = scan_lists(current_buffer, current_buffer->pt, arg, 0, false);
-
-  if (result == SIZE_MAX) {
-    message(arg > 0 ? "No next group" : "No previous group");
-    return;
-  }
-
-  set_point(result);
-}
-
-void backward_list() {
-  int arg = get_prefix_arg();
-  arg = -arg;
-  set_prefix_arg(arg);
-  forward_list();
-}
-
-/* Move into a list rather than over it.  This deliberately shares the
- * lightweight delimiter rules used by the existing list scanner: quoted
- * strings, Lisp comments, and C-style comments are opaque, while the point
- * returned for a forward move is immediately after the opening delimiter. */
-static size_t down_list_forward_position(Buffer *buffer, size_t from) {
-  size_t len = rope_char_length(buffer->rope);
-  bool in_string = false;
-  uint32_t quote = 0;
-  bool escaped = false;
-  bool line_comment = false;
-  bool block_comment = false;
-
-  for (size_t p = from; p < len; p++) {
-    uint32_t c = rope_char_at(buffer->rope, p);
-    uint32_t next = (p + 1 < len) ? rope_char_at(buffer->rope, p + 1) : 0;
-
-    if (line_comment) {
-      if (c == '\n')
-        line_comment = false;
-      continue;
-    }
-    if (block_comment) {
-      if (c == '*' && next == '/') {
-        block_comment = false;
-        p++;
-      }
-      continue;
-    }
-    if (in_string) {
-      if (escaped)
-        escaped = false;
-      else if (c == '\\')
-        escaped = true;
-      else if (c == quote)
-        in_string = false;
-      continue;
-    }
-
-    if (c == '"' || c == '\'') {
-      in_string = true;
-      quote = c;
-      escaped = false;
-      continue;
-    }
-    if (c == ';' || (c == '/' && next == '/')) {
-      line_comment = true;
-      if (c == '/')
-        p++;
-      continue;
-    }
-    if (c == '/' && next == '*') {
-      block_comment = true;
-      p++;
-      continue;
-    }
-    if (is_opening_paren(c))
-      return p + 1;
-  }
-  return SIZE_MAX;
-}
-
-static size_t down_list_backward_position(Buffer *buffer, size_t point,
-                                          int levels) {
-  size_t len = rope_char_length(buffer->rope);
-  if (point > len)
-    point = len;
-
-  size_t stack[1024];
-  size_t depth = 0;
-  bool in_string = false;
-  uint32_t quote = 0;
-  bool escaped = false;
-  bool line_comment = false;
-  bool block_comment = false;
-
-  /* Parse up to point so the stack contains exactly the lists enclosing
-   * point.  This is also much less error-prone than trying to recognize a
-   * quoted string while walking backwards. */
-  for (size_t p = 0; p < point; p++) {
-    uint32_t c = rope_char_at(buffer->rope, p);
-    uint32_t next = (p + 1 < len) ? rope_char_at(buffer->rope, p + 1) : 0;
-
-    if (line_comment) {
-      if (c == '\n')
-        line_comment = false;
-      continue;
-    }
-    if (block_comment) {
-      if (c == '*' && next == '/') {
-        block_comment = false;
-        p++;
-      }
-      continue;
-    }
-    if (in_string) {
-      if (escaped)
-        escaped = false;
-      else if (c == '\\')
-        escaped = true;
-      else if (c == quote)
-        in_string = false;
-      continue;
-    }
-
-    if (c == '"' || c == '\'') {
-      in_string = true;
-      quote = c;
-      escaped = false;
-      continue;
-    }
-    if (c == ';' || (c == '/' && next == '/')) {
-      line_comment = true;
-      if (c == '/')
-        p++;
-      continue;
-    }
-    if (c == '/' && next == '*') {
-      block_comment = true;
-      p++;
-      continue;
-    }
-
-    if (is_opening_paren(c)) {
-      if (depth < sizeof stack / sizeof stack[0])
-        stack[depth++] = p;
-    } else if (is_closing_paren(c) && depth) {
-      depth--;
-    }
-  }
-
-  size_t distance = (size_t)levels;
-  if (distance == 0 || distance > depth)
-    return SIZE_MAX;
-  return stack[depth - distance] + 1;
-}
-
-void down_list() {
-  int arg = get_prefix_arg();
-  if (arg == 0)
-    return;
-
-  if (arg > 0) {
-    size_t pos = current_buffer->pt;
-    for (int i = 0; i < arg; i++) {
-      pos = down_list_forward_position(current_buffer, pos);
-      if (pos == SIZE_MAX) {
-        message("No next list");
-        return;
-      }
-    }
-    set_point(pos);
-  } else {
-    size_t pos =
-        down_list_backward_position(current_buffer, current_buffer->pt, -arg);
-    if (pos == SIZE_MAX) {
-      message("No previous list");
-      return;
-    }
-    set_point(pos);
-  }
-}
-
-/// SEXPS
-
-size_t scan_sexps(Buffer *buffer, size_t from, int count) {
-  return scan_lists(buffer, from, count, 0, true);
-}
-
-void forward_sexp() {
-  int arg = get_prefix_arg();
-  if (arg == 0)
-    return;
-
-  size_t result = scan_sexps(current_buffer, current_buffer->pt, arg);
-
-  if (result == SIZE_MAX) {
-    message(arg > 0 ? "No next sexp" : "No previous sexp");
-    return;
-  }
-
-  set_point(result);
-}
-
-void backward_sexp() {
-  int arg = get_prefix_arg();
-  arg = -arg;
-  set_prefix_arg(arg);
-  forward_sexp();
-}
-
-void kill_sexp() {
-  set_mark_command(false);
-  forward_sexp();
-  kill_active_region();
-}
-
-// TODO make sure it works well when `transient-mark-mode' is enabled
-void mark_sexp() {
-  int arg = get_prefix_arg();
-
-  // Check if we should extend: region active AND last command was mark-sexp
-  bool allow_extend = current_buffer->region.active &&
-                      lisp_is_proc_named(last_command, "mark-sexp");
-
-  if (allow_extend) {
-    // Continuing from previous mark-sexp - extend the region
-
-    // If no explicit arg given, decide direction based on mark position
-    if (!prefix_arg_is_set()) {
-      // Move mark 1 sexp away from point
-      if ((size_t)current_buffer->region.mark < current_buffer->pt) {
-        arg = -1; // Mark is before point, move backward
-      } else {
-        arg = 1; // Mark is at/after point, move forward
-      }
-    }
-
-    // Save current point
-    size_t saved_point = current_buffer->pt;
-
-    // Move to mark position
-    set_point(current_buffer->region.mark);
-
-    // Scan from mark
-    size_t new_mark = scan_sexps(current_buffer, current_buffer->pt, arg);
-
-    if (new_mark == SIZE_MAX) {
-      // Restore point and show error
-      set_point(saved_point);
-      message("No more sexp to select");
-      return;
-    }
-
-    // Update mark to new position
-    current_buffer->region.mark = new_mark;
-
-    // Restore point
-    set_point(saved_point);
-
-  } else {
-    // Starting fresh - set mark from point
-
-    // Default to 1 if no arg given
-    if (!prefix_arg_is_set()) {
-      arg = 1;
-    }
-
-    // Scan from point
-    size_t new_mark = scan_sexps(current_buffer, current_buffer->pt, arg);
-
-    if (new_mark == SIZE_MAX) {
-      message("No sexp to select");
-      return;
-    }
-
-    // Set mark at the new position
-    current_buffer->region.mark = new_mark;
-    current_buffer->region.active = true;
-
-    message("Mark set");
-  }
-}
-
 /// DEFUN
 
-// Helper to check if a node is a function definition
+// Whether NODE is what Emacs calls a defun
 static bool is_function_definition(TSNode node) {
+  static const char *const types[] = {
+      "function_definition", "class_definition", /* C, Python */
+      "function_item", "impl_item", "struct_item", "enum_item", "trait_item",
+      "function_declaration", "test_declaration"};
   const char *type = ts_node_type(node);
-  return strcmp(type, "function_definition") == 0;
+  for (size_t i = 0; i < sizeof types / sizeof *types; i++)
+    if (strcmp(type, types[i]) == 0)
+      return true;
+  return false;
 }
 
 typedef enum {
@@ -3633,19 +2542,17 @@ static TSNode find_defun(TSNode node, size_t byte_pos, DefunSearch search) {
 // Shared implementation of beginning-of-defun / end-of-defun.  `to_end` picks
 // the edge of the defun we land on; `arg > 0` moves forward, `arg < 0`
 // backward.
-static void defun_motion(int arg, bool to_end) {
+// False if the buffer has no tree.
+bool treesit_defun_motion(int arg, bool to_end) {
+  if (!current_buffer->ts_state || !current_buffer->ts_state->tree)
+    return false;
   if (arg == 0)
-    return;
-
-  if (!current_buffer->ts_state || !current_buffer->ts_state->tree) {
-    message("Tree-sitter not available");
-    return;
-  }
+    return true;
 
   TSNode root = ts_tree_root_node(current_buffer->ts_state->tree);
   size_t byte_pos = treesit_char_to_byte(current_buffer, current_buffer->pt);
   int count = abs(arg);
-  size_t text_len = rope_char_length(current_buffer->rope);
+  size_t text_len = buffer_end(current_buffer);
 
   // beginning-of-defun walks opposite to the argument, end-of-defun with it.
   bool hop_forward = (arg > 0) == to_end;
@@ -3668,7 +2575,7 @@ static void defun_motion(int arg, bool to_end) {
     TSNode next_func = find_defun(root, byte_pos, step);
     if (ts_node_is_null(next_func)) {
       set_point(hop_forward ? text_len : 0);
-      return;
+      return true;
     }
     byte_pos =
         to_end ? ts_node_end_byte(next_func) : ts_node_start_byte(next_func);
@@ -3687,10 +2594,8 @@ static void defun_motion(int arg, bool to_end) {
   }
 
   set_point(char_pos);
+  return true;
 }
-
-void beginning_of_defun() { defun_motion(get_prefix_arg(), false); }
-void end_of_defun() { defun_motion(get_prefix_arg(), true); }
 
 bool g_capture_next_key = false;
 char g_captured_key_notation[256] = {0};

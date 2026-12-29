@@ -113,5 +113,4 @@
   (setq tab-width 2)
   (setq comment-start ";")
   (setq comment-end "")
-  (scheme-mode-setup-treesitter)
-  (run-hooks 'prog-mode-hook))
+  (scheme-mode-setup-treesitter))

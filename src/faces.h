@@ -217,12 +217,15 @@ void face_record_definition(Face *face);
 void face_restore_definition(Face *face);
 Face *get_named_face(const char *name);
 int face_id_from_name(const char *name);
+const char *face_name_from_id(int id); // NULL for anonymous ones
 const char *face_description(const char *name);
 int face_at_pos(Buffer *buf, size_t pos);
 
 Font *fontconfig_load_font(const char *family, int size, bool bold,
                            bool italic);
 Color parse_color(const char *str);
+/* The face with ATTRIBUTES, a list such as (:inherit bold :height 1.2). */
+int anonymous_face(Lisp attributes);
 int register_dynamic_face(const char *name, int inherit_from);
 
 void init_face_bindings(void);

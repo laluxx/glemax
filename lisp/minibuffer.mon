@@ -41,12 +41,6 @@ and `minibuffer-exit-hook' rather than the mode hook of this mode."
   (use-local-map minibuffer-mode-map))
 
 
-(define (completing-read prompt collection)
-  "Read a string in the minibuffer, with completion.
-PROMPT is the prompt string.
-COLLECTION is a list of possible completions (strings or symbols)."
-  (read-from-minibuffer-with-completion prompt "" collection f 'minibuffer-history))
-
 (define (with-minibuffer-completions-window [thunk : (() -> a)])
   "Execute THUNK with *Completions* buffer as current buffer."
   (let ([completions-buf (get-buffer "*Completions*")]

@@ -1,0 +1,559 @@
+@1 (font-lock-ensure) point=0 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+/ TODO Sub one
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@2 (outline-hide-body) point=0 mark=nil
+/ First heading
+/ TODO Sub one
+/ :notes:
+/ DONE Sub two
+/ Deep
+/ Second heading
+
+@3 (outline-show-all) point=0 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+/ TODO Sub one
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@4 (outline-hide-sublevels 1) point=0 mark=nil
+/ First heading
+/ :notes:
+/ Second heading
+
+@5 (outline-show-children) point=0 mark=nil
+/ First heading
+/ TODO Sub one
+/ :notes:
+/ Second heading
+
+@6 (outline-show-all) point=0 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+/ TODO Sub one
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@7 (outline-next-visible-heading 1) point=89 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+/ TODO Sub one
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@8 (outline-hide-subtree) point=89 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+/ TODO Sub one
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@9 (outline-show-subtree) point=89 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+/ TODO Sub one
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+ERR (error "No following same-level heading")
+@10 (outline-forward-same-level 1) point=89 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+/ TODO Sub one
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@11 (outline-up-heading 1) point=0 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+/ TODO Sub one
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@12 (porg-next-visible-heading 2) point=89 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+/ TODO Sub one
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+DONE
+@13 (porg-todo) point=89 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// DONE Sub one
+  //CLOSED: [DATE TIME]
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+Removed todo keyword
+@14 (porg-todo) point=89 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// Sub one
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@15 (porg-demote) point=89 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+///// Sub one
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@16 (porg-promote) point=89 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// Sub one
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@17 (porg-insert-subheading) point=111 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// Sub one
+///// New
+int b;
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@18 (porg-insert-heading-respect-content) point=129 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// Sub one
+///// New
+int b;
+///// Resp
+
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@19 (goto-char (point-min)) point=0 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// Sub one
+///// New
+int b;
+///// Resp
+
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+FOLDED
+@20 (porg-cycle-local) point=0 mark=nil
+/ First heading
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+CHILDREN
+@21 (porg-cycle-local) point=0 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// Sub one
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+SUBTREE
+@22 (porg-cycle-local) point=0 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// Sub one
+///// New
+int b;
+///// Resp
+
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+OVERVIEW
+@23 (porg-cycle-global) point=0 mark=nil
+/ First heading
+/ :notes:
+/ Second heading
+
+CONTENTS
+@24 (porg-cycle-global) point=0 mark=nil
+/ First heading
+//// Sub one
+///// New
+///// Resp
+/ :notes:
+/ DONE Sub two
+/ Deep
+/ Second heading
+
+SHOW ALL
+@25 (porg-cycle-global) point=0 mark=nil
+/ First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// Sub one
+///// New
+int b;
+///// Resp
+
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@26 (outline-insert-heading) point=3 mark=nil
+///
+/// First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// Sub one
+///// New
+int b;
+///// Resp
+
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+@27 (outline-move-subtree-down 1) point=131 mark=nil
+/// First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// Sub one
+///// New
+int b;
+///// Resp
+
+///
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+Hide all
+@28 (outline-cycle) point=131 mark=nil
+/// First heading
+int a;
+// see main and a link or https://y.org/z
+
+//// Sub one
+///// New
+int b;
+///// Resp
+
+///
+/ :notes:
+/ DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+/ Deep
+int d;
+
+/ Second heading
+void f(void) {
+  int e;
+}
+
+Top level headings
+@29 (outline-cycle-buffer) point=131 mark=nil
+/// First heading
+///
+/ :notes:
+/ Second heading
+
+@30 (outline-headers-as-kill (point-min) (point-max)) point=131 mark=nil
+/// First heading
+///
+/ :notes:
+/ Second heading
+
+@31 (goto-char (point-min)) point=0 mark=nil
+/// First heading
+int a;
+
+//// Sub one
+///// New
+int b;
+///// Resp
+
+///
+/// :notes:
+//// DONE Sub two
+// CLOSED: [DATE TIME]
+int c;
+
+///// Deep
+int d;
+
+/// Second heading
+void f(void) {
+  int e;
+}
+

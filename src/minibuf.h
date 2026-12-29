@@ -52,8 +52,14 @@ void activate_minibuffer(void);
 void deactivate_minibuffer(void);
 void keyboard_quit(void);
 void clear_minibuffer_message(void);
+
+/* Show TEXT without logging it, then give a part of it a FACE. */
+void echo_message(const char *text);
+void echo_message_face(size_t start, size_t end, const char *face);
 void minibuffer_complete(void);
 void minibuffer_complete_and_exit(void);
+/* Is what it reads Lisp, as for `M-:'? */
+bool minibuffer_reads_expression(const Buffer *buffer);
 bool minibuffer_vertico_mouse_select_at_point(void);
 void init_minibuf_bindings(void);
 

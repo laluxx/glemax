@@ -1,9 +1,14 @@
+#include "event_loop.h"
+#include "hooks.h"
+#include "modeline.h"
 #include "frame.h"
+#include "text_input.h"
 #include "lisp.h"
 #include "faces.h"
 #include "minibuf.h"
 #include "glemax.h"
 #include "window.h"
+#include <GLFW/glfw3.h>
 #include "lisp.h"
 
 Frame *selected_frame = NULL;
@@ -30,7 +35,7 @@ static Frame *lisp_to_frame(Lisp object) {
     return lisp_foreign_object_ref(object, 0);
 }
 
-static Lisp frame_p(Lisp object) {
+Lisp frame_p(Lisp object) {
     return lisp_from_bool(LISP_IS_A_P(object, frame_type));
 }
 
@@ -56,7 +61,7 @@ static Frame *frame_arg(const char *subr, int argno, Lisp obj) {
 }
 
 Frame* create_frame(int x, int y, int width, int height) {
-    Frame *frame = malloc(sizeof(Frame));
+    Frame *frame = calloc(1, sizeof(Frame));
     if (!frame) return NULL;
     frame->number = next_frame_number++;
     frame->foreign_generation = foreign_lifetime_register(frame);
@@ -128,6 +133,7 @@ void destroy_frame(Frame *frame) {
         obs_window_destroy(frame->oswin);
         frame->oswin = NULL;
     }
+    free(frame->title);
 
     // Clean up window manager
     wm_cleanup(&frame->wm);
@@ -153,10 +159,11 @@ Frame *make_frame(void) {
             destroy_frame(frame);
             return NULL;
         }
+        text_input_attach(obs_window_glfw(frame->oswin));
     }
 
     wm_init(&frame->wm,
-            get_buffer_create("*scratch*"), get_buffer_create("minibuf"),
+            get_buffer_create("*scratch*"), get_buffer_create(" *Minibuf-0*"),
             0, 0, frame->width, frame->height, frame->line_height);
 
     if (!batch_mode && frame->oswin &&
@@ -372,7 +379,7 @@ static Lisp lisp_make_frame(Lisp params) {
     select_frame(frame);
 
     Lisp frame_obj = get_or_make_frame_object(frame);
-    run_scheme_hook1("after-make-frame-functions", frame_obj);
+    run_hook1("after-make-frame-functions", frame_obj);
     return frame_obj;
 }
 
@@ -384,7 +391,7 @@ bool delete_frame(Frame *frame) {
 
     // Emacs selects another frame when deleting the selected one.
     if (frame == selected_frame) select_frame(frame_next(frame));
-    run_scheme_hook1("delete-frame-functions", get_or_make_frame_object(frame));
+    run_hook1("delete-frame-functions", get_or_make_frame_object(frame));
     destroy_frame(frame);
     return true;
 }
@@ -566,8 +573,54 @@ static Lisp lisp_set_frame_size(Lisp cols_lisp, Lisp rows_lisp, Lisp frame_obj) 
     return LISP_UNSPECIFIED;
 }
 
+/* (frame--set-state STATE [FRAME]): `fullscreen', `maximized', `iconified', or
+ * nil for none of them.  Returns the state it had. */
+static Lisp lisp_set_frame_state(Lisp state, Lisp frame_obj) {
+    Frame *frame = frame_arg("frame--set-state", 2, frame_obj);
+    if (batch_mode || !frame->oswin) return lisp_own(LISP_NIL);
+    GLFWwindow *window = obs_window_glfw(frame->oswin);
+    const char *name = lisp_is_symbol(state) ? lisp_symbol_name(state) : "";
+    bool fullscreen = glfwGetWindowMonitor(window) != NULL;
+    bool maximized = glfwGetWindowAttrib(window, GLFW_MAXIMIZED);
+    if (strcmp(name, "iconified") == 0) {
+        glfwIconifyWindow(window);
+        return lisp_own(LISP_NIL);
+    }
+    if (strcmp(name, "fullscreen") == 0 && !fullscreen) {
+        GLFWmonitor *monitor = glfwGetPrimaryMonitor();
+        const GLFWvidmode *mode = monitor ? glfwGetVideoMode(monitor) : NULL;
+        if (mode) {
+            glfwGetWindowPos(window, &frame->restore_x, &frame->restore_y);
+            glfwGetWindowSize(window, &frame->restore_width, &frame->restore_height);
+            glfwSetWindowMonitor(window, monitor, 0, 0, mode->width, mode->height,
+                                 mode->refreshRate);
+        }
+    } else if (fullscreen && strcmp(name, "fullscreen") != 0) {
+        glfwSetWindowMonitor(window, NULL, frame->restore_x, frame->restore_y,
+                             frame->restore_width, frame->restore_height, 0);
+    }
+    if (strcmp(name, "maximized") == 0) glfwMaximizeWindow(window);
+    else if (maximized && !*name) glfwRestoreWindow(window);
+    return fullscreen  ? lisp_from_utf8_symbol("fullscreen")
+           : maximized ? lisp_from_utf8_symbol("maximized")
+                       : lisp_own(LISP_NIL);
+}
+
+/* (frame--state [FRAME]): `fullscreen', `maximized' or nil. */
+static Lisp lisp_frame_state(Lisp frame_obj) {
+    Frame *frame = frame_arg("frame--state", 1, frame_obj);
+    if (batch_mode || !frame->oswin) return lisp_own(LISP_NIL);
+    GLFWwindow *window = obs_window_glfw(frame->oswin);
+    if (glfwGetWindowMonitor(window)) return lisp_from_utf8_symbol("fullscreen");
+    if (glfwGetWindowAttrib(window, GLFW_MAXIMIZED))
+        return lisp_from_utf8_symbol("maximized");
+    return lisp_own(LISP_NIL);
+}
+
 void init_frame_bindings(void) {
     init_frame_type("frame");
+    lisp_c_define_gsubr("frame--set-state", 1, 1, 0, lisp_set_frame_state);
+    lisp_c_define_gsubr("frame--state", 0, 1, 0, lisp_frame_state);
 
     lisp_c_define_gsubr("frame?",             1, 0, 0, frame_p);
     lisp_c_define_gsubr("selected-frame",     0, 0, 0, lisp_selected_frame);
@@ -606,4 +659,26 @@ void init_frame_bindings(void) {
     finish_command("next-frame", "", "Select the next frame in the frame cycle, most recently selected first.");
     finish_command("previous-frame", "", "Select the previous frame in the frame cycle.");
     finish_command("raise-frame", "", "Bring FRAME to the front; with the engine's single OS window this\nselects the frame, making it the visible one.");
+}
+
+void frame_update_title(Frame *frame) {
+  double now = getTime();
+  Window *window = frame->wm.selected;
+  if (frame->title && now - frame->title_time < 0.1) {
+    redraw_at(frame->title_time + 0.1); // Changes in between are not seen
+    return;
+  }
+  if (!window || is_minibuffer_window(window))
+    return;
+  frame->title_time = now;
+  Lisp format = lisp_lookup("frame-title-format", NULL);
+  char *title = mode_line_string(window, format);
+  lisp_drop(&format);
+  if (!title || (frame->title && strcmp(title, frame->title) == 0)) {
+    free(title);
+    return;
+  }
+  free(frame->title);
+  frame->title = title;
+  glfwSetWindowTitle(obs_window_glfw(frame->oswin), title);
 }

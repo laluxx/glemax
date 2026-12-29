@@ -12,9 +12,12 @@
 
 /* ── Protected regions ─────────────────────────────────────────────────── */
 
+int glemax_profile_depth(void);
+
 typedef struct ProtectedFrame {
     jmp_buf target;
     struct ProtectedFrame *previous;
+    int calls; /* What glemax_profile_depth said */
 } ProtectedFrame;
 
 extern ProtectedFrame *lisp_protected_top;
@@ -32,6 +35,7 @@ bool lisp_take_call_arity_diagnostic(size_t *actual, size_t *minimum,
     do {                                                                    \
         ProtectedFrame frame_var;                                           \
         frame_var.previous = lisp_protected_top;                                 \
+        frame_var.calls = glemax_profile_depth();                           \
         lisp_protected_top = &frame_var;                                         \
         if (setjmp(frame_var.target)) {                                     \
             lisp_protected_top = frame_var.previous;                             \
@@ -51,6 +55,9 @@ extern Lisp lisp_throw_data;       /* owned by the throw state */
 /* Consume the current throw: returns a malloc'd message and clears state. */
 char *lisp_take_error(void);
 
+/* `lisp_throw_with_message' for an error on its way out. */
+void lisp_throw_again(const char *key, Lisp data, char *message);
+
 /* What to call for FUNCTION, a procedure or the name of one; owned. */
 Lisp lisp_called_function(const char *caller, Lisp function);
 
@@ -59,7 +66,7 @@ void init_fns(void);
 
 /* Keymaps */
 Lisp keymap_p(Lisp obj);
-Lisp lisp_make_sparse_keymap(void);
+Lisp lisp_make_sparse_keymap(Lisp prompt);
 Lisp lisp_use_local_map(Lisp keymap_lisp);
 Lisp lisp_define_key(Lisp keymap_lisp, Lisp key_lisp, Lisp def_lisp);
 Lisp lisp_keymap_global_set(Lisp notation_lisp, Lisp action_lisp);
@@ -148,6 +155,7 @@ typedef struct Reader {
     LispPort *port;
     int unget[8];       /* small pushback stack */
     int unget_count;
+    bool vectors;      /* [a b] is a vector, not a list */
 } Reader;
 
 void reader_init_string(Reader *r, const char *text);
@@ -156,6 +164,10 @@ void reader_init_port(Reader *r, LispPort *port);
 Lisp reader_read(Reader *r, bool *eof);
 /* Read every datum in the source into a fresh list (owned). */
 Lisp lisp_read_all(const char *text);
+/* The first datum in TEXT (owned), and in *END the byte after it. */
+Lisp lisp_read_first(const char *text, size_t *end);
+/* How an object of the editor prints (malloced), or NULL. */
+extern char *(*lisp_describe_host_ref)(Lisp value, bool display);
 bool lisp_reader_at_eof(Reader *r);
 
 /* ── Shared object-space substrate ─────────────────────────────────────── */

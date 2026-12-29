@@ -8,6 +8,8 @@ extern const char *last_notation;
 extern bool quoted_insert_pending;
 
 void insert(const char *text);
+/* The same TIMES times, as one change. */
+void insert_times(const char *text, int times);
 void quoted_insert();
 bool quoted_insert_interceptor(int key, int action, int mods);
 void self_insert_command();
@@ -20,7 +22,12 @@ void split_line();
 size_t line_beginning_position(int n);
 size_t line_end_position(int n);
 
+int buffer_tab_width(void);
 size_t current_column();
+size_t buffer_column_of(const Buffer *buffer, size_t position);
+/* The first position in the line that starts at LINE whose column, *REACHED, is
+ * at least WANTED; the end of the line if there is none. */
+size_t position_at_column(size_t line, size_t wanted, size_t *reached);
 void set_goal_column();
 void update_goal_column();
 void clear_line_move_visual_goal_x(void);
@@ -29,7 +36,6 @@ uint64_t edit_goal_cache_fast_updates(void);
 
 void read_only_mode();
 
-void save_buffer();
 void forward_char();
 void backward_char();
 
@@ -42,6 +48,8 @@ void next_logical_line();
 void previous_logical_line();
 void beginning_of_line();
 void end_of_line();
+/* After a command that started at BEFORE, don't stay inside of hidden text. */
+void leave_hidden_text(size_t before);
 void beginning_of_visual_line();
 void end_of_visual_line();
 void beginning_of_buffer();
@@ -49,7 +57,6 @@ void end_of_buffer();
 void delete_blank_lines();
 void back_to_indentation();
 
-void set_mark_command(bool explicit_prefix);
 void set_mark(size_t pos);
 void activate_mark();
 void deactivate_mark();
@@ -93,27 +100,19 @@ void count_lines_page();
 
 /// TRANSPOSE
 
+/* Where COUNT paragraphs forward from AT end. */
+size_t paragraphs_from(size_t at, int64_t count);
 void transpose_chars();
 void transpose_words();
-void transpose_lines();
 
 /// LIST
 
-void forward_list();
-void backward_list();
-void down_list();
 
 /// SEXPS
 
-size_t scan_sexps(Buffer *buffer, size_t from, int count);
-void forward_sexp();
-void backward_sexp();
-void kill_sexp();
-void mark_sexp();
 
 /// DEFUN
-void beginning_of_defun();
-void end_of_defun();
+bool treesit_defun_motion(int arg, bool to_end);
 
 extern bool g_capture_next_key;
 extern char g_captured_key_notation[256];
@@ -121,3 +120,8 @@ extern bool g_key_was_captured;
 
 bool describe_key_interceptor(int key, int action, int mods);
 void describe_key_briefly(void);
+
+/* What an edit that a command makes does to point, marks, undo and hooks. */
+#define USER_EDIT_FLAGS                                                        \
+  (BUFFER_EDIT_RECORD_UNDO | BUFFER_EDIT_CHECK_READ_ONLY |                     \
+   BUFFER_EDIT_VISUAL_EVENT)

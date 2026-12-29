@@ -74,7 +74,7 @@
                          "(define (which-key--update)")
   (error "callable Help did not include the current source form"))
 (unless (string-contains which-key-update-report
-                         "(which-key-show-prefix (car prefix-state))")
+                         "(which-key--update-popup)")
   (error "callable Help omitted the function body from the source form"))
 (unless (string-contains which-key-update-report
                          "edits since loading can make it differ")

@@ -17,8 +17,12 @@
              (mark-active?))
   (error "C-x h did not select the accessible buffer"))
 
-(set-mark-command 4)
-(unless (and (= (point) 2) (= (mark) 0))
+;; As Emacs: the first mark is the end of the selection; the previous one waits
+;; in the ring.
+(unless (memv 2 (mark-ring-positions))
   (error "C-x h did not preserve the previous mark on the mark ring"))
+(set-mark-command 4)
+(unless (= (point) (point-max))
+  (error "C-u C-SPC did not go to the end of the selection"))
 
 (display "ok: C-x h selects the accessible buffer\n")

@@ -223,14 +223,9 @@ Return the list of paths whose operations failed."
                     (string-append switches " --dired")
                     switches)]
          [cmd  (string-append "ls " flags " -- "
-                              (dired--shell-quote quoted-dir))]
-         [port (open-input-pipe cmd)]
-         [out  (letrec ([loop (lambda (acc)
-                 (let ([line (read-line port)])
-                   (if (eof-object? line) acc
-                       (loop (string-append acc line "\n")))))]) (loop ""))])
-    (close-pipe port)
-    out))
+                              (dired--shell-quote quoted-dir)
+                              " 2>/dev/null")])
+    (shell-command-to-string cmd)))
 
 (define (dired--ignored-name? name)
   "Return t if NAME should use the dired-ignored face."
@@ -241,22 +236,19 @@ Return the list of paths whose operations failed."
       (string-suffix? "~"    name)
       (string-suffix? ".elc" name)))
 
+(define dired--field-regexps
+  (map (lambda (n)
+         (string-append "\\`[ \t]*\\(?:[^ \t]+[ \t]+\\)\\{"
+                        (number->string n) "\\}"))
+       '(0 1 2 3 4 5 6 7 8 9 10 11 12))
+  "Regexps that match a line up to each of its fields.")
+
 (define (dired--skip-fields str n)
   "Skip N whitespace-separated fields in STR.
 Returns the character index where field N begins, or f."
-  (let ([len (string-length str)])
-    (letrec ([loop (lambda (i fields in-space)
-      (cond
-       [(>= i len) f]
-       [(or (char=? (string-ref str i) (Char 32))
-            (char=? (string-ref str i) (Char 9)))
-        (loop (+ i 1) fields t)]
-       [in-space
-        (if (= fields n)
-            i
-            (loop (+ i 1) (+ fields 1) f))]
-       [else
-       (loop (+ i 1) fields f)]))]) (loop 0 0 t))))
+  (and (string-match (list-ref dired--field-regexps n) str)
+       (< (match-end 0) (string-length str))
+       (match-end 0)))
 
 (define (dired--entry-mark-field-count line)
   "Return the number of separate nonblank Dired mark fields in LINE."
@@ -321,10 +313,10 @@ Returns the character index where field N begins, or f."
     (when (and name-position (> name-position 1))
       (if hide-details
           (put-text-property (+ line-start 1)
-                             (+ line-start name-position)
+                             (+ line-start name-position -1)
                              'invisible 'dired-hide-details)
           (remove-text-properties (+ line-start 1)
-                                  (+ line-start name-position)
+                                  (+ line-start name-position -1)
                                   '(invisible))))))
 
 (define (dired--set-listing-invisibility )
@@ -351,21 +343,69 @@ Returns the character index where field N begins, or f."
         (set! position (+ position (string-length line) 1))
         (set! lines (cdr lines))))))
 
+(define dired-free-space 'first
+  "Whether listings show the free space: nil, or `first' for the first one.")
+
+(define (dired--heading dir first)
+  "Return the line above the listing of DIR, the FIRST one of the buffer."
+  (let ([space (and first dired-free-space (file-system-info dir))])
+    (string-append
+     "  " (if (string=? dir "/") dir (string-trim-right dir (lambda (c) (char=? c (Char 47))))) ":"
+     (if space
+         (string-append " (" (file-size-human-readable (caddr space) 'iec " ")
+                        " available)")
+         "")
+     "\n")))
+
+(define dired-omit-files "\\`[.]?#\\|\\`[.][.]?\\'"
+  "File names matching this regexp are not shown in `dired-omit-mode'.")
+(define dired-omit-extensions '(".o" "~" ".bin" ".lbin" ".so" ".a" ".elc" ".pyc")
+  "File names with these endings are not shown in `dired-omit-mode'.")
+(define dired--omitting f)
+(make-variable-buffer-local 'dired--omitting)
+
+(define (dired--omitted-name? name)
+  (or (string-match dired-omit-files name)
+      (letrec ([ends (lambda (endings)
+                 (and (pair? endings)
+                      (or (string-suffix? (car endings) name)
+                          (ends (cdr endings)))))])
+        (ends dired-omit-extensions))))
+
+(define (dired--omits? line)
+  "Non-nil if the file on LINE of a listing is not to be shown."
+  (and (buffer-local-value 'dired--omitting (current-buffer))
+       (let ([at (dired--skip-fields
+                  line (+ 8 (dired--listing-extra-field-count)))])
+         (and at (dired--omitted-name? (substring line at))))))
+
+(define dired--listings nil "What `ls' last said of each directory listed.")
+(make-variable-buffer-local 'dired--listings)
+
+(defun dired--read-listing (dir switches)
+  "Return the listing of DIR, and keep it to see later what changed."
+  (let ((text (dired--run-ls dir switches)))
+    (setq dired--listings
+          (cons (cons dir text)
+                (filter (lambda (old) (not (equal (car old) dir)))
+                        dired--listings)))
+    text))
+
 (define (dired--insert-listing dir switches)
   "Insert an ls listing for DIR (with trailing /) using SWITCHES."
   (let* ([quoted dir]
-         [output (dired--run-ls quoted switches)]
+         [output (dired--read-listing quoted switches)]
          [lines  (string-split output (Char 10))]
          [start  (point)])
 
     (let ([hstart (point)])
-      (insert (string-append "  " dir ":\n"))
+      (insert (dired--heading dir (= hstart 0)))
       (put-text-property hstart (point) 'face
                          (face-id-from-name "dired-header")))
 
     (for-each
      (lambda (line)
-       (when (dired--listing-line-p line)
+       (when (and (dired--listing-line-p line) (not (dired--omits? line)))
          (let ([line-start (point)])
            (insert line)
            ;; Keep the row intact; only its detail fields are invisible.
@@ -434,7 +474,7 @@ Returns the character index where field N begins, or f."
     (letrec ([scan (lambda ()
       (when (< (point) (buffer-size-current))
         (let ([path (dired--current-file-full-path)])
-          (when (and (not (nil? path))
+          (when (and path
                      (not (string=? (dired--file-name-nondirectory path) "."))
                      (not (string=? (dired--file-name-nondirectory path) ".."))
                      (cond
@@ -448,8 +488,9 @@ Returns the character index where field N begins, or f."
                                    (dired--file-name-nondirectory path))))]
                       [else f]))
             (dired--set-mark-char marker face-name)
-            (setq-impl 'dired-marked-files
-                       (cons path (dired--all-marked-files)))
+            (unless (member path (dired--all-marked-files))
+              (setq-impl 'dired-marked-files
+                         (cons path (dired--all-marked-files))))
             (setq-impl 'dired-flagged-files
                        (filter (lambda (file) (not (string=? file path)))
                                dired-flagged-files))
@@ -515,26 +556,55 @@ Returns the character index where field N begins, or f."
       (goto-char (+ bol col)))
     (set-goal-column)))
 
+(define (dired--name-position)
+  "Return the position of the file name on the current line, or f."
+  (let* ([start (line-beginning-position)]
+         [line (buffer-substring start (line-end-position))]
+         [column (and (dired--listing-line-p line)
+                      (dired--skip-fields
+                       line (+ 8 (dired--entry-mark-field-count line)
+                               (dired--listing-extra-field-count))))])
+    (and column (+ start column))))
+
+(define (dired--for-each-entry visit)
+  "Call VISIT with the position of each file name, where it finds point."
+  (let ([origin (point)])
+    (goto-char 0)
+    (while (< (point) (point-max))
+      (let ([start (dired--name-position)])
+        (when start
+          (goto-char start)
+          (funcall visit start)))
+      (goto-char (min-int (point-max) (+ (line-end-position) 1))))
+    (goto-char origin)))
+
+(define (dired--entry-face path name)
+  (cond
+   [(dired--symlink-arrow-position name) 'dired-symlink]
+   [(file-directory? path) 'dired-directory]
+   [(dired--ignored-name? name) 'dired-ignored]
+   [else 'dired-file-name]))
+
+(define dired--styled-elsewhere f
+  "Whether a function on `dired-after-readin-hook' gives file names faces.")
+(make-variable-buffer-local 'dired--styled-elsewhere)
+
+(define (dired--apply-name-faces)
+  "Give the file names in the current Dired buffer the faces of their types."
+  (dired--for-each-entry
+   (lambda (start)
+     (let* ([name (dired--current-line-filename)]
+            [arrow (dired--symlink-arrow-position name)]
+            [length (if arrow arrow (string-length name))])
+       (when (> length 0)
+         (put-text-property start (+ start length) 'face
+                            (dired--entry-face (dired--current-file-full-path)
+                                               name)))))))
+
 (define (dired--apply-listing-faces )
   "Apply file type faces to entries in the current Dired buffer."
-  (dired--goto-first-entry)
-  (while (dired--current-file-full-path)
-    (let* ([line (buffer-substring (line-beginning-position)
-                                   (line-end-position))]
-           [full-name (dired--current-line-filename)]
-           [arrow (dired--symlink-arrow-position full-name)]
-           [name (if arrow (substring full-name 0 arrow) full-name)]
-           [face-id
-            (cond
-             [arrow (face-id-from-name "dired-symlink")]
-             [(file-directory? (dired--current-file-full-path))
-              (face-id-from-name "dired-directory")]
-             [(dired--ignored-name? name)
-              (face-id-from-name "dired-ignored")]
-             [else (face-id-from-name "dired-file-name")])])
-      (when (> (string-length name) 0)
-        (put-text-property (point) (+ (point) (string-length name)) 'face face-id))
-      (next-line 1)))
+  (unless (buffer-local-value 'dired--styled-elsewhere (current-buffer))
+    (dired--apply-name-faces))
   (run-hooks 'dired-after-readin-hook))
 
 (define (dired-maybe-insert-subdir )
@@ -542,7 +612,7 @@ Returns the character index where field N begins, or f."
   "Append a listing for the directory at point."
   (let* ([path (dired--current-file-full-path)]
          [origin (point)])
-    (if (or (nil? path) (not (file-directory? path)))
+    (if (or (not path) (not (file-directory? path)))
         (message "No directory on this line")
         (let ([subdir (if (string-suffix? "/" path) path
                           (string-append path "/"))])
@@ -662,24 +732,60 @@ Returns the character index where field N begins, or f."
 
 (define (dired-goto-file filename)
   "Move point to FILENAME in the listing. Return non-nil when found."
-  (goto-char 0)
-  (letrec ([loop (lambda ()
-    (let ([path (dired--current-file-full-path)])
+  (let ([origin (point)]
+        [name (dired--file-name-nondirectory filename)])
+    (goto-char 0)
+    (letrec ([look (lambda ()
       (cond
-       [(and path (string=? path filename)) t]
-       [(>= (point) (- (buffer-size-current) 1)) f]
-       [else (next-line 1) (loop)])))])
-    (loop)))
+       [(not (search-forward name nil t)) (goto-char origin) f]
+       [(equal? (dired--current-file-full-path) filename)
+        (goto-char (or (dired--name-position) (point)))
+        t]
+       [else (look)]))])
+      (look))))
+
+(defun dired--place ()
+  "Return the file and the line that point is on."
+  (list (dired--current-file-full-path) (line-number-at-pos)))
+
+(defun dired--go-to-place (place)
+  "Go to PLACE from `dired--place', or the same line if that file is gone."
+  (unless (and (car place) (dired-goto-file (car place)))
+    (goto-char 0)
+    (forward-line (- (cadr place) 1))
+    (let ((name (dired--name-position)))
+      (when name (goto-char name)))))
+
+(defun dired--line-start (line)
+  "Return the position of the start of LINE."
+  (goto-char 0)
+  (forward-line (- line 1))
+  (point))
+
+(defun dired--window-places ()
+  "Return what the windows that show the current buffer are at.
+Each element is (WINDOW PLACE FIRST-LINE)."
+  (let ((places nil) (origin (point)))
+    (dolist (window (window-list))
+      (when (eq (window-buffer window) (current-buffer))
+        (let ((first (line-number-at-pos (window-start window))))
+          (goto-char (if (eq window (selected-window)) origin
+                       (window-point window)))
+          (setq places (cons (list window (dired--place) first) places)))))
+    (goto-char origin)
+    places))
 
 (define (dired-revert )
   (interactive "")
-  "Refresh the directory listing while retaining marked files."
+  "Read the listing again.  Marks stay, and so does point on its file."
   (let ([dir (buffer-local-value 'dired-directory)])
     (when dir
       (let ([saved-marks (dired--all-marked-files)]
             [saved-flags (dired--all-flagged-files)]
             [saved-subdirectories
-             (buffer-local-value 'dired-subdirectories (current-buffer))])
+             (buffer-local-value 'dired-subdirectories (current-buffer))]
+            [place (dired--place)]
+            [windows (dired--window-places)])
       (setq-impl 'dired-marked-files '())
       (read-only-mode -1)
       (goto-char 0)
@@ -689,21 +795,27 @@ Returns the character index where field N begins, or f."
                   (goto-char (buffer-size-current))
                   (insert "\n")
                   (dired--insert-listing subdir dired-actual-switches))
-                saved-subdirectories)
+                (reverse saved-subdirectories))
       (dired--apply-listing-faces)
-      (setq-impl 'dired-marked-files saved-marks)
-      (setq-impl 'dired-flagged-files saved-flags)
+      ;; Files that are gone cannot stay marked.
+      (setq-impl 'dired-marked-files
+                 (filter (lambda (file)
+                           (and (dired-goto-file file)
+                                (begin (dired--set-mark-char (Char 42) "dired-mark") t)))
+                         saved-marks))
+      (setq-impl 'dired-flagged-files
+                 (filter (lambda (file)
+                           (and (dired-goto-file file)
+                                (begin (dired--set-mark-char (Char 68) "dired-flagged") t)))
+                         saved-flags))
       (for-each
-       (lambda (file)
-         (when (dired-goto-file file)
-           (dired--set-mark-char (Char 42) "dired-mark")))
-       saved-marks)
-      (for-each
-       (lambda (file)
-         (when (dired-goto-file file)
-           (dired--set-mark-char (Char 68) "dired-flagged")))
-       saved-flags)
-      (dired--goto-first-entry)
+       (lambda (entry)
+         (dired--go-to-place (cadr entry))
+         (let ([at (point)])
+           (set-window-start (car entry) (dired--line-start (caddr entry)))
+           (set-window-point (car entry) at)))
+       windows)
+      (dired--go-to-place place)
       (read-only-mode 1)))))
 
 (define (dired-toggle-marks )
@@ -1040,6 +1152,14 @@ Returns the character index where field N begins, or f."
           (close-pipe port)
           (message (if (eof-object? result) "No info available" result))))))
 
+(define-minor-mode dired-omit-mode
+  "Toggle omission of uninteresting files in Dired.
+These are the ones that `dired-omit-files' and `dired-omit-extensions' tell."
+  :lighter " Omit"
+  (setq dired--omitting dired-omit-mode)
+  (when (String? (buffer-local-value 'dired-directory (current-buffer)))
+    (dired-revert)))
+
 (define (quit-window)
   "Return to the buffer that opened this Dired listing."
   (interactive "")
@@ -1062,8 +1182,7 @@ Returns the character index where field N begins, or f."
 (define-derived-mode dired-mode fundamental-mode "Dired"
   "Major mode for directory listings produced by ls."
   (setq truncate-lines t)
-  (use-local-map dired-mode-map)
-  (run-hooks 'dired-mode-hook))
+  (use-local-map dired-mode-map))
 
 
 (define (dired dirname)
@@ -1177,8 +1296,7 @@ Returns the character index where field N begins, or f."
                 dired-do-symlink dired-do-open dired-do-print
                 dired-create-directory dired-create-empty-file
                 dired-maybe-insert-subdir dired-find-alternate-file
-                dired-view-file dired-display-file dired-other-window
-                dired-mark-files-regexp dired-mark-directories
+                dired-view-file dired-display-file dired-mark-directories
                 dired-mark-executables dired-unmark-all-files
                 dired-sort-toggle dired-hide-details-mode dired-summary
                 quit-window))
@@ -1239,3 +1357,62 @@ Returns the character index where field N begins, or f."
 
 ;; Retain the global directory jump binding from the Scheme startup layer.
 (keymap-global-set "C-x C-j" dired-jump)
+
+;;; Following changes
+
+(defun dired--directories (buffer)
+  "Return the directories that BUFFER lists, nil if it is not a Dired buffer."
+  (let ((dir (buffer-local-value 'dired-directory buffer)))
+    (and (String? dir)
+         (cons dir (buffer-local-value 'dired-subdirectories buffer)))))
+
+(defun dired--refresh ()
+  "Read the listing again if it changed."
+  (let ((dir (buffer-local-value 'dired-directory (current-buffer))))
+    (when (and (file-directory? dir)
+               (seq-some (lambda (old)
+                           (not (equal (cdr old)
+                                       (dired--run-ls (car old)
+                                                      dired-actual-switches))))
+                         dired--listings))
+      (dired-revert))))
+
+(defun dired--directories-changed (names)
+  "Show the changes in the directories NAMES."
+  (dolist (buffer (buffer-list))
+    (when (seq-some (lambda (dir) (member dir names))
+                    (dired--directories buffer))
+      (with-current-buffer buffer (dired--refresh)))))
+
+(defvar directories-changed-functions nil
+  "Functions to call with a list of directories in which files changed.
+These are among those given to `watch-directories'.")
+(defvar dired--following nil "Whether `dired-auto-revert-mode' is on.")
+
+(defun dired--watch (&optional closing)
+  "Watch the directories that Dired buffers other than CLOSING list."
+  (when dired--following
+    (let ((all nil))
+      (dolist (buffer (buffer-list))
+        (unless (eq buffer closing)
+          (setq all (append (dired--directories buffer) all))))
+      (watch-directories all))))
+
+(defun dired--stop-watching ()
+  "Do not watch for the buffer that is about to be killed."
+  (when (dired--directories (current-buffer)) (dired--watch (current-buffer))))
+
+(define-minor-mode dired-auto-revert-mode
+  "Keep all Dired buffers up to date when files appear, change or vanish."
+  :global t
+  (setq dired--following dired-auto-revert-mode)
+  (if dired--following
+      (progn
+        (add-hook 'directories-changed-functions 'dired--directories-changed)
+        (add-hook 'dired-after-readin-hook 'dired--watch)
+        (add-hook 'kill-buffer-hook 'dired--stop-watching)
+        (dired--watch))
+    (remove-hook 'directories-changed-functions 'dired--directories-changed)
+    (remove-hook 'dired-after-readin-hook 'dired--watch)
+    (remove-hook 'kill-buffer-hook 'dired--stop-watching)
+    (watch-directories nil)))

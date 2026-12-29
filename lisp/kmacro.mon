@@ -1,0 +1,391 @@
+;;; kmacro.mon --- keyboard macros, after kmacro.el  -*- mode: monad -*-
+;;
+;; A macro is a string of key descriptions.  The host records and replays them
+;; (src/kmacro.c); the ring, the counter and the commands are here.
+
+(define last-kbd-macro nil
+  "Last kbd macro defined, as a string of key descriptions.")
+(define kmacro-ring nil
+  "The keyboard macro ring, a list of (KEYS COUNTER FORMAT).
+The head is the first macro after `last-kbd-macro'.")
+(define kmacro-ring-max 8
+  "Maximum number of keyboard macros to save in macro ring.")
+(define kmacro-counter 0 "Current keyboard macro counter.")
+(define kmacro-last-counter 0 "Last counter inserted by key macro.")
+(define kmacro-counter-format "%d" "Current keyboard macro counter format.")
+(define kmacro-initial-counter-value nil
+  "Initial counter value for the next keyboard macro to be defined.")
+(define kmacro--defining nil "Non-nil while a macro is being defined.")
+
+(defun kmacro--check ()
+  (when kmacro--defining (user-error "Not while defining a keyboard macro"))
+  (unless last-kbd-macro (user-error "No keyboard macro has been defined")))
+
+(defun kmacro-push-ring ()
+  "Push the last macro onto `kmacro-ring'."
+  (when last-kbd-macro
+    (setq kmacro-ring
+          (seq-take (cons (list last-kbd-macro kmacro-counter
+                                kmacro-counter-format)
+                          kmacro-ring)
+                    kmacro-ring-max))))
+
+(defun kmacro--restore (macro)
+  (setq last-kbd-macro (car macro))
+  (setq kmacro-counter (cadr macro))
+  (setq kmacro-counter-format (caddr macro)))
+
+(defun kmacro-start-macro (&optional arg)
+  "Record subsequent keyboard input, defining a keyboard macro.
+The commands are recorded even as they are executed.
+Use \\[kmacro-end-macro] to finish recording and make the macro available.
+Use \\[kmacro-end-and-call-macro] to execute the macro.
+
+With \\[universal-argument] prefix, append to last keyboard macro defined;
+otherwise a numeric prefix ARG is the initial value of the counter."
+  (interactive "P")
+  (when kmacro--defining (user-error "Already defining kbd macro"))
+  (let ((append (and arg (consp arg))))
+    (when (and append (null last-kbd-macro))
+      (user-error "No keyboard macro has been defined"))
+    (unless append (kmacro-push-ring))
+    (kmacro--start (if append last-kbd-macro nil))
+    (setq kmacro--defining t)
+    (unless append
+      (setq kmacro-counter (if arg (prefix-numeric-value arg)
+                             (or kmacro-initial-counter-value 0)))
+      (setq kmacro-initial-counter-value nil)
+      (setq kmacro-last-counter kmacro-counter)
+      (setq kmacro-counter-format "%d"))
+    (message (if append "Appending to kbd macro..." "Defining kbd macro..."))))
+
+(defun kmacro-end-macro (&optional arg)
+  "Finish defining a keyboard macro.
+The definition was started by \\[kmacro-start-macro].
+The macro is now available for use via \\[kmacro-call-macro].
+
+With numeric ARG, repeat macro now that many times,
+counting the definition just completed as the first repetition.
+An argument of zero means repeat until error."
+  (interactive "P")
+  (unless kmacro--defining (user-error "Not defining kbd macro"))
+  (let ((keys (kmacro--end)))
+    (setq kmacro--defining nil)
+    (if (equal keys "")
+        (progn
+          (when kmacro-ring
+            (kmacro--restore (car kmacro-ring))
+            (setq kmacro-ring (cdr kmacro-ring)))
+          (message "Ignore empty macro"))
+      (setq last-kbd-macro keys)
+      (message "Keyboard macro defined")
+      (when arg
+        (let ((count (prefix-numeric-value arg)))
+          (cond ((= count 0) (execute-kbd-macro keys 0))
+                ((> count 1) (execute-kbd-macro keys (- count 1)))))))))
+
+(defun kmacro-cancel-macro ()
+  "Forget the macro being defined."
+  (when kmacro--defining
+    (kmacro--cancel)
+    (setq kmacro--defining nil)
+    (when kmacro-ring
+      (kmacro--restore (car kmacro-ring))
+      (setq kmacro-ring (cdr kmacro-ring)))))
+
+(defun kmacro--call-again ()
+  (execute-kbd-macro last-kbd-macro 1)
+  (repeat-on-key "e" kmacro--call-again))
+
+(defun kmacro-call-macro (&optional arg no-repeat)
+  "Call the keyboard MACRO that you defined with \\[kmacro-start-macro].
+A prefix argument serves as a repeat count.  Zero means repeat until error.
+When you call the macro, you can call the macro again by repeating
+just the last key in the key sequence that you used to call this command."
+  (interactive "p")
+  (kmacro--check)
+  (execute-kbd-macro last-kbd-macro (or arg 1))
+  (unless no-repeat
+    (repeat-on-key "e" kmacro--call-again)
+    (unless (executing-kbd-macro-p)
+      (message "(Type e to repeat macro%s)"
+               (if (or (null arg) (= arg 1)) "" (format " %d times" arg))))))
+
+(defun kmacro-end-and-call-macro (&optional arg)
+  "Call last keyboard macro, ending it first if currently being defined.
+With numeric prefix ARG, repeat macro that many times.
+Zero argument means repeat until there is an error."
+  (interactive "P")
+  (when kmacro--defining (kmacro-end-macro nil))
+  (kmacro-call-macro (prefix-numeric-value arg)))
+
+(defun kmacro-call-ring-2nd (arg)
+  "Execute second keyboard macro in macro ring."
+  (interactive "p")
+  (if (null kmacro-ring)
+      (user-error "Only one keyboard macro defined")
+    (execute-kbd-macro (car (car kmacro-ring)) arg)))
+
+(defun kmacro-end-or-call-macro (&optional arg)
+  "End kbd macro if currently being defined; else call last kbd macro.
+With numeric prefix ARG, repeat macro that many times.
+With \\[universal-argument], call second macro in macro ring."
+  (interactive "P")
+  (cond (kmacro--defining (kmacro-end-macro arg))
+        ((and arg (consp arg)) (kmacro-call-ring-2nd 1))
+        (t (kmacro--check)
+           (execute-kbd-macro last-kbd-macro (prefix-numeric-value arg)))))
+
+(defun kmacro--show-counter ()
+  (unless (executing-kbd-macro-p)
+    (message "New macro counter value: %s"
+             (format kmacro-counter-format kmacro-counter))))
+
+(defun kmacro-add-counter (arg)
+  "Add the value of numeric prefix arg (prompt if missing) to `kmacro-counter'."
+  (interactive "p")
+  (setq kmacro-last-counter kmacro-counter)
+  (setq kmacro-counter (+ kmacro-counter arg))
+  (when (called-interactively-p) (kmacro--show-counter)))
+
+;;; Counter
+
+(defun kmacro-insert-counter (&optional arg)
+  "Insert current value of `kmacro-counter', then increment it by ARG.
+Interactively, ARG defaults to 1.  With \\[universal-argument], insert the
+previous value of `kmacro-counter', and do not modify the current value."
+  (interactive "P")
+  (if (and arg (consp arg))
+      (insert (format kmacro-counter-format kmacro-last-counter))
+    (insert (format kmacro-counter-format kmacro-counter))
+    (kmacro-add-counter (prefix-numeric-value arg))))
+
+(defun kmacro-start-macro-or-insert-counter (&optional arg)
+  "Record subsequent keyboard input, defining a keyboard macro.
+Sets the `kmacro-counter' to ARG (or 0 if no prefix arg) before defining the
+macro.
+
+When defining/executing macro, inserts macro counter and increments
+the counter with ARG or 1 if missing.  With \\[universal-argument],
+inserts previous value of the counter (but do not modify the counter)."
+  (interactive "P")
+  (if (or kmacro--defining (executing-kbd-macro-p))
+      (kmacro-insert-counter arg)
+    (kmacro-start-macro arg)))
+
+(defun kmacro-set-counter (arg)
+  "Set the value of `kmacro-counter' to ARG, or prompt for value if no argument.
+With \\[universal-argument] prefix, reset counter to its value prior to this
+iteration of the macro."
+  (interactive "P")
+  (let ((value (cond ((null arg) (read-number "Macro counter value: "))
+                     ((consp arg) kmacro-last-counter)
+                     (t (prefix-numeric-value arg)))))
+    (setq kmacro-last-counter kmacro-counter)
+    (setq kmacro-counter value)
+    (unless kmacro--defining (setq kmacro-initial-counter-value value))
+    (kmacro--show-counter)))
+
+(defun kmacro-set-format (format)
+  "Set the format of `kmacro-counter' to FORMAT.
+The default format is \"%d\", which means to insert the number in decimal
+without any padding."
+  (interactive "sMacro Counter Format: ")
+  (setq kmacro-counter-format (if (equal format "") "%d" format)))
+
+;;; Ring
+
+(defun kmacro--display (&optional descr)
+  (if (> (length last-kbd-macro) 60)
+      (message "%s: %s..." (or descr "Macro") (substring last-kbd-macro 0 60))
+    (message "%s: %s" (or descr "Macro") last-kbd-macro)))
+
+(defun kmacro-cycle-ring-next (&optional arg)
+  "Move to next keyboard macro in keyboard macro ring."
+  (interactive "p")
+  (kmacro--check)
+  (if (null kmacro-ring)
+      (message "Only one keyboard macro defined")
+    (let ((current (list last-kbd-macro kmacro-counter kmacro-counter-format))
+          (last-one (car (last kmacro-ring))))
+      (setq kmacro-ring (cons current (butlast kmacro-ring)))
+      (kmacro--restore last-one)
+      (kmacro--display))))
+
+(defun kmacro-cycle-ring-previous (&optional arg)
+  "Move to previous keyboard macro in keyboard macro ring."
+  (interactive "p")
+  (kmacro--check)
+  (if (null kmacro-ring)
+      (message "Only one keyboard macro defined")
+    (let ((current (list last-kbd-macro kmacro-counter kmacro-counter-format))
+          (first (car kmacro-ring)))
+      (setq kmacro-ring (append (cdr kmacro-ring) (list current)))
+      (kmacro--restore first)
+      (kmacro--display))))
+
+(defun kmacro-swap-ring ()
+  "Swap first two elements on keyboard macro ring."
+  (interactive)
+  (kmacro--check)
+  (if (null kmacro-ring)
+      (message "Only one keyboard macro defined")
+    (let ((current (list last-kbd-macro kmacro-counter kmacro-counter-format))
+          (first (car kmacro-ring)))
+      (setq kmacro-ring (cons current (cdr kmacro-ring)))
+      (kmacro--restore first)
+      (kmacro--display))))
+
+(defun kmacro-delete-ring-head (&optional arg)
+  "Delete current macro from keyboard macro ring."
+  (interactive "p")
+  (kmacro--check)
+  (if (null kmacro-ring)
+      (progn (setq last-kbd-macro nil) (message "No keyboard macros left"))
+    (kmacro--restore (car kmacro-ring))
+    (setq kmacro-ring (cdr kmacro-ring))
+    (kmacro--display)))
+
+(defun kmacro-view-macro (&optional arg)
+  "Display the last keyboard macro."
+  (interactive "p")
+  (kmacro--check)
+  (kmacro--display))
+
+(defun kmacro-edit-macro (&optional arg)
+  "Edit the last keyboard macro, as key descriptions in the minibuffer."
+  (interactive "P")
+  (kmacro--check)
+  (setq last-kbd-macro (read-string "Edit keyboard macro: " last-kbd-macro))
+  (kmacro--display))
+
+(defun kmacro-edit-lossage ()
+  "Edit most recent 300 keystrokes as a keyboard macro."
+  (interactive)
+  (kmacro-push-ring)
+  (setq last-kbd-macro
+        (read-string "Edit keyboard macro: "
+                     (mapconcat 'identity (recent-keys) " "))))
+
+(define kmacro--named nil "Alist of (NAME . KEYS) of the macros with a name.")
+
+(defun kmacro-name-last-macro (name)
+  "Assign a name to the last keyboard macro defined.
+The name becomes a command: \\[execute-extended-command] NAME runs it."
+  (interactive "sName for last kbd macro: ")
+  (kmacro--check)
+  (let ((keys last-kbd-macro) (symbol (intern name)))
+    (defalias symbol (lambda (&optional arg)
+                       (interactive "p")
+                       (execute-kbd-macro keys (or arg 1))))
+    (setq kmacro--named (cons (cons symbol keys) kmacro--named))
+    (message "%s is now a command" name)))
+
+(defun kmacro-bind-to-key (arg)
+  "When not defining or executing a macro, offer to bind last macro to a key.
+The key sequences \\`C-x C-k 0' through \\`C-x C-k 9' and \\`C-x C-k A'
+through \\`C-x C-k Z' are reserved for user bindings."
+  (interactive "p")
+  (kmacro--check)
+  (let* ((key (read-string "Bind last macro to key: "))
+         (sequence (if (string-match "^[0-9A-Z]$" key)
+                       (concat "C-x C-k " key)
+                     key))
+         (keys last-kbd-macro))
+    (when (> (length key) 0)
+      (global-set-key sequence (lambda () (interactive)
+                                 (execute-kbd-macro keys 1)))
+      (message "Keyboard macro bound to %s" sequence))))
+
+(defun apply-macro-to-region-lines (top bottom)
+  "Apply last keyboard macro to all lines in the region.
+For each line that begins in the region, move to the beginning of
+the line, and run the last keyboard macro."
+  (interactive "r")
+  (kmacro--check)
+  (let ((end (copy-marker bottom)) (next (copy-marker top)) (keys last-kbd-macro))
+    (goto-char top)
+    (unless (bolp) (forward-line 1) (set-marker next (point)))
+    (while (< (marker-position next) (marker-position end))
+      (goto-char (marker-position next))
+      (forward-line 1)
+      (let ((following (point)))
+        (goto-char (marker-position next))
+        (set-marker next (if (= following (point))
+                             (marker-position end) following)))
+      (execute-kbd-macro keys 1))
+    (set-marker end nil)
+    (set-marker next nil)))
+
+(define start-kbd-macro kmacro-start-macro)
+(define end-kbd-macro kmacro-end-macro)
+(define call-last-kbd-macro kmacro-call-macro)
+
+(define kmacro-end-or-call-macro-repeat kmacro-end-or-call-macro)
+(define kmacro-call-ring-2nd-repeat kmacro-call-ring-2nd)
+(define kmacro-view-macro-repeat kmacro-view-macro)
+(define kmacro-edit-macro-repeat kmacro-edit-macro)
+
+(defun kmacro-redisplay ()
+  "Force redisplay during kbd macro execution."
+  (interactive)
+  nil)
+
+(defun kmacro--quit-if (relation arg)
+  (when (funcall relation kmacro-counter (or arg 0))
+    (keyboard-quit)))
+
+(defun kmacro-quit-counter-equal (&optional arg)
+  "Quit the keyboard macro if the counter is equal to ARG (default 0)."
+  (interactive "P")
+  (kmacro--quit-if (lambda (a b) (= a b)) (and arg (prefix-numeric-value arg))))
+
+(defun kmacro-quit-counter-less (&optional arg)
+  "Quit the keyboard macro if the counter is less than ARG (default 0)."
+  (interactive "P")
+  (kmacro--quit-if (lambda (a b) (< a b)) (and arg (prefix-numeric-value arg))))
+
+(defun kmacro-quit-counter-greater (&optional arg)
+  "Quit the keyboard macro if the counter is greater than ARG (default 0)."
+  (interactive "P")
+  (kmacro--quit-if (lambda (a b) (> a b)) (and arg (prefix-numeric-value arg))))
+
+(defun kmacro-reg-save-counter (register)
+  "Save the value of `kmacro-counter' to REGISTER."
+  (interactive "cSave counter to register: ")
+  (funcall 'set-register register kmacro-counter))
+
+(defun kmacro-reg-load-counter (register)
+  "Set `kmacro-counter' to the value of REGISTER."
+  (interactive "cLoad counter from register: ")
+  (let ((value (funcall 'get-register register)))
+    (unless (numberp value) (user-error "Register doesn't hold a number"))
+    (setq kmacro-counter value)
+    (kmacro--show-counter)))
+
+(defun edit-kbd-macro (keys)
+  "Edit the keyboard macro that KEYS run; RET edits the last one."
+  (interactive (list (read-key-sequence
+                      "Keyboard macro to edit (C-x e, M-x, C-h l, or keys): ")))
+  (cond ((member keys '("C-x e" "RET" "<f4>")) (kmacro-edit-macro))
+        ((equal keys "C-h l") (kmacro-edit-lossage))
+        (t (user-error "Key sequence %s is not a keyboard macro" keys))))
+
+(defun kmacro--query ()
+  (let ((answer nil))
+    (while (null answer)
+      (setq answer (kmacro--read-key
+                    "Proceed with macro? (y, n, RET, q) "))
+      (cond ((member answer '("y" "SPC" "Y")) (message ""))
+            ((member answer '("n" "DEL" "N")) (kmacro--skip))
+            ((member answer '("q" "RET" "C-g")) (keyboard-quit))
+            (t (setq answer nil))))))
+
+(defun kbd-macro-query (&optional flag)
+  "Query user during kbd macro execution.
+While the macro runs, ask whether to go on (y), skip the rest of this
+repetition (n) or stop the macro altogether (q)."
+  (interactive "P")
+  (cond ((executing-kbd-macro-p) (kmacro--query))
+        (kmacro--defining (message "Will query here when the macro runs"))
+        (t (user-error "Not defining or executing kbd macro"))))

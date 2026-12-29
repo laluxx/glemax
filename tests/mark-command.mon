@@ -7,6 +7,7 @@
 (set-mark-command f)
 (goto-char 6)
 (set-mark-command 4)
-(unless (and (= (point) 2) (= (mark) 6))
+;; As Emacs: the ring is empty, so the mark stays where it was popped to.
+(unless (and (= (point) 2) (= (mark) 2))
   (error "C-u C-SPC did not pop the local mark"))
 (display "ok: C-u C-SPC pops the local mark\n")

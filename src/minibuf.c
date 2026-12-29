@@ -1,4 +1,8 @@
+#include "event_loop.h"
+#include "hooks.h"
+#include "visit.h"
 #include "minibuf.h"
+#include "kmacro.h"
 #include "vertico.h"
 #include "buffer.h"
 #include "buffer_edit.h"
@@ -7,7 +11,7 @@
 #include "faces.h"
 #include "frame.h"
 #include "glemax.h"
-#include "keychords.h"
+#include "function_keys.h"
 #include "lisp.h"
 #include "lisp_internal.h"
 #include "monad_image.h"
@@ -356,6 +360,12 @@ static Lisp lisp_file_name_completion(Lisp string, Lisp predicate,
   return result ? result : lisp_own(LISP_NIL);
 }
 
+/* C-g in the minibuffer ends the command that is reading. */
+static void quit_unless(const char *input) {
+  if (!input && (!batch_mode || kmacro_executing()))
+    lisp_throw("quit", LISP_NIL);
+}
+
 static Lisp lisp_read_file_name(Lisp prompt, Lisp directory) {
   if (!lisp_is_string(prompt))
     lisp_wrong_type_arg("read-file-name", 1, prompt);
@@ -406,6 +416,7 @@ static Lisp lisp_read_file_name(Lisp prompt, Lisp directory) {
   free(prompt_text);
   free(directory_text);
   lisp_drop(&completion);
+  quit_unless(input);
   Lisp result = lisp_from_locale_string(input ? input : "");
   free(input);
   return result;
@@ -479,7 +490,7 @@ static HistoryState *get_or_create_history_state(Lisp history_var) {
   }
 
   // Create new state
-  state = malloc(sizeof(HistoryState));
+  state = calloc(1, sizeof(HistoryState));
   state->history_var = history_var;
   state->current_position = -1;
   state->original_input = NULL;
@@ -868,7 +879,7 @@ void activate_minibuffer() {
 void deactivate_minibuffer() {
   if (!selected_frame->wm.minibuffer_active)
     return;
-  run_scheme_hook("minibuffer-exit-hook");
+  run_hook("minibuffer-exit-hook");
   selected_frame->wm.minibuffer_active = false;
   vertico_reset();
 
@@ -906,6 +917,7 @@ void deactivate_minibuffer() {
 }
 
 void keyboard_quit() {
+  kmacro_abort();
   deactivate_mark();
   Window *selected = selected_frame->wm.selected;
   if (selected == selected_frame->wm.minibuffer_window ||
@@ -1718,72 +1730,6 @@ static void format_file_size(char *out, size_t capacity, off_t bytes) {
              suffixes[unit]);
 }
 
-/* Recent times are relative, as Marginalia shows them. */
-static void format_file_time(char *out, size_t capacity, time_t time_value) {
-  time_t now = time(NULL);
-  double age = difftime(now, time_value);
-  if (age >= 0 && age < 2 * 24 * 60 * 60) {
-    static const struct {
-      int seconds;
-      const char *name;
-    } units[] = {{86400, "day"}, {3600, "hour"}, {60, "min"}, {1, "sec"}};
-    for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
-      int count = (int)age / units[i].seconds;
-      if (count || units[i].seconds == 1) {
-        snprintf(out, capacity, "%d %s%s ago", count, units[i].name,
-                 count == 1 ? "" : "s");
-        return;
-      }
-    }
-  }
-  struct tm then, today;
-  localtime_r(&time_value, &then);
-  localtime_r(&now, &today);
-  strftime(out, capacity,
-           then.tm_year == today.tm_year ? "%b %d %H:%M" : "%Y %b %d", &then);
-}
-
-static void file_mode_string(char out[11], mode_t mode) {
-  out[0] = S_ISDIR(mode) ? 'd' : S_ISLNK(mode) ? 'l' : '-';
-  for (int bit = 0; bit < 9; bit++)
-    out[bit + 1] = mode & (0400u >> bit) ? "rwx"[bit % 3] : '-';
-  out[10] = '\0';
-}
-
-/* Permissions, size and modification time. */
-static char *file_completion_description(const char *name,
-                                         VariableCompletionStyle *style) {
-  char *input = get_minibuffer_contents();
-  char *full = completion_full_input(input ? input : "", strdup(name));
-  char *path = full ? expand_tilde(full) : NULL;
-  struct stat status;
-  char *description = NULL;
-  if (path && lstat(path, &status) == 0) {
-    char mode[11], size[16], date[32];
-    file_mode_string(mode, status.st_mode);
-    format_file_size(size, sizeof(size), status.st_size);
-    format_file_time(date, sizeof(date), status.st_mtime);
-    if (asprintf(&description, "%s  %7s  %12s", mode, size, date) < 0)
-      description = NULL;
-    style->type_face = completion_face_id_or("marginalia-file-priv-read",
-                                             FACE_FONT_LOCK_TYPE);
-    style->type_chars = 10;
-    style->value_face =
-        completion_face_id_or("marginalia-size", FACE_FONT_LOCK_NUMBER);
-    style->value_start = 12;
-    style->value_chars = 7;
-    style->documentation_face =
-        completion_face_id_or("marginalia-date", FACE_FONT_LOCK_KEYWORD);
-    style->documentation_start = 21;
-    style->documentation_chars =
-        description ? strlen(description) - 21 : 0;
-  }
-  free(path);
-  free(full);
-  free(input);
-  return description;
-}
-
 /* Modification status, major mode and visited file. */
 static char *buffer_completion_description(const char *name,
                                            VariableCompletionStyle *style) {
@@ -1830,7 +1776,7 @@ static const char *command_key(const char *name) {
     for (size_t i = 0; maps[m] && i < maps[m]->count; i++) {
       const KeyChordBinding *binding = &maps[m]->bindings[i];
       if (binding->command_name && strcmp(binding->command_name, name) == 0)
-        return binding->notation;
+        return function_keys_decode(binding->notation);
     }
   return NULL;
 }
@@ -2648,6 +2594,9 @@ static void minibuffer_exit_input(void) {
     minibuffer_submit(get_minibuffer_contents());
 }
 
+/* In batch mode, only a keyboard macro can type into the minibuffer. */
+static bool no_keys(void) { return batch_mode && !kmacro_executing(); }
+
 static char *batch_read_from_stdin(const char *prompt,
                                    const char *initial_contents, Lisp hist);
 
@@ -2672,7 +2621,7 @@ char *read_from_minibuffer_with_completion_display(
 
   // Read from minibuffer with history
   char *result =
-      batch_mode
+      no_keys()
           ? batch_read_from_stdin(prompt, initial_contents, hist)
           : read_from_minibuffer_internal(prompt, initial_contents, hist);
 
@@ -2688,11 +2637,12 @@ char *read_from_minibuffer_with_completion_display(
 // Recursive edit - runs event loop until minibuffer exits
 void recursive_edit(void) {
   minibuffer_exit_requested = false; // reset at entry, not just exit
-  // M-x is a nested event loop.  Use the same all-frames tick as the outer
-  // loop so the active frame and every other native frame keep rendering.
   while (!minibuffer_exit_requested && !should_quit && live_frame_count() > 0) {
-    obs_poll_events();
-    if (!glemax_render_frames_once())
+    if (kmacro_feed())
+      continue;
+    if (batch_mode)
+      break;
+    if (!event_loop_step())
       break;
   }
   minibuffer_exit_requested = false;
@@ -2731,12 +2681,6 @@ static char *batch_read_from_stdin(const char *prompt,
   ssize_t n = getline(&line, &cap, stdin);
   if (n < 0) {
     free(line);
-    /* Batch startup may load command definitions whose compatibility
-     * bodies probe a minibuffer while the image is being assembled.  An
-     * exhausted batch stdin is an empty response, not a fatal image-load
-     * error; interactive sessions still receive the normal EOF throw. */
-    if (batch_mode)
-      return strdup(initial_contents ? initial_contents : "");
     lisp_error(lisp_from_utf8_symbol("end-of-file"), "read-from-minibuffer",
                "Error reading from stdin", LISP_NIL, LISP_NIL);
   }
@@ -2752,11 +2696,8 @@ static char *batch_read_from_stdin(const char *prompt,
 
 char *read_from_minibuffer_internal(const char *prompt,
                                     const char *initial_contents, Lisp hist) {
-  if (batch_mode)
-    /* Batch image loading must never enter an interactive read.  Keep
-     * command definitions loadable and deterministic; explicit scripts
-     * can still provide input through their own argv/file primitives. */
-    return strdup(initial_contents ? initial_contents : "");
+  if (no_keys())
+    return batch_read_from_stdin(prompt, initial_contents, hist);
 
   Lisp history_symbol;
   bool record_history = true;
@@ -2811,7 +2752,7 @@ char *read_from_minibuffer_internal(const char *prompt,
   mb->pt = pos;
   selected_frame->wm.minibuffer_window->point = mb->pt;
 
-  run_scheme_hook("minibuffer-setup-hook");
+  run_hook("minibuffer-setup-hook");
   recursive_edit();
 
   deactivate_minibuffer();
@@ -2844,7 +2785,7 @@ void execute_extended_command() {
   /* There is no interactive minibuffer in --batch.  Keep the native M-x
    * binding deterministic and non-blocking; callers that need completion
    * use the image-backed command index directly. */
-  if (batch_mode) {
+  if (no_keys()) {
     message("M-x is unavailable in batch mode");
     return;
   }
@@ -2948,11 +2889,17 @@ void execute_extended_command() {
   free(input);
 }
 
+bool minibuffer_reads_expression(const Buffer *buffer) {
+  return completion_display == MINIBUFFER_COMPLETION_EXPRESSION_MARGINALIA &&
+         selected_frame && selected_frame->wm.minibuffer_active &&
+         buffer == selected_frame->wm.minibuffer_window->buffer;
+}
+
 void eval_expression() {
   // Use 'read-expression-history for eval
   Lisp hist = lisp_from_locale_symbol("read-expression-history");
   char *input;
-  if (batch_mode) {
+  if (no_keys()) {
     input = batch_read_from_stdin("Eval: ", NULL, hist);
   } else {
     bool found_functions = false, found_variables = false;
@@ -3242,7 +3189,12 @@ static Buffer *find_file(const char *filename) {
       }
       buf->modified = false;
       free(contents);
-      message("Read %zu characters from %s", file_len, absolute_path);
+      visit_note_file_time(buf);
+      buf->read_only = access(absolute_path, W_OK) != 0;
+      if (buf->read_only)
+        message("Note: file is write protected");
+      else
+        message("Read %zu characters from %s", file_len, absolute_path);
     } else {
       message("Error reading file: %s", absolute_path);
     }
@@ -3258,7 +3210,7 @@ static Buffer *find_file(const char *filename) {
   // Run find-file-hook
   {
     TRACE_SCOPE(TRACE_FILE_FIND_HOOK);
-    run_scheme_hook("find-file-hook");
+    run_hook("find-file-hook");
   }
 
   return buf;
@@ -3329,12 +3281,22 @@ static void log_to_messages(const char *text, Lisp message_prop,
     }
   }
   buf->modified = true;
+  /* Keep `message-log-max' lines, dropping several at a time. */
+  int most = lisp_get_int("message-log-max", 1000);
+  size_t lines = buffer_line_count(buf);
+  if (most > 0 && lines > (size_t)most + (size_t)most / 10) {
+    size_t end = 0;
+    for (size_t extra = lines - (size_t)most; extra > 0; extra--)
+      end = next_line_at_char(buf, end);
+    buffer_edit_delete(buf, 0, end, 0);
+  }
 }
 
 static size_t latest_messages_start;
 static size_t latest_messages_chars;
 static size_t latest_echo_start;
 static size_t latest_echo_chars;
+static bool echo_only; /* Don't log the message */
 
 void message_apply_text_property_range(size_t start, size_t end, Lisp prop,
                                        Lisp value) {
@@ -3442,8 +3404,28 @@ static bool show_message_text(const char *formatted, Lisp message_prop,
     selected_frame->wm.minibuffer_window->point = 0;
   }
 
-  log_to_messages(formatted, message_prop, message_value);
+  if (!echo_only)
+    log_to_messages(formatted, message_prop, message_value);
   return true;
+}
+
+void echo_message(const char *text) {
+  if (batch_mode)
+    return;
+  echo_only = true;
+  show_message_text(text, LISP_UNDEFINED, LISP_UNDEFINED);
+  echo_only = false;
+}
+
+void echo_message_face(size_t start, size_t end, const char *face) {
+  if (batch_mode || end > latest_echo_chars || !selected_frame)
+    return;
+  Lisp property = lisp_symbol("face"), value = lisp_symbol(face);
+  put_text_property(selected_frame->wm.minibuffer_window->buffer,
+                    latest_echo_start + start, latest_echo_start + end,
+                    property, value);
+  lisp_drop(&value);
+  lisp_drop(&property);
 }
 
 void message_with_text_property(const char *text, Lisp prop, Lisp value) {
@@ -3982,6 +3964,7 @@ static Lisp lisp_read_from_minibuffer(Lisp prompt, Lisp initial, Lisp hist) {
   if (initial_str)
     free(initial_str);
 
+  quit_unless(result);
   Lisp result_lisp = lisp_from_locale_string(result);
   free(result);
 
@@ -4011,6 +3994,7 @@ static Lisp lisp_read_from_minibuffer_with_completion(Lisp prompt, Lisp initial,
   if (initial_str)
     free(initial_str);
 
+  quit_unless(result);
   Lisp result_lisp = lisp_from_locale_string(result ? result : "");
   free(result);
   return result_lisp;
@@ -4034,6 +4018,7 @@ static Lisp lisp_read_from_minibuffer_with_library_completion(
       MINIBUFFER_COMPLETION_LIBRARY_MARGINALIA);
   free(prompt_str);
   free(initial_str);
+  quit_unless(result);
   Lisp result_lisp = lisp_from_locale_string(result ? result : "");
   free(result);
   return result_lisp;
@@ -4147,7 +4132,8 @@ static Lisp lisp_display_buffer_other_frame(Lisp buffer_or_name) {
 
 static Lisp lisp_keyboard_quit(void) {
   keyboard_quit();
-  return LISP_UNSPECIFIED;
+  lisp_throw("quit", LISP_NIL);
+  return LISP_NIL;
 }
 
 static Lisp lisp_clear_minibuffer_message(void) {
@@ -4300,6 +4286,40 @@ minibuffer_annotation_display(Lisp style_value) {
   return completion_display;
 }
 
+/* What kind of thing is being completed, as a symbol, or nil. */
+static Lisp lisp_minibuffer_completion_category(void) {
+  static const struct {
+    MinibufferCompletionDisplay display;
+    const char *name;
+  } categories[] = {
+      {MINIBUFFER_COMPLETION_VARIABLE_MARGINALIA, "variable"},
+      {MINIBUFFER_COMPLETION_FUNCTION_MARGINALIA, "function"},
+      {MINIBUFFER_COMPLETION_LIBRARY_MARGINALIA, "library"},
+      {MINIBUFFER_COMPLETION_THEME_MARGINALIA, "theme"},
+      {MINIBUFFER_COMPLETION_COMMAND_MARGINALIA, "command"},
+      {MINIBUFFER_COMPLETION_FILE_MARGINALIA, "file"},
+      {MINIBUFFER_COMPLETION_BUFFER_MARGINALIA, "buffer"},
+      {MINIBUFFER_COMPLETION_FACE_PREVIEW, "face"},
+  };
+  for (size_t i = 0; i < sizeof(categories) / sizeof(*categories); i++)
+    if (categories[i].display == completion_display)
+      return lisp_from_locale_symbol(categories[i].name);
+  return lisp_own(LISP_NIL);
+}
+
+/* The file that CANDIDATE stands for, given the directory of the input. */
+static Lisp lisp_minibuffer_completion_file(Lisp candidate) {
+  if (!lisp_is_string(candidate))
+    lisp_wrong_type_arg("minibuffer-completion-file", 1, candidate);
+  char *input = get_minibuffer_contents();
+  char *full =
+      completion_full_input(input ? input : "", lisp_to_locale_string(candidate));
+  Lisp result = lisp_from_locale_string(full ? full : "");
+  free(full);
+  free(input);
+  return result;
+}
+
 static Lisp lisp_minibuffer_completion_annotation(Lisp candidate_value,
                                                   Lisp style_value) {
   struct timespec profile_start = {0};
@@ -4372,13 +4392,10 @@ static Lisp lisp_minibuffer_completion_annotation(Lisp candidate_value,
     path_face = variable_style.path_face;
   }
   if (display == MINIBUFFER_COMPLETION_COMMAND_MARGINALIA ||
-      display == MINIBUFFER_COMPLETION_FILE_MARGINALIA ||
       display == MINIBUFFER_COMPLETION_BUFFER_MARGINALIA) {
     description =
         display == MINIBUFFER_COMPLETION_COMMAND_MARGINALIA
             ? command_completion_description(candidate, &variable_style)
-        : display == MINIBUFFER_COMPLETION_FILE_MARGINALIA
-            ? file_completion_description(candidate, &variable_style)
             : buffer_completion_description(candidate, &variable_style);
     type_face = variable_style.type_face;
     value_face = variable_style.value_face;
@@ -4529,7 +4546,7 @@ void init_minibuf_bindings(void) {
   lisp_register_native_command("execute-extended-command",
                                execute_extended_command);
   lisp_register_native_command("eval-expression", eval_expression);
-  finish_command("find-file", "f", lisp_find_file_doc);
+  finish_command("find-file", "fFind file: ", lisp_find_file_doc);
   lisp_c_define_gsubr("switch-to-buffer-other-frame", 1, 0, 0,
                       lisp_switch_to_buffer_other_frame);
   lisp_c_define_gsubr("find-file-other-frame", 1, 0, 0,
@@ -4548,6 +4565,7 @@ void init_minibuf_bindings(void) {
   finish_command("display-buffer-other-frame", "B",
                  "Display BUFFER in a new frame without selecting it.");
   lisp_c_define_gsubr("keyboard-quit", 0, 0, 0, lisp_keyboard_quit);
+  finish_command("keyboard-quit", "", "Signal a `quit' condition.");
   lisp_c_define_gsubr("clear-minibuffer-message", 0, 0, 0,
                       lisp_clear_minibuffer_message);
   lisp_c_define_gsubr("minibuffer-complete-and-exit", 0, 0, 0,
@@ -4589,6 +4607,10 @@ void init_minibuf_bindings(void) {
                       lisp_minibuffer_completion_total);
   lisp_c_define_gsubr("minibuffer-completion-goto", 1, 0, 0,
                       lisp_minibuffer_completion_goto);
+  lisp_c_define_gsubr("minibuffer-completion-category", 0, 0, 0,
+                      lisp_minibuffer_completion_category);
+  lisp_c_define_gsubr("minibuffer-completion-file", 1, 0, 0,
+                      lisp_minibuffer_completion_file);
   lisp_c_define_gsubr("minibuffer-completion-annotation", 1, 1, 0,
                       lisp_minibuffer_completion_annotation);
   lisp_c_define_gsubr("previous-history-element", 0, 1, 0,

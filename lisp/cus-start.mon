@@ -1,0 +1,174 @@
+;;; cus-start.mon --- Variables that the editor itself obeys -*- mode: monad -*-
+
+;; After cus-start.el.  Every one of these has an effect.  Where the default is
+;; not the one of Emacs, its documentation says so.
+
+;;; Buffers
+
+(defvar buffer-read-only nil "Non-nil if this buffer is read-only.")
+(defvar inhibit-read-only nil
+  "Non-nil means disregard read-only status of buffers.
+Text with a `read-only' property stays read-only.")
+(defvar buffer-file-name nil
+  "Name of file visited in current buffer, or nil if not visiting a file.")
+(defvar mark-active nil "Non-nil means the mark and region are currently active.")
+
+(defvar kill-buffer-query-functions nil
+  "List of functions called with no args to query before killing a buffer.
+The buffer being killed will be current while the functions are running.
+If any of them returns nil, the buffer is not killed.")
+(defvar kill-buffer-hook nil
+  "Hook run when a buffer is killed, with that buffer current.")
+
+;;; Major modes
+
+(defvar change-major-mode-hook nil
+  "Normal hook run before changing the major mode of a buffer.")
+(defvar after-change-major-mode-hook nil
+  "Normal hook run at the very end of major mode functions.")
+
+;;; Changes
+
+(defvar before-change-functions nil
+  "List of functions to call before each text change.
+Two arguments are passed to each function: the positions of
+the beginning and end of the old text to be changed.")
+(defvar after-change-functions nil
+  "List of functions to call after each text change.
+Three arguments are passed to each function: the positions of
+the beginning and end of the range of changed text,
+and the length in chars of the pre-change text replaced by that range.")
+
+;;; Files
+
+(defvar before-save-hook nil
+  "Normal hook that is run before a buffer is saved to its file.")
+(defvar after-save-hook nil
+  "Normal hook that is run after a buffer is saved to its file.")
+(defvar before-revert-hook nil "Normal hook for `revert-buffer' to run before reverting.")
+(defvar after-revert-hook nil "Normal hook for `revert-buffer' to run after reverting.")
+
+(defcustom require-final-newline nil
+  "Whether to add a newline automatically at the end of the file.
+Non-nil means do so when the file is about to be saved.  Modes for text and
+programs set this from `mode-require-final-newline'.")
+(make-variable-buffer-local 'require-final-newline)
+(defcustom mode-require-final-newline t
+  "Whether to add a newline at end of file, in certain major modes.")
+
+(defcustom create-missing-directories nil
+  "Whether saving a file creates the directories it is to be in.
+Otherwise saving a file in a directory that does not exist fails.")
+
+(defcustom make-backup-files nil
+  "Non-nil means make a backup of a file the first time it is saved.
+The backup of FILE is FILE~.  The default is t in Emacs.")
+
+;;; Starting and ending
+
+(defvar after-init-hook nil "Normal hook run after initializing.")
+(defvar emacs-startup-hook nil "Normal hook run after loading init files.")
+(defvar window-setup-hook nil "Normal hook run after the first frame is there.")
+(defvar kill-emacs-hook nil "Hook run when `kill-emacs' is called.")
+(defvar kill-glemax-hook nil "The same as `kill-emacs-hook', by an older name.")
+(defvar kill-emacs-query-functions nil
+  "Functions to call with no arguments to query about killing Emacs.
+If any of these functions returns nil, killing Emacs is canceled.")
+(defcustom confirm-kill-emacs nil
+  "How to ask for confirmation when leaving Emacs.
+If nil, the default, don't ask at all.  If the value is non-nil, it should
+be a predicate function; for example `yes-or-no-p'.")
+
+;;; Questions and messages
+
+(defcustom use-short-answers nil
+  "Non-nil means `yes-or-no-p' uses shorter answers \"y\" or \"n\".")
+(defcustom message-log-max 1000
+  "Maximum number of lines to keep in the message log buffer.
+If nil, disable message logging.  If t, don't truncate the buffer.")
+(defcustom ring-bell-function nil
+  "Non-nil means call this function to ring the bell.
+The function should accept no arguments.  Nothing rings by itself.")
+
+;;; Editing
+
+;; `kill-whole-line' is an option too in Emacs.  Functions and variables share
+;; one name here, and the command is of more use.
+(defcustom indent-tabs-mode nil
+  "Indentation can insert tabs if this is non-nil.  The default is t in Emacs.")
+(make-variable-buffer-local 'indent-tabs-mode)
+(defcustom select-enable-clipboard t
+  "Non-nil means cutting and pasting uses the clipboard.")
+
+;;; Scrolling
+
+(defcustom scroll-margin 0
+  "Number of lines of margin at the top and bottom of a window.
+Trigger automatic scrolling whenever point gets within this many lines
+of the top or bottom of the window.  It is at most a quarter of the window.")
+(defcustom scroll-conservatively 0
+  "Scroll up to this many lines, to bring point back on screen.
+If point moves off-screen, redisplay will scroll by up to
+`scroll-conservatively' lines in order to bring point just barely
+onto the screen again.  If that cannot be done, then redisplay
+recenters point as usual.
+
+If the value is greater than 100, redisplay will never recenter point,
+but will always scroll just enough text to bring point into view, even
+if you move far away.")
+(defcustom scroll-step 0
+  "The number of lines to try scrolling a window by when point moves out.
+If that fails to bring point back on frame, point is centered instead.")
+
+;;; Display
+
+(defcustom cursor-type t
+  "Cursor to use when this buffer is in the selected window.
+Values are interpreted as follows:
+
+  t               use a filled box cursor
+  nil             don't display a cursor
+  box             display a filled box cursor
+  hollow          display a hollow box cursor
+  bar             display a vertical bar cursor with default width
+  (bar . WIDTH)   display a vertical bar cursor with width WIDTH
+  hbar            display a horizontal bar cursor with default height
+  (hbar . HEIGHT) display a horizontal bar cursor with height HEIGHT")
+(make-variable-buffer-local 'cursor-type)
+(defcustom show-trailing-whitespace nil
+  "Non-nil means highlight trailing whitespace.
+This is done in the face `trailing-whitespace'.")
+(make-variable-buffer-local 'show-trailing-whitespace)
+(defcustom frame-title-format "%b - Glemax"
+  "Template for displaying the title bar of visible frames.
+This has the same structure as `mode-line-format'.")
+
+(defface 'trailing-whitespace '((t (:background "red1")))
+  "Basic face for highlighting trailing whitespace.")
+
+;;; This editor
+
+(defvar emacs-major-version 32 "Major version number of the Emacs this is modelled on.")
+(defvar emacs-minor-version 0 "Minor version number of the Emacs this is modelled on.")
+(defvar emacs-version "32.0.50" "Version numbers of the Emacs this is modelled on.")
+(defvar system-type 'gnu/linux "The kind of operating system this runs on.")
+(defvar window-system 'glfw "Name of window system the selected frame uses.")
+
+;;; Line numbers
+
+(defcustom display-line-numbers nil
+  "Non-nil means display line numbers.
+If the value is t, display the absolute number of each line of a buffer
+shown in a window.  If the value is `relative', display for each line its
+distance from the line point is on.")
+(make-variable-buffer-local 'display-line-numbers)
+(defcustom display-line-numbers-type t
+  "The default type of line numbers to use in `display-line-numbers-mode'.")
+(defcustom display-line-numbers-width nil
+  "Minimum width of space reserved for line number display.")
+(defface 'line-number '((t (:inherit shadow)))
+  "Face for displaying line numbers.")
+(defface 'line-number-current-line '((t (:inherit line-number)))
+  "Face for displaying the current line number.")
+(defcustom transient-mark-mode nil
+  "Non-nil if Transient Mark mode is enabled: the region is active only at times.")

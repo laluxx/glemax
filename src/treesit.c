@@ -155,9 +155,11 @@ const TSLanguage *treesit_load_language(const char *lang_name) {
     if (strcmp(c->name, lang_name) == 0)
       return c->language;
 
-  char path[512];
-  snprintf(path, sizeof path, "./etc/tree-sitter/%s.so", lang_name);
-  void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  char name[512];
+  snprintf(name, sizeof name, "./etc/tree-sitter/%s.so", lang_name);
+  char *path = project_source_path(name);
+  void *handle = path ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;
+  free(path);
   if (!handle) {
     fprintf(stderr, "treesit: dlopen '%s': %s\n", lang_name, dlerror());
     return NULL;
@@ -918,6 +920,10 @@ void treesit_apply_highlights_range(Buffer *buf, uint32_t start_byte,
   // Convert range bounds to char positions
   size_t start_char = treesit_byte_to_char(buf, start_byte);
   size_t end_char = treesit_byte_to_char(buf, end_byte);
+  if (buf->unfontified) {
+    textprop_replace_range(buf, start_char, end_char, NULL, 0);
+    return;
+  }
 
   // Collect raw byte spans from tree-sitter
   size_t raw_cap = 256, raw_count = 0;
@@ -1423,6 +1429,17 @@ static Lisp lisp_treesit_apply_highlights(void) {
   return LISP_T;
 }
 
+/* (font-lock--set ON) */
+static Lisp set_fontified(Lisp on) {
+  current_buffer->unfontified = lisp_nil_p(on);
+  treesit_apply_highlights(current_buffer);
+  return lisp_own(on);
+}
+
+static Lisp is_fontified(void) {
+  return current_buffer->unfontified ? LISP_NIL : LISP_T;
+}
+
 static Lisp lisp_treesit_set_rainbow_delimiters(Lisp enabled) {
   if (!current_buffer)
     return LISP_NIL;
@@ -1564,6 +1581,8 @@ static Lisp lisp_treesit_comment_matches(Lisp pattern) {
 }
 
 void init_treesit_bindings(void) {
+  lisp_c_define_gsubr("font-lock--set", 1, 0, 0, set_fontified);
+  lisp_c_define_gsubr("font-lock--on-p", 0, 0, 0, is_fontified);
   lisp_c_define_gsubr("treesit-available?", 0, 0, 0, lisp_treesit_available_p);
   lisp_c_define_gsubr("treesit-language-available?", 1, 0, 0,
                       lisp_treesit_language_available_p);

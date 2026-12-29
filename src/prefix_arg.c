@@ -81,6 +81,8 @@ void prefix_arg_variable_changed(Lisp symbol, Lisp value) {
 }
 
 PrefixArg prefix_arg(void) { return current; }
+PrefixArg prefix_arg_prepared(void) { return next; }
+void prefix_arg_prepare(PrefixArg argument) { assign(&next, argument); }
 void prefix_arg_set(PrefixArg argument) { assign(&current, argument); }
 int get_prefix_arg(void) { return current.kind ? current.value : 1; }
 void clear_prefix_arg(void) { assign(&current, (PrefixArg){0}); }

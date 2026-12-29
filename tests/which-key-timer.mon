@@ -1,7 +1,9 @@
 (primitive-load "init.mon")
 (set-buffer (get-buffer "*scratch*"))
+;; Typing a key counts as activity, so make the time to be idle for short.
+(setq which-key-idle-delay 0.0)
 (which-key-mode 1)
-(define which-key-test-timer which-key--timer-handle)
+(define which-key-test-timer which-key--timer)
 (unless which-key-test-timer
   (error "which-key did not create its idle timer"))
 
@@ -9,18 +11,19 @@
 (unless (keychord-current-prefix-bindings)
   (error "C-x did not leave a pending key prefix"))
 
-(setq timer-last-activity (- (timer-current-time) 2))
 (timer-set-next-run! which-key-test-timer 0)
 (timer-event-handler)
 
-(unless which-key--buffer
+(define which-key-test-popup-buffer (get-buffer " *which-key*"))
+(unless which-key-test-popup-buffer
   (error "which-key timer did not render the pending prefix"))
-(set-buffer which-key--buffer)
+(set-buffer which-key-test-popup-buffer)
 (define which-key-test-popup (buffer-substring 0 (buffer-size)))
-(unless (string-contains which-key-test-popup "C-x")
-  (error "which-key popup omitted its active prefix"))
-(unless (and which-key--window
-             (eq? (window-buffer which-key--window) which-key--buffer))
+(unless (string-contains which-key-test-popup "TAB : indent-rigidly")
+  (error "which-key popup omitted the bindings of its prefix"))
+(unless (and (which-key--popup-window)
+             (eq? (window-buffer (which-key--popup-window))
+                  which-key-test-popup-buffer))
   (error "which-key timer did not display its popup window"))
 
 (define which-key-test-recursive-count 0)
@@ -43,7 +46,7 @@
 (which-key-mode -1)
 (when (timer-active? which-key-test-timer)
   (error "disabling which-key left its repeating timer active"))
-(when (get-buffer-window which-key--buffer)
+(when (get-buffer-window which-key-test-popup-buffer)
   (error "disabling which-key left the popup window visible"))
 (unless (eq? (current-buffer) (get-buffer "*scratch*"))
   (error "which-key timer changed the selected buffer"))

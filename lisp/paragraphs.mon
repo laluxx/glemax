@@ -1,0 +1,258 @@
+;;; paragraphs.mon --- sentences and transposition, after paragraphs.el and
+;;; simple.el of GNU Emacs  -*- mode: monad -*-
+
+;;; Sentences
+
+(defun sentence-end ()
+  "Return the regexp describing the end of a sentence."
+  (concat "\\([.?!…‽][]\"'”’)}»›]*"
+          (if sentence-end-double-space
+              "\\($\\|[  ]$\\|\t\\|[  ][  ]\\)"
+            "\\($\\|[\t  ]\\)")
+          "\\|[。．？！]+\\)[  \t\n]*"))
+
+(defun start-of-paragraph-text ()
+  "Move to the start of the current paragraph."
+  (let ((origin (point)) (again t))
+    (while again
+      (setq again nil)
+      (setq origin (point))
+      (backward-paragraph 1)
+      (let ((start (point)))
+        (skip-chars-forward " \t\n")
+        (when (and (>= (point) origin) (< start origin))
+          (goto-char start)
+          (setq again (> start (point-min))))))))
+
+(defun end-of-paragraph-text ()
+  "Move to the end of the current paragraph."
+  (let ((origin (point)) (again t))
+    (while again
+      (setq again nil)
+      (setq origin (point))
+      (forward-paragraph 1)
+      (when (and (> (point) (point-min)) (eq (preceding-char) ?\n))
+        (forward-char -1))
+      (when (<= (point) origin)
+        (forward-char 1)
+        (setq again (< (point) (point-max)))))))
+
+(defun forward-sentence (&optional arg)
+  "Move forward to next end of sentence.  With argument ARG, repeat.
+If ARG is negative, move backward repeatedly to start of
+sentence."
+  (interactive "p")
+  (let ((count (or arg 1)) (end (sentence-end)))
+    (while (< count 0)
+      (let ((origin (point)) (text-start 0) (first-line 0))
+        (save-excursion
+          (start-of-paragraph-text)
+          (setq text-start (point))
+          (setq first-line (line-beginning-position)))
+        (if (and (re-search-backward end first-line t)
+                 (or (< (match-end 0) origin)
+                     (re-search-backward end first-line t)))
+            (goto-char (match-end 0))
+          (goto-char text-start)))
+      (setq count (+ count 1)))
+    (while (> count 0)
+      (let ((limit (save-excursion (end-of-paragraph-text) (point))))
+        (if (re-search-forward end limit t)
+            (skip-chars-backward " \t\n")
+          (goto-char limit)))
+      (setq count (- count 1)))
+    (point)))
+
+(defun backward-sentence (&optional arg)
+  "Move backward to start of sentence.
+With ARG, do it ARG times.  See `forward-sentence' for more
+information."
+  (interactive "p")
+  (forward-sentence (- 0 (or arg 1))))
+
+(defun kill-sentence (&optional arg)
+  "Kill from point to end of sentence.
+With ARG, repeat; negative ARG -N means kill back to Nth start of
+sentence."
+  (interactive "p")
+  (kill-region (point) (progn (forward-sentence (or arg 1)) (point))))
+
+(defun backward-kill-sentence (&optional arg)
+  "Kill back from point to start of sentence.
+With ARG, repeat, or kill forward to Nth end of sentence if
+negative ARG -N."
+  (interactive "p")
+  (kill-region (point) (progn (backward-sentence (or arg 1)) (point))))
+
+(defun mark-end-of-sentence (arg)
+  "Put mark at end of sentence.
+ARG works as in `forward-sentence'.  If this command is repeated,
+it marks the next ARG sentences after the ones already marked."
+  (interactive "p")
+  (push-mark (save-excursion
+               (when (and (eq last-command 'mark-end-of-sentence) (mark))
+                 (goto-char (mark)))
+               (forward-sentence arg)
+               (point))
+             nil t))
+
+(defun count-sentences (start end)
+  "Count sentences in current buffer from START to END."
+  (let ((sentences 0))
+    (save-excursion
+      (save-restriction
+        (narrow-to-region start end)
+        (goto-char (point-min))
+        (let ((previous -1))
+          (while (not (= previous (point)))
+            (setq previous (point))
+            (forward-sentence)
+            (unless (= previous (point)) (setq sentences (+ sentences 1)))))
+        (goto-char (point-max))))
+    sentences))
+
+;;; Paragraphs
+
+(defun kill-paragraph (arg)
+  "Kill forward to end of paragraph.
+With ARG N, kill forward to Nth end of paragraph;
+negative ARG -N means kill backward to Nth start of paragraph."
+  (interactive "p")
+  (kill-region (point) (progn (forward-paragraph arg) (point))))
+
+(defun backward-kill-paragraph (arg)
+  "Kill back to start of paragraph.
+With ARG N, kill back to Nth start of paragraph;
+negative ARG -N means kill forward to Nth end of paragraph."
+  (interactive "p")
+  (kill-region (point) (progn (backward-paragraph arg) (point))))
+
+;;; Transposition
+
+(defun transpose-subr-1 (first second)
+  "Interchange the texts between the two pairs of positions."
+  (let* ((a1 (min (car first) (cdr first))) (a2 (max (car first) (cdr first)))
+         (b1 (min (car second) (cdr second))) (b2 (max (car second) (cdr second)))
+         (swap (> a1 b1))
+         (s1 (if swap b1 a1)) (e1 (if swap b2 a2))
+         (s2 (if swap a1 b1)) (e2 (if swap a2 b2)))
+    (when (> e1 s2) (error "Don't have two things to transpose"))
+    (let ((before (buffer-substring s1 e1)) (after (buffer-substring s2 e2)))
+      (delete-region s2 e2)
+      (goto-char s2)
+      (insert before)
+      (delete-region s1 e1)
+      (goto-char s1)
+      (insert after))))
+
+(defun transpose-subr (mover arg &optional special)
+  "Subroutine to do the work of transposing objects.
+Works for lines, sentences, paragraphs, etc.  MOVER is a function
+that moves forward by units of the given object (e.g. `forward-sentence',
+`forward-paragraph'), or, if SPECIAL, a function calculating a cons of
+buffer positions.
+
+If ARG is zero, exchanges the current object with the one
+containing mark.  If ARG is an integer, moves the current object
+past ARG following (if ARG is positive) or preceding (if ARG is
+negative) objects, leaving point after the current object."
+  (let ((around (if special mover
+                  (lambda (count)
+                    (let ((there (progn (funcall mover count) (point))))
+                      (cons there
+                            (progn (funcall mover (- 0 count)) (point))))))))
+    (cond
+     ((= arg 0)
+      (save-excursion
+        (let ((here (funcall around 1)))
+          (goto-char (or (mark) (error "No mark set in this buffer")))
+          (transpose-subr-1 here (funcall around 1))))
+      (exchange-point-and-mark))
+     ((> arg 0)
+      (let* ((here (funcall around -1)) (there (funcall around arg)))
+        (transpose-subr-1 here there)
+        (goto-char (car there))))
+     (t
+      (let ((here (funcall around -1)))
+        (goto-char (car here))
+        (let ((there (funcall around arg)))
+          (transpose-subr-1 here there)
+          (goto-char (+ (car there) (- (cdr here) (car here))))))))))
+
+(defun transpose-sentences (arg)
+  "Interchange the current sentence with the next one.
+With prefix argument ARG a non-zero integer, moves the current
+sentence past ARG sentences, leaving point after the current sentence."
+  (interactive "p")
+  (transpose-subr forward-sentence arg))
+
+(defun transpose-paragraphs (arg)
+  "Interchange the current paragraph with the next one.
+With prefix argument ARG a non-zero integer, moves the current
+paragraph past ARG paragraphs, leaving point after the current paragraph."
+  (interactive "p")
+  (transpose-subr (lambda (count) (forward-paragraph count)) arg))
+
+(defun transpose-sexps--around (arg)
+  (let ((forward (> arg 0)))
+    (if (if forward
+            (looking-at "[[:alnum:]_]")
+          (and (not (bobp))
+               (save-excursion (forward-char -1) (looking-at "[[:alnum:]_]"))))
+        ;; Jumping over a symbol, maybe from inside it
+        (if forward (skip-syntax-backward "w_") (skip-syntax-forward "w_"))
+      (if forward (skip-syntax-backward " .") (skip-syntax-forward " .")))
+    (let ((there (save-excursion (forward-sexp arg) (point))))
+      (if forward (skip-syntax-forward " .>") (skip-syntax-backward " .>"))
+      (cons there (point)))))
+
+(defun transpose-sexps (arg)
+  "Like \\[transpose-chars] (`transpose-chars'), but applies to sexps.
+Unlike `transpose-words', point must be between the two sexps and not
+in the middle of a sexp to be transposed.
+With non-zero prefix arg ARG, effect is to take the sexp before point
+and drag it forward past ARG other sexps (backward if ARG is negative).
+If ARG is zero, the sexps ending at or after point and at or after mark
+are interchanged."
+  (interactive "p")
+  (condition-case nil
+      (transpose-subr transpose-sexps--around arg t)
+    (scan-error (user-error "Not between two complete sexps"))))
+
+(defun transpose-lines (arg)
+  "Exchange current line and previous line, leaving point after both.
+With argument ARG, takes previous line and moves it past ARG lines.
+With argument 0, interchanges line point is in with line mark is in."
+  (interactive "p")
+  (transpose-subr
+   (lambda (count)
+     (if (> count 0)
+         ;; Move forward over COUNT lines, but create newlines if necessary.
+         (let ((short (forward-line count)))
+           (unless (eq (preceding-char) ?\n) (setq short (+ short 1)))
+           (when (> short 0) (newline short)))
+       (forward-line count)))
+   arg))
+
+(defun forward-symbol (arg)
+  "Move point to the next position that is the end of a symbol.
+A symbol is any sequence of characters that are in either the
+word constituent or symbol constituent syntax class.
+With prefix argument ARG, do it ARG times if positive, or move
+backwards ARG times if negative."
+  (interactive "p")
+  (dotimes (i (abs arg))
+    (if (> arg 0)
+        (progn
+          (while (and (not (eobp))
+                      (not (memq (char-syntax (following-char)) '(?w ?_))))
+            (forward-char 1))
+          (while (and (not (eobp))
+                      (memq (char-syntax (following-char)) '(?w ?_)))
+            (forward-char 1)))
+      (while (and (not (bobp))
+                  (not (memq (char-syntax (preceding-char)) '(?w ?_))))
+        (backward-char 1))
+      (while (and (not (bobp))
+                  (memq (char-syntax (preceding-char)) '(?w ?_)))
+        (backward-char 1)))))

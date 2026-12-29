@@ -2,13 +2,13 @@
 (which-key-mode -1)
 
 (call-interactively which-key-mode)
-(unless which-key--enabled
+(unless which-key-mode--enabled
   (error "interactive which-key-mode did not enable the mode"))
 (unless (not (get-buffer "*Backtrace*"))
   (error "interactive which-key-mode was called with the wrong arity"))
 
 (call-interactively which-key-mode)
-(unless (not which-key--enabled)
+(unless (not which-key-mode--enabled)
   (error "interactive which-key-mode did not toggle the mode off"))
 
 (display "ok: which-key-mode toggles interactively without arity errors\n")

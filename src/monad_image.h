@@ -28,6 +28,12 @@ typedef struct GlemaxMonadDefinitionInfo {
   char type_signature[512];
 } GlemaxMonadDefinitionInfo;
 
+/* New code is interpreted now: the image is baked and startup is over. */
+bool glemax_monad_image_interprets(const GlemaxMonadImage *image);
+
+/* Something was defined without the image: caches of names are outdated. */
+void glemax_monad_image_defined(GlemaxMonadImage *image);
+
 const monad_compiler_diagnostic_t *
 glemax_monad_image_diagnostic(const GlemaxMonadImage *image);
 const char *glemax_monad_image_diagnostic_output(const GlemaxMonadImage *image);
@@ -72,6 +78,9 @@ const char *glemax_monad_image_last_diagnostic(const GlemaxMonadImage *image);
 /* Whether two procedure values were made for the same Monad function. */
 struct monad_value;
 bool monad_image_same_procedure(struct monad_value *a, struct monad_value *b);
+/* Evaluate all forms of SOURCE; NAME stands for its file in diagnostics. */
+bool glemax_monad_image_eval_source(GlemaxMonadImage *image, const char *name,
+                                    const char *source);
 bool glemax_monad_image_load_file(GlemaxMonadImage *image, const char *path);
 bool glemax_monad_image_binding_value(GlemaxMonadImage *image, const char *name,
                                       Lisp *value);
@@ -87,6 +96,16 @@ bool glemax_monad_image_binding_scalar(GlemaxMonadImage *image,
                                        size_t *size, int *kind);
 /* An address that changes whenever the variable NAME is assigned; NULL when
  * the image has no such variable. */
+bool glemax_monad_image_is_started(const GlemaxMonadImage *image);
+/* The cell of a variable that can hold anything, or NULL. */
+const void *const *glemax_monad_image_cell(GlemaxMonadImage *image,
+                                           const char *name);
+/* Its value, passing by buffers and fields. */
+void glemax_monad_image_cell_set(GlemaxMonadImage *image, const char *name,
+                                 Lisp value);
+Lisp glemax_monad_image_cell_value(GlemaxMonadImage *image, const char *name);
+bool glemax_monad_image_binding_is_nil(GlemaxMonadImage *image,
+                                       const char *name);
 const void *glemax_monad_image_binding_identity(GlemaxMonadImage *image,
                                                 const char *name);
 /* Make NAME, a variable that holds values, refer again to one that
@@ -138,5 +157,23 @@ bool glemax_monad_image_publish_primitive(GlemaxMonadImage *image,
  * slot so the editor's catch boundary can re-raise them in its own domain. */
 bool glemax_monad_image_take_primitive_arity_error(
     GlemaxMonadPrimitiveArityError *error);
+
+/* The profiler sees calls between these as made by NAME, which must stay valid.
+ * The first returns what the other wants. */
+int glemax_profile_enter(const char *name);
+int glemax_profile_enter_procedure(monad_value_t *procedure);
+void glemax_profile_leave(int depth);
+int glemax_profile_depth(void);
+
+/* The calls that led to the last error, innermost first, as (NAME FILE LINE).
+ * They are known after `(debugger-keep-calls t)'. */
+void init_call_stack_bindings(void);
+void glemax_note_error(void);
+void glemax_forget_error(void);
+monad_value_t *glemax_error_calls(void);
+
+/* Have COPIED told of each string that compiled code boxes. */
+void glemax_monad_image_watch_strings(void (*copied)(const char *from,
+                                                     const char *to));
 
 #endif

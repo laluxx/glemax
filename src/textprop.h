@@ -6,21 +6,8 @@
  * treesit face spans, read-only, field, display, user-set face, etc.
  * No rope markers. No HLStore. No AVL tree. No GC pressure per span.
  *
- * ── Lazy shift ───────────────────────────────────────────────────────────────
- *
- * On insert/delete at position P:
- *   - Spans entirely within [visible_start, visible_end]: shifted immediately.
- *     Cost: O(visible_spans) — ~200-500 regardless of file size.
- *   - Spans beyond visible_end: NOT touched. Instead we record:
- *       dirty_from    = min(dirty_from, P)
- *       pending_delta += ±count
- *
- * On draw_buffer scroll into new region [old_visible_end, new_visible_end]:
- *   - apply_pending_delta_upto(new_visible_end) shifts newly visible spans.
- *   - Cost: O(newly_visible_spans) — amortized O(1) per char drawn.
- *
- * Result: inserting at position 0 of a 100 000-span file costs O(visible_spans)
- * not O(100 000). File size no longer affects per-keypress latency.
+ * Edits shift every span after them at once.  A buffer only has the spans of
+ * what was highlighted so far, and shifting even 100 000 takes some 50 us.
  *
  * ── Array layout ─────────────────────────────────────────────────────────────
  *
@@ -60,18 +47,26 @@ typedef struct {
   size_t count;
   size_t cap;
 
-  // Lazy-shift state
   size_t visible_start;  // current viewport top (char pos)
   size_t visible_end;    // current viewport bottom (char pos)
-  size_t dirty_from;     // spans starting here or later need pending_delta
-  int32_t pending_delta; // accumulated offset for dirty region
 
   size_t highlighted_end;
 
-  /* Monotonic semantic generation for prepared redisplay caches.  Coordinate
-   * materialization of the lazy suffix does not bump this; edits and property
-   * mutations do. */
+  /* Monotonic semantic generation for prepared redisplay caches. */
   uint64_t generation;
+
+  /* Some face here may be taller than the default one, as of the faces of
+   * `tall_generation'. */
+  bool tall_faces;
+  uint64_t tall_generation;
+
+  /* What `textprop_property_present' found out. */
+  struct {
+    Lisp key; // Borrowed: a symbol that is never freed
+    uint64_t added, generation;
+    size_t span; // One that has it
+    bool present;
+  } presence[2];
 
   /* Display-only mouse-face override. Never rewrite the persistent plist. */
   bool hover_valid;
@@ -111,10 +106,18 @@ int textprop_get_face_and_next_change_with_remappings(Buffer *buf, size_t pos,
 // Returns LISP_NIL if prop not found at pos. O(log N).
 Lisp textprop_get(Buffer *buf, size_t pos, Lisp prop);
 
+/* The names and values of the properties at POS, one after the other. */
+Lisp textprop_list_at(Buffer *buf, size_t pos);
+/* The characters of the string whose properties a buffer without text holds. */
+extern size_t textprop_string_length;
+
 // Boundary scanning.
 size_t textprop_next_change(Buffer *buf, size_t pos);
 size_t textprop_prev_change(Buffer *buf, size_t pos);
 size_t textprop_next_single_change(Buffer *buf, size_t pos, Lisp prop);
+/* The same, or LIMIT if that is less: nothing is looked at from there on. */
+size_t textprop_next_change_before(Buffer *buf, size_t pos, Lisp prop,
+                                   size_t limit);
 size_t textprop_prev_single_change(Buffer *buf, size_t pos, Lisp prop);
 
 bool textprop_is_readonly(Buffer *buf, size_t start, size_t end);
@@ -187,6 +190,8 @@ void put_text_property(Buffer *buf, size_t start, size_t end, Lisp prop,
 void put_text_property_fast(Buffer *buf, size_t start, size_t end, Lisp prop,
                             Lisp value);
 Lisp get_text_property(Buffer *buf, size_t pos, Lisp prop);
+/* The names of the properties of the character at POS; owned. */
+Lisp textprop_names_at(Buffer *buf, size_t pos);
 int get_text_property_face(Buffer *buf, size_t pos);
 int get_face_id_and_next_change(Buffer *buf, size_t pos, size_t limit,
                                 size_t *next_change);
@@ -214,3 +219,24 @@ bool textprop_set_mouse_face(Buffer *buffer, size_t position, bool inside);
 
 /* The face that the value of a `face' property names, or -1. */
 int textprop_face_value_id(Lisp value);
+
+/* For overlays, whose properties are the same list. */
+PropValue *textprop_plist_put(PropValue *list, Lisp key, Lisp value);
+void textprop_plist_free(PropValue *list);
+/* Something else than text properties changed how the text looks. */
+void textprop_touch(Buffer *buffer);
+/* The face showing the COUNT values of `face' VALUES over the face BASE. */
+int textprop_merge_faces(const Lisp *values, size_t count, int base);
+
+/// Text taller than the default
+
+bool textprop_face_value_is_tall(Lisp value);
+bool textprop_has_tall_faces(Buffer *buffer);
+
+typedef void TextPropVisitor(void *data, size_t start, size_t end, Lisp value);
+/* Call VISIT with each stretch of text that has PROPERTY. */
+void textprop_visit_property(Buffer *buffer, Lisp property,
+                             TextPropVisitor *visit, void *data);
+/* Call VISIT with each stretch of text whose face is a tall one. */
+void textprop_visit_tall_faces(Buffer *buffer, TextPropVisitor *visit,
+                               void *data);

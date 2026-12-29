@@ -1,0 +1,183 @@
+;;; buff-menu.mon --- interface for viewing and manipulating buffers  -*- mode: monad -*-
+
+(define Buffer-menu-mode-map (make-sparse-keymap))
+
+(define-derived-mode Buffer-menu-mode fundamental-mode "Buffer Menu"
+  "Major mode for Buffer Menu buffers.
+Each line describes a buffer.  Letters do things to it."
+  (use-local-map Buffer-menu-mode-map)
+  (setq truncate-lines t))
+
+(defun Buffer-menu--pad (text width)
+  (let ((size (length text)))
+    (cond ((= width 0) text)
+          ((> size width) (concat (substring text 0 (- width 1)) "…"))
+          (t (concat text (make-string (- width size) ?\s))))))
+
+(defun Buffer-menu--pad-left (text width)
+  (concat (make-string (max 0 (- width (length text))) ?\s) text))
+
+(defun Buffer-menu--line (buffer current)
+  "Return the line that describes BUFFER."
+  (with-current-buffer buffer
+    (concat " " (if (eq buffer current) "." " ")
+            (if (buffer-read-only-p) "%" " ")
+            (if (buffer-modified-p) "*" " ")
+            " "
+            (Buffer-menu--pad (buffer-name) 24) " "
+            (Buffer-menu--pad-left (number-to-string (buffer-size)) 8) " "
+            (Buffer-menu--pad (format-mode-line mode-name) 16) " "
+            (let ((file (or (buffer-file-name)
+                            (and (eq major-mode 'dired-mode)
+                                 default-directory))))
+              (if file (abbreviate-file-name file) "")))))
+
+(define Buffer-menu--origin nil "The buffer that was current before the menu.")
+
+(defun Buffer-menu--fill (&optional files-only)
+  (%buffer-set-read-only nil)
+  (let ((line (line-number-at-pos (point))) (menu (current-buffer)))
+    (erase-buffer)
+    (insert " CRM  " (Buffer-menu--pad "Buffer" 23) " "
+            (Buffer-menu--pad-left "Size" 8) " " (Buffer-menu--pad "Mode" 16)
+            " File\n")
+    (put-text-property (point-min) (- (point) 1) 'face 'bold)
+    (dolist (buffer (buffer-list))
+      (unless (or (string-prefix-p " " (buffer-name buffer))
+                  (eq buffer menu)
+                  (and files-only (not (buffer-file-name buffer))))
+        (let ((start (point)))
+          (insert (Buffer-menu--line buffer Buffer-menu--origin) "\n")
+          (put-text-property start (point) 'buffer-name (buffer-name buffer)))))
+    (goto-char (point-min))
+    (forward-line (max 1 (- line 1))))
+  (goto-char (min (+ (line-beginning-position) 5) (line-end-position)))
+  (set-buffer-modified-p nil)
+  (%buffer-set-read-only t))
+
+(defun list-buffers-noselect (&optional files-only)
+  "Create and return a Buffer Menu buffer."
+  (let ((buffer (get-buffer-create "*Buffer List*")))
+    (unless (eq buffer (current-buffer))
+      (setq Buffer-menu--origin (current-buffer)))
+    (with-current-buffer buffer
+      (Buffer-menu-mode)
+      (Buffer-menu--fill files-only))
+    buffer))
+
+(defun list-buffers (&optional arg)
+  "Display a list of existing buffers.
+The list is displayed in a buffer named \"*Buffer List*\"."
+  (interactive "P")
+  (display-buffer (list-buffers-noselect arg)))
+
+(defun buffer-menu (&optional arg)
+  "Switch to the Buffer Menu."
+  (interactive "P")
+  (switch-to-buffer (list-buffers-noselect arg)))
+(define buffer-menu-open buffer-menu)
+
+(defun Buffer-menu-buffer ()
+  "Return the buffer described by the current Buffer Menu line."
+  (let ((name (get-text-property (line-beginning-position) 'buffer-name)))
+    (or (and name (get-buffer name))
+        (user-error (if name "This buffer has been killed"
+                      "No buffer on this line")))))
+
+(defun Buffer-menu-this-window ()
+  "Select this line's buffer in this window."
+  (interactive)
+  (switch-to-buffer (Buffer-menu-buffer)))
+
+(defun Buffer-menu-other-window ()
+  "Select this line's buffer in other window, leaving buffer menu visible."
+  (interactive)
+  (switch-to-buffer-other-window (Buffer-menu-buffer)))
+
+(defun Buffer-menu-switch-other-window ()
+  "Make the other window select this line's buffer."
+  (interactive)
+  (display-buffer (Buffer-menu-buffer)))
+
+(defun Buffer-menu-1-window ()
+  "Select this line's buffer, alone, in full frame."
+  (interactive)
+  (switch-to-buffer (Buffer-menu-buffer))
+  (delete-other-windows))
+
+(defun Buffer-menu--mark (column text)
+  "Write TEXT at COLUMN of the current line, and move down."
+  (let* ((start (+ (line-beginning-position) column))
+         (name (get-text-property (line-beginning-position) 'buffer-name)))
+    (Buffer-menu-buffer)
+    (%buffer-set-read-only nil)
+    (delete-region start (+ start 1))
+    (goto-char start)
+    (insert text)
+    (put-text-property start (+ start 1) 'buffer-name name)
+    (set-buffer-modified-p nil)
+    (%buffer-set-read-only t)
+    (forward-line 1)
+    (goto-char (min (+ (line-beginning-position) 5) (line-end-position)))))
+
+(defun Buffer-menu-delete ()
+  "Mark the buffer on this Buffer Menu line for deletion."
+  (interactive)
+  (Buffer-menu--mark 0 "D"))
+
+(defun Buffer-menu-save ()
+  "Mark the buffer on this Buffer Menu line for saving."
+  (interactive)
+  (Buffer-menu--mark 3 "S"))
+
+(defun Buffer-menu-unmark ()
+  "Cancel all requested operations on buffer on this line and move down."
+  (interactive)
+  (Buffer-menu--mark 0 " "))
+
+(defun Buffer-menu-execute ()
+  "Save and/or delete marked buffers in the Buffer Menu."
+  (interactive)
+  (let ((last -1) (menu (current-buffer)))
+    (goto-char (point-min))
+    (while (> (point) last)
+      (setq last (point))
+      (let ((name (get-text-property (point) 'buffer-name)))
+        (when name
+          (let ((delete (looking-at "D")) (save (looking-at "...S")))
+            (when save
+              (with-current-buffer (get-buffer name) (save-buffer)))
+            (when delete (kill-buffer (get-buffer name))))))
+      (forward-line 1))
+    (set-buffer menu)
+    (Buffer-menu--fill)))
+
+(defun Buffer-menu-toggle-read-only ()
+  "Toggle read-only status of buffer on this line."
+  (interactive)
+  (with-current-buffer (Buffer-menu-buffer)
+    (%buffer-set-read-only (not (buffer-read-only-p))))
+  (Buffer-menu--fill))
+
+(defun Buffer-menu-revert ()
+  "Update the Buffer Menu."
+  (interactive)
+  (Buffer-menu--fill))
+
+(define-key Buffer-menu-mode-map "RET" Buffer-menu-this-window)
+(define-key Buffer-menu-mode-map "e" Buffer-menu-this-window)
+(define-key Buffer-menu-mode-map "f" Buffer-menu-this-window)
+(define-key Buffer-menu-mode-map "o" Buffer-menu-other-window)
+(define-key Buffer-menu-mode-map "C-o" Buffer-menu-switch-other-window)
+(define-key Buffer-menu-mode-map "1" Buffer-menu-1-window)
+(define-key Buffer-menu-mode-map "d" Buffer-menu-delete)
+(define-key Buffer-menu-mode-map "k" Buffer-menu-delete)
+(define-key Buffer-menu-mode-map "s" Buffer-menu-save)
+(define-key Buffer-menu-mode-map "u" Buffer-menu-unmark)
+(define-key Buffer-menu-mode-map "x" Buffer-menu-execute)
+(define-key Buffer-menu-mode-map "%" Buffer-menu-toggle-read-only)
+(define-key Buffer-menu-mode-map "g" Buffer-menu-revert)
+(define-key Buffer-menu-mode-map "n" next-line)
+(define-key Buffer-menu-mode-map "p" previous-line)
+(define-key Buffer-menu-mode-map "SPC" next-line)
+(define-key Buffer-menu-mode-map "q" quit-window)

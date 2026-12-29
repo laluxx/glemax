@@ -1,0 +1,88 @@
+;;; hooks.mon --- Hooks are lists in variables, shared or a buffer's own
+
+(define hooks-log nil)
+(define (hooks-note what) (setq hooks-log (cons what hooks-log)))
+(define (hooks-check what expected)
+  (unless (equal? (reverse hooks-log) expected)
+    (error (format "%s: %S instead of %S" what (reverse hooks-log) expected)))
+  (setq hooks-log nil))
+
+(define hooks-hook nil)
+(define (hooks-a) (hooks-note 'a))
+(define (hooks-b) (hooks-note 'b))
+(define (hooks-c) (hooks-note 'c))
+
+(add-hook 'hooks-hook 'hooks-a)
+(add-hook 'hooks-hook 'hooks-b)
+(add-hook 'hooks-hook hooks-b)
+(add-hook 'hooks-hook 'hooks-c t)
+(run-hooks 'hooks-hook)
+(hooks-check "order" '(b a c))
+
+(remove-hook 'hooks-hook 'hooks-b)
+(run-hooks 'hooks-hook)
+(hooks-check "removal" '(a c))
+
+;; A buffer's own functions run first, then those of all.
+(define hooks-buffer (get-buffer-create "*hooks*"))
+(set-buffer hooks-buffer)
+(add-hook 'hooks-hook 'hooks-b nil t)
+(run-hooks 'hooks-hook)
+(hooks-check "own functions" '(b a c))
+(set-buffer "*scratch*")
+(run-hooks 'hooks-hook)
+(hooks-check "another buffer" '(a c))
+(set-buffer hooks-buffer)
+(remove-hook 'hooks-hook 'hooks-b t)
+(run-hooks 'hooks-hook)
+(hooks-check "own removal" '(a c))
+(set-buffer "*scratch*")
+
+;; A hook is just a variable.
+(setq hooks-hook '(hooks-c))
+(run-hooks 'hooks-hook)
+(setq hooks-hook 'hooks-a)
+(run-hooks 'hooks-hook)
+(hooks-check "assignment" '(c a))
+
+;; Arguments, and stopping early.
+(define hooks-functions nil)
+(define (hooks-add n) (hooks-note n) (> n 1))
+(define (hooks-add-more n) (hooks-note (+ n 10)) t)
+(add-hook 'hooks-functions 'hooks-add)
+(add-hook 'hooks-functions 'hooks-add-more t)
+(run-hook-with-args 'hooks-functions 1)
+(hooks-check "arguments" '(1 11))
+(run-hook-with-args-until-success 'hooks-functions 2)
+(hooks-check "until success" '(2))
+(run-hook-with-args-until-failure 'hooks-functions 1)
+(hooks-check "until failure" '(1))
+
+;; An edit goes on when a function fails, which does not run again.
+(define (hooks-fail start end length) (hooks-note 'fail) (error "No"))
+(add-hook 'after-change-functions 'hooks-fail)
+(insert "x")
+(insert "y")
+(hooks-check "failure" '(fail))
+
+;; Files and buffers.
+(define hooks-file (concat (or (getenv "TMPDIR") "/tmp") "/glemax-hooks.txt"))
+(define (hooks-save) (hooks-note 'before) (goto-char (point-max)) (insert "!"))
+(define (hooks-saved) (hooks-note 'after))
+(define (hooks-kill) (hooks-note (buffer-name)))
+(delete-file hooks-file)
+(find-file hooks-file)
+(insert "text")
+(add-hook 'before-save-hook 'hooks-save)
+(add-hook 'after-save-hook 'hooks-saved)
+(save-buffer)
+(hooks-check "saving" '(before after))
+(unless (equal? (buffer-string) "text!") (error (format "saved %S" (buffer-string))))
+(remove-hook 'before-save-hook 'hooks-save)
+(remove-hook 'after-save-hook 'hooks-saved)
+(add-hook 'kill-buffer-hook 'hooks-kill nil t)
+(kill-buffer (current-buffer))
+(hooks-check "killing" '("glemax-hooks.txt"))
+(delete-file hooks-file)
+
+(display "ok: hooks\n")

@@ -48,7 +48,7 @@
       (set! position (next-single-property-change 'button position)))
     (if (and (< position limit)
              (not (nil? (get-text-property position 'button))))
-        (push-button position)
+        (funcall 'push-button position)
         (message "No Apropos entry on this line"))))
 
 (define-derived-mode apropos-mode special-mode "Apropos"
@@ -83,7 +83,7 @@
                      'font-lock-variable-name-face
                      'font-lock-function-name-face)])
       (insert (string-append name "\n"))
-      (make-text-button
+      (funcall 'make-text-button
        start (+ start label-length)
        'face face
        'help-echo help-echo

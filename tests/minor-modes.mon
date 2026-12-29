@@ -1,0 +1,60 @@
+;;; minor-modes.mon --- `define-minor-mode' and the mode hooks
+
+(define modes-log nil)
+(define (modes-note what) (setq modes-log (cons what modes-log)))
+(define (modes-check what expected)
+  (unless (equal? (reverse modes-log) expected)
+    (error (format "%s: %S instead of %S" what (reverse modes-log) expected)))
+  (setq modes-log nil))
+
+(define-minor-mode modes-a-mode
+  "Toggle a mode (with a parenthesis \( and a \"quote\")."
+  :lighter " A"
+  :keymap '(("C-c a" . forward-char))
+  (if modes-a-mode (modes-note 'on)
+    (modes-note 'off)))
+
+(add-hook 'modes-a-mode-hook (lambda () (modes-note 'hook)))
+(modes-a-mode)
+(modes-check "on from Lisp" '(on hook))
+(modes-a-mode)
+(modes-check "on again" '(on hook))
+(unless (minor-mode-active? 'modes-a-mode (current-buffer)) (error "not active"))
+(unless (keychord-process-key "C-c a") (error "The mode's map has no effect"))
+(modes-a-mode -1)
+(modes-check "off" '(off hook))
+(call-interactively 'modes-a-mode)
+(modes-check "toggled" '(on hook))
+(call-interactively 'modes-a-mode)
+(modes-check "toggled again" '(off hook))
+
+(define-minor-mode modes-g-mode "A global one." :global t)
+(modes-g-mode 1)
+(with-current-buffer (get-buffer-create "*modes*")
+  (unless (minor-mode-active? 'modes-g-mode (current-buffer)) (text-mode))
+  (unless (minor-mode-active? 'modes-g-mode (current-buffer)) (error "not global")))
+(modes-g-mode -1)
+(when (minor-mode-active? 'modes-g-mode (current-buffer)) (error "still on"))
+
+(define-globalized-minor-mode modes-all-mode modes-a-mode modes-a-mode)
+(modes-all-mode 1)
+(setq modes-log nil)
+(get-buffer-create "*modes 2*")
+(with-current-buffer "*modes 2*" (text-mode))
+(modes-check "a new buffer" '(on hook))
+(modes-all-mode -1)
+(setq modes-log nil)
+
+;; The hooks of a mode and of what it derives from run once, when all is set.
+(define (modes-prog) (modes-note 'prog) (modes-note major-mode))
+(define (modes-c) (modes-note 'c))
+(define (modes-after) (modes-note 'after))
+(define (modes-change) (modes-note 'change))
+(add-hook 'prog-mode-hook 'modes-prog)
+(add-hook 'c-mode-hook 'modes-c)
+(add-hook 'after-change-major-mode-hook 'modes-after t)
+(add-hook 'change-major-mode-hook 'modes-change)
+(with-current-buffer "*modes*" (c-mode))
+(modes-check "major mode" '(change prog c-mode c after))
+
+(display "ok: minor modes and mode hooks\n")

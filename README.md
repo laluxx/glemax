@@ -1014,11 +1014,46 @@ project directory. `prog-mode-hook` runs for derived programming modes;
 ### Debugger reports
 
 The debugger report renderer is pure with respect to editor and Monad state. The failing
-evaluator is not recursively re-entered just to format its own failure. The shipped
-`backtrace.mon` module supplies a read-only special-derived mode and navigation keys for
-stable reports. Interactive failures select the displayed `*Backtrace*` window. Its
-buffer-local modeline carries the navigation keys, leaving the report body for diagnostic
-content.
+evaluator is not recursively re-entered just to format its own failure.
+
+In the editor an error opens `*Backtrace*` (`lisp/backtrace.el`): the error as Emacs
+writes it, then the calls that were active, innermost first. A call unfolds to its source,
+with a mark at the line that made the next call. The keys are in the header line: `n`/`p`
+go between frames, `TAB` folds one and `v` all, `RET` describes the function, `s` visits the
+source, `d` shows the details, `e` evaluates, `g` runs the command again, `w` copies the
+report, `l` and `r` go through the errors of the session, `c` and `q` leave. The window takes as many
+lines as the report has, up to half of the frame. The C renderer remains for `--batch` and
+for errors that come before the library is there.
+
+### The profiler
+
+`lisp/profiler.el` is the file of Emacs; `lisp/profiler-native.el` has below it what is
+written in C there. `M-x profiler-start` completes over `cpu`, `mem` and `cpu+mem`. With
+`profiler-report-on-stop`, which `init.mon` sets, `profiler-stop` shows the report.
+
+### The tutorial
+
+`C-h t` runs `lisp/tutorial.el` of Emacs on the tutorial of Emacs, so the text, the notices
+about changed keys, and saving the position are the same. `lisp/tutorial-look.el` adds
+colours and a box at each exercise, ticked when its keys have been typed; the header line
+counts them. `(setq tutorial-look nil)` leaves the plain text.
+
+### Emacs Lisp
+
+Files of Emacs Lisp are loaded as they are (`src/elisp.c` reads them, `lisp/elisp.el` has
+the functions that they expect). `outline.el` is not changed at all; `porg.el`,
+`profiler.el`, `button.el` and `tutorial.el` have a few lines marked with `Glemax:`.
+`tests/emacs.sh` compares what programs print here and in Emacs. Known differences:
+
+- positions in a buffer begin at 0;
+- a file that redefines a function of the image is compiled, not interpreted; the forms of
+  such a file can call its functions, but not find them by name (`funcall`, `mapc`) before
+  it is loaded;
+- conses cannot be changed: `setcar` and `setcdr` work on a place, not on a shared list;
+- `prin1` writes a newline as `\n`, and `(quote a)` in full;
+- `kill-ring` is not a variable; use `current-kill`;
+- to redefine a function of the image in a file that is loaded starts the compiler, which
+  takes some seconds; new functions are interpreted at once.
 
 ## 20. Faces, themes, text styling, and shaders
 
@@ -1148,8 +1183,32 @@ frame wrappers, file-mode selection, and language modes.
 | `lisp/rainbow-mode.mon`          | Full-token hex color faces with WCAG luminance-selected foregrounds, custom black/white faces, bounded edit-region refresh, and cleanup. |
 | `lisp/savehist.mon`              | Persistent history serialization/loading and periodic autosave through timers.                                                        |
 | `lisp/treesit-explorer.mon`      | A read-only syntax-tree explorer derived mode with source-buffer tracking and navigation.                                             |
+| `lisp/abbrev.mon`                | expansion of abbreviations and completion of words. |
+| `lisp/bookmark.mon`              | set bookmarks, maybe annotate them, jump to them later. |
+| `lisp/buff-menu.mon`             | interface for viewing and manipulating buffers. |
+| `lisp/cus-start.mon`             | Variables that the editor itself obeys. |
+| `lisp/display-line-numbers.mon`  | interface for `display-line-numbers'. |
+| `lisp/global-keys.mon`           | the default global keys of Emacs. |
+| `lisp/grep.mon`                  | run grep, go to matches; projects and definitions. |
+| `lisp/help-keys.mon`             | help about keys and commands, after help.el. |
+| `lisp/kmacro.mon`                | keyboard macros, after kmacro.el. |
+| `lisp/marginalia.mon`            | Annotations of completion candidates. |
+| `lisp/misc.mon`                  | commands about frames, the display and files. |
+| `lisp/nerd-icons.mon`            | Icons for files, directories and modes. |
+| `lisp/paragraphs.mon`            | sentences and transposition, after paragraphs.el and. |
+| `lisp/rect.mon`                  | rectangles, after rect.el of GNU Emacs. |
+| `lisp/register.mon`              | register commands, after register.el. |
+| `lisp/replace.mon`               | occur and lines that match, after replace.el. |
+| `lisp/simple.mon`                | basic editing commands, after simple.el. |
+| `lisp/window.mon`                | window commands, after window.el. |
 | `lisp/which-key.mon`             | Idle prefix discovery, bottom-positioned popup window lifecycle, styled command-doc echo options, and global mode lifecycle.       |
-| `lisp/backtrace.mon`             | Read-only special-derived debugger/backtrace presentation with navigation and quit keys.                                              |
+| `lisp/backtrace.el`              | `*Backtrace*`: folding frames with their source, history of errors, keys. |
+| `lisp/profiler.el`, `lisp/profiler-native.el` | the profiler of Emacs, and what it calls in C. |
+| `lisp/outline.el`, `lisp/porg.el` | outline mode of Emacs, and Org headings in comments of programs. |
+| `lisp/button.el`                 | buttons, from Emacs. |
+| `lisp/faces.el`                  | faces of links, which the files above need while the image is made. |
+| `lisp/isearch-invisible.el`      | what opens and closes folds during a search, from Emacs. |
+| `lisp/tutorial.el`, `lisp/tutorial-look.el` | the tutorial of Emacs, and its colours and ticked exercises. |
 | `lisp/apropos.mon`               | Shared command/type/documentation result renderer, typed function/variable buttons, and Apropos navigation.                            |
 | `lisp/progmodes/c-mode.mon`      | C major mode and multiline Tree-sitter highlight query.                                                                               |
 | `lisp/progmodes/json-mode.mon`   | JSON major mode and Tree-sitter highlight query.                                                                                      |
@@ -1660,7 +1719,8 @@ plain, character-fragmented face, dense property, mixed box/font, continuous-scr
 and continuous-edit workloads.  Trace JSON also records self/inclusive time for
 redisplay preparation, line geometry, display-property scans, `draw_buffer()`, and
 property lookup so a frame regression can be attributed instead of guessed at.
-Rendering is uncapped during the throughput run.
+Rendering is uncapped during the throughput run; otherwise frames are drawn only when
+something changed.
 
 The function benchmark inventories readable `.mon` files and only executes seeded,
 dependency-planned safe fixtures. Its purpose is to separate “functions found in the source
@@ -1710,7 +1770,9 @@ Emacs command-line contract.
 | `GLEMAX_TRACE`                       | Enables trace instrumentation; `--profile` enables it before editor/runtime boot.     |
 | `GLEMAX_TRACE_FILE`                  | Selects the human-readable trace output path.                                         |
 | `GLEMAX_TRACE_JSON`                  | Writes machine-readable frame p50/p95/p99/worst latency statistics.                  |
-| `GLEMAX_MAX_FPS`                     | Explicit GUI presentation cap; unset means uncapped immediate-present throughput.     |
+| `GLEMAX_MAX_FPS`                     | Draw all the time at this rate; unset means only when something changed.              |
+| `GLEMAX_CONTINUOUS_REDRAW`           | Draw all the time and as fast as possible, to measure throughput.                     |
+| `GLEMAX_TRACE_COMPILER`              | Report every expression that starts the Monad compiler, not only the first.           |
 | `GLEMAX_TIMER_HZ`                    | Overrides the GUI timer-dispatch cadence (default 100 Hz).                            |
 | `HOME`                               | Used to resolve user configuration/load locations.                                   |
 | `MONADC_ROOT` (Make variable)        | Overrides the default `../monadc` sibling location at build time.                    |
@@ -1726,22 +1788,15 @@ frames. Pass `--profile=/path/to/report` to choose the output file. Native C
 frames, inline assembly, and `malloc` allocations outside Monad arenas are not
 attributed by these current samplers.
 
-The interactive `profiler` module provides `profiler-start` with `cpu`, `mem`,
-or `cpu+mem` modes, per-sampler start/stop and profile accessors, `profiler-reset`,
-profile serialization (`profiler-write-profile` / `profiler-read-profile`),
-profile comparison, and forward/reverse call-tree reports. `M-x profiler-report`
-opens `*Profiler Report*`; `n`/`p` move, `TAB`/`RET` expand or collapse,
-`f` visits a function source, `d` describes the function, `C`/`B` select
-forward/reverse call trees, `A`/`D` sort, `s` saves, `l` loads, `h`/`?` describe
-the report mode, and `q` closes the report. Profiles started interactively are
-saved to `profiler-save-file` (default `glemax-profile.mon`) by
-`kill-glemax-hook`; set `profiler-save-on-exit` to nil to disable this. The
-interactive memory sampler counts Monad arena allocation bytes, not all process
-allocations; native C frames and non-arena `malloc` allocations are not attributed.
-The native sample tables retain at most 2,048 distinct stacks per sampler and
-up to 24 Monad frames per stack; overflowed distinct stacks are dropped. The
-report sort/direction options are `profiler-report-order` and
-`profiler-report-reversed`.
+The interactive profiler is `profiler.el` of Emacs: `profiler-start` with `cpu`, `mem` or
+`cpu+mem`, `profiler-stop`, `profiler-report`, `profiler-find-profile` and
+`profiler-compare-profile`. In the report `n`/`p` move, `TAB`/`RET` expand or collapse a
+call, `f` visits a function, `d` describes it, `C`/`B` show the call tree or the reversed
+one, `A`/`D` sort, `=` compares, `C-x C-w` saves and `q` closes. A profile that nobody has
+looked at is written to `profiler-save-file` (`glemax-profile.mon`) on exit; set
+`profiler-save-on-exit` to nil against that. The memory profiler counts the bytes of Lisp
+objects and of Monad arenas, not all of `malloc`. The samplers keep at most 2,048 distinct
+stacks of up to 24 frames.
 The startup `--profile` trace remains a separate early-boot report at
 `glemax-profile.trace` (or its explicit `FILE`) and includes whole-process timing
 and peak RSS unavailable to the later interactive profiler.
@@ -2148,21 +2203,6 @@ The following inventory is generated from the current checkout. “Definitions�
 source index, not a public-API stability guarantee; it is included to make the size and
 shape of the shipped dynamic library visible.
 
-### `lisp/backtrace.mon`
-
-Read-only special-derived debugger/backtrace presentation with navigation and quit keys.
-When a diagnostic has no Monad evaluator-frame snapshot and its synthetic
-`[host boundary]` frame names a `.mon`, `.el`, or `.scm` path, that path is a
-source link rather than a function link. `RET` or mouse activation visits the
-file at line 1; the report does not claim a captured function definition or a
-more precise source location.
-
-- **Source size:** 40 lines
-- **Function-like definitions indexed:** 4
-- **Variable/value definitions indexed:** 1
-- **Function names:** `backtrace-quit`, `backtrace-next-line`, `backtrace-previous-line`, `backtrace-visit-frame`
-- **Value names:** `backtrace-mode-map`
-
 ### `lisp/derived.mon`
 
 Buffer-local major-mode metadata plus the `define-derived-mode` syntax transformer.
@@ -2202,6 +2242,24 @@ The command is named `dired-hide-details-mode`, matching Emacs. Its buffer-local
 state uses `dired-hide-details-mode--enabled` because Monad currently cannot
 safely bind a variable and procedure under the same symbol.
 
+`dired-auto-revert-mode` (on in `init.mon`) keeps listings up to date: the kernel
+reports changes in the listed directories (`src/file_watch.c`), and point, marks and
+scrolling stay where they were. `dired-revert` keeps them too, and drops the marks of
+files that are gone. In `init.mon`, `r` runs the file at point: an executable by
+itself, a script by its `#!` line, a Makefile with make; the output goes to `*run: FILE*`.
+
+`create-missing-directories` (off by default, on in `init.mon`) makes saving a file
+create the directories it is in.
+
+### `lisp/ewm.mon`
+
+A port of ewm.el with the workspaces it takes from eyebrowse; `global-ewm-mode` is on in
+`init.mon`. `M-j`/`M-k` go to the next/previous window, `M-h`/`M-l` move the edge between
+windows left/right (or up/down), and with a single window these split it; the new window
+shows the header of a C file. `M-J`/`M-K` swap windows, `M-q` deletes one, `M-SPC` toggles
+a single window (then `M-j`/`M-k` go through the buffers of the others), `M-1` to `M-9`
+choose a workspace and `M-TAB` goes back to the last one. `tests/ewm.mon` checks these.
+
 ### `lisp/diredfl.mon`
 
 Diredfl adds 25 Emacs-style faces to long Dired listings: file/directory names,
@@ -2210,7 +2268,7 @@ inode/link-count/size numbers, symbolic links, executable tags (`-F`), and
 mark/deletion indicators.  `diredfl-mode` is registered as a buffer-local minor
 mode and toggles fontification in the current Dired buffer;
 `diredfl-global-mode` applies it to existing and future Dired buffers.  Global
-mode is opt-in.  `diredfl-compressed-extensions` controls the compressed suffix
+mode is opt-in; `init.mon` turns it on.  `diredfl-compressed-extensions` controls the compressed suffix
 set, and `diredfl-ignore-compressed-flag` chooses between the ignored-file and
 compressed-file-name faces.  `dired-omit-extensions` (or
 `completion-ignored-extensions` when the former is unbound) supplies additional
@@ -2467,20 +2525,40 @@ A read-only syntax-tree explorer derived mode with source-buffer tracking and na
 - **Function names:** `treesit-explorer--face-id`, `treesit-explorer--node-range`, `treesit-explorer--face-line`, `treesit-explorer--highlight`, `treesit-explorer--render`, `treesit-explorer-refresh`, `treesit-explorer--visit`, `treesit-explorer-visit-node`, `treesit-explorer-edit-node`, `treesit-explorer-next-node`, `treesit-explorer-previous-node`, `treesit-explorer-quit`, `treesit-debug-tree`
 - **Value names:** `treesit-explorer--heading-face`, `treesit-explorer--node-face`, `treesit-explorer--source-buffer`, `treesit-explorer--source-name`, `treesit-explorer-mode-map`
 
+### `lisp/nerd-icons.mon`
+
+The icons of nerd-icons.el and nerd-icons-dired.el: the tables that choose an icon and
+its face by file name, extension, directory or major mode, and `nerd-icons-dired-mode`,
+which shows one before each name in Dired. The icon is a `display` property on the space
+before the name, so the text of the listing stays that of `ls`. `nerd-icons-set-extension`,
+`-file`, `-directory` and `-mode` change the choices; `nerd-icons-insert` inserts any glyph
+of `etc/nerd-icons.txt` by name. `nerd-icons-project-face-function` colors repositories.
+
+### `lisp/marginalia.mon`
+
+Annotations of file candidates: permissions with a face for each character, the owner if it
+is someone else, the size, and the age or date (`marginalia-max-relative-age`).
+
 ### `lisp/which-key.mon`
 
-Idle prefix discovery, bottom-positioned popup lifecycle, binding actions, and global mode
-lifecycle. Popup rows show a concise first-line/first-sentence summary, capped at 88
-Unicode code points. `which-key-show-doc` independently displays the invoked command's docstring
-with `font-lock-doc-face`, including when the popup mode is disabled.
-`which-key-show-doc-key` optionally prefixes that echo-area documentation with the
-invoking key in `which-key-key-face`; it defaults to nil.
+The options, faces and commands of which-key, as in the package of that name in Emacs;
+`src/which_key.c` collects, lays out and shows the bindings. After `which-key-idle-delay`
+seconds an unfinished key sequence gets a window along the bottom of the frame, at most
+`which-key-side-window-max-height` high, with the keys in sorted columns and the sequence in
+the echo area. `C-h` pages through it (`n`, `p`), undoes a key (`u`), toggles docstrings (`d`),
+shows help (`h`) or aborts (`a`). `which-key-show-doc` independently displays the invoked
+command's docstring with `font-lock-doc-face`, including when the popup mode is disabled, and
+`which-key-show-doc-key` puts the invoking key before it; both default to nil.
 
-- **Source size:** 146 lines
-- **Function-like definitions indexed:** 8
-- **Variable/value definitions indexed:** 13
-- **Function names:** `which-key--restore-source-windows`, `which-key--display-below-selected`, `which-key--show-command-documentation`, `which-key--hide-popup`, `which-key-show-prefix`, `which-key--update`, `which-key-mode`, `which-key-hide-popup`
-- **Value names:** `which-key-idle-delay`, `which-key-buffer-name`, `which-key-separator`, `which-key--enabled`, `which-key--timer`, `which-key--timer-handle`, `which-key--buffer`, `which-key--window`, `which-key--source-buffer`, `which-key-show-doc`, `which-key-show-doc-key`, `which-key-show-prefix`, `which-key-mode`
+Not implemented: the `minibuffer`, `frame` and custom popup types, two alternative side
+window locations, `which-key-show-remaining-keys`, paging prefixes, and evil and god-mode
+support.
+
+- **Source size:** 226 lines
+- **Function-like definitions indexed:** 3
+- **Variable/value definitions indexed:** 42
+- **Function names:** `which-key--update`, `which-key-add-key-based-replacements`, `which-key--show-command-documentation`
+- **Value names:** `which-key-idle-delay`, `which-key-idle-secondary-delay`, `which-key-echo-keystrokes`, `which-key-max-description-length`, `which-key-min-column-description-width`, `which-key-add-column-padding`, `which-key-unicode-correction`, `which-key-separator`, `which-key-ellipsis`, `which-key-prefix-prefix`, `which-key-replacement-alist`, `which-key-allow-multiple-replacements`, `which-key-show-docstrings`, `which-key-highlighted-command-list`, `which-key-special-keys`, `which-key-buffer-name`, `which-key-init-buffer-hook`, `which-key-show-prefix`, `which-key-min-display-lines`, `which-key-max-display-columns`, `which-key-side-window-location`, `which-key-side-window-max-width`, `which-key-side-window-max-height`, `which-key-sort-order`, `which-key-sort-uppercase-first`, `which-key-use-C-h-commands`, `which-key-show-early-on-C-h`, `which-key-allow-regexps`, `which-key-inhibit-regexps`, `which-key-inhibit`, `which-key-lighter`, `which-key-show-doc`, `which-key-show-doc-key`, `which-key--prefix-title-alist`, `which-key--keymap-names`, `which-key-mode--enabled`, `which-key--timer`, `which-key--secondary-timer-active`, `which-key--echo-keystrokes-backup`, `which-key--stop-timer`, `which-key--start-timer`, `which-key-mode`
 
 ## Appendix B. Theme inventory
 
@@ -2781,7 +2859,8 @@ which invariants are important enough not to trust to memory.
 - `tests/treesit-explorer.sh` — Tree-sitter/highlighting behavior. (27 lines)
 - `tests/treesit-query-literals.sh` — Tree-sitter/highlighting behavior. (13 lines)
 - `tests/vulkan-validation-policy.sh` — Shell integration/regression driver. (13 lines)
-- `tests/which-key.mon` — Keymap/interactive dispatch and styled echo-area key behavior. (123 lines)
+- `tests/which-key.mon` — Popup layout, faces, window and command dispatch, and styled echo-area key behavior.
+- `tests/which-key-ui.sh` — The popup with real keys.
 - `tests/window-command-monad.mon` — Frame/window behavior. (11 lines)
 
 ## Appendix F. Header/API index
@@ -3204,7 +3283,6 @@ included because this is currently a single-repository editor, not a frozen SDK.
 - **`lisp_mark_interactive_procedure`** — `void lisp_mark_interactive_procedure(Lisp procedure, const char *name);`
 - **`lisp_lookup_definition_is_command`** — `bool lisp_lookup_definition_is_command(const char *name);`
 - **`lisp_lookup_canonical_command`** — `Lisp lisp_lookup_canonical_command(const char *name, bool *found);`
-- **`lisp_which_key_dispatch_command`** — `bool lisp_which_key_dispatch_command(Buffer *buffer, size_t position);`
 - **`lisp_command_names`** — `Lisp lisp_command_names(void);`
 - **`lisp_set_property`** — `void lisp_set_property(Lisp obj, const char *key, Lisp value);`
 - **`lisp_property`** — `Lisp lisp_property(Lisp obj, const char *key, bool *found);`

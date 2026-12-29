@@ -18,6 +18,9 @@ typedef struct {
 
 /* That of the running command, `current-prefix-arg' in Lisp. */
 PrefixArg prefix_arg(void);
+/* The argument typed for the next command. */
+PrefixArg prefix_arg_prepared(void);
+void prefix_arg_prepare(PrefixArg argument);
 void prefix_arg_set(PrefixArg argument);
 int get_prefix_arg(void); /* As a number: 1 for none */
 void set_prefix_arg(int value);

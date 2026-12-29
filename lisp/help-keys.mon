@@ -1,0 +1,124 @@
+;;; help-keys.mon --- help about keys and commands, after help.el  -*- mode: monad -*-
+
+(defun help--command-name (binding)
+  "Return the name of the command BINDING, or nil if it has none."
+  (let ((name (cond ((null binding) nil)
+                    ((symbolp binding) (symbol-name binding))
+                    ((functionp binding) (format "%s" (procedure-name binding)))
+                    (t nil))))
+    (if (or (null name) (equal name "") (equal name "nil")) nil name)))
+
+(defun help--keymap-description (command)
+  "Return the keys that run COMMAND, a symbol, as a list of strings."
+  (let ((name (symbol-name command)) (keys nil))
+    (dolist (entry (keychord-bindings))
+      (when (equal (help--command-name (key-binding (car entry))) name)
+        (unless (member (car entry) keys)
+          (setq keys (cons (car entry) keys)))))
+    (sort keys (lambda (a b) (or (< (length a) (length b))
+                                 (and (= (length a) (length b))
+                                      (string< a b)))))))
+(define where-is-internal help--keymap-description)
+
+(defun where-is (definition &optional insert)
+  "Print message listing key sequences that invoke the command DEFINITION.
+If INSERT (the prefix arg) is non-nil, insert the message in the buffer."
+  (interactive (list (read-command "Where is command: ") current-prefix-arg))
+  (let* ((keys (where-is-internal definition))
+         (text (if keys
+                   (format "%s is on %s" definition (mapconcat 'identity keys ", "))
+                 (format "%s is not on any key" definition))))
+    (if insert (insert text) (message "%s" text))))
+
+(defun describe-key (&optional key)
+  "Display documentation of the function invoked by KEY.
+KEY is a string, as in \"C-x C-f\"."
+  (interactive (list (read-key-sequence
+                      "Describe the following key, mouse click, or menu item: ")))
+  (let* ((binding (key-binding key)) (name (help--command-name binding)))
+    (cond ((null binding) (message "%s is undefined" key))
+          ((and name (fboundp (intern name)))
+           (describe-function (intern name))
+           (message "%s runs the command %s" key name))
+          (t (message "%s runs an anonymous command" key)))))
+
+(defun describe-command (command)
+  "Display the full documentation of COMMAND (a symbol)."
+  (interactive (list (read-command "Describe command: ")))
+  (describe-function command))
+
+(defun describe-symbol (symbol)
+  "Display the full documentation of SYMBOL.
+Will show the info of SYMBOL as a function, variable, and/or face."
+  (interactive
+   (list (let ((at (symbol-at-point)))
+           (intern (completing-read
+                    (if at (format "Describe symbol (default %s): " at)
+                      "Describe symbol: ")
+                    (append (mapcar (lambda (c) (format "%s" c))
+                                    (%find-function-completion-candidates))
+                            (mapcar (lambda (c) (format "%s" c))
+                                    (%find-variable-completion-candidates)))
+                    nil nil nil nil (and at (format "%s" at)))))))
+  (cond ((fboundp symbol) (describe-function symbol))
+        ((boundp symbol) (describe-variable symbol))
+        ((member (format "%s" symbol)
+                 (mapcar (lambda (c) (format "%s" c)) (face-names)))
+         (describe-face symbol))
+        (t (user-error "Symbol `%s' has no definition" symbol))))
+
+(defun view-lossage ()
+  "Display last few input keystrokes and the commands run."
+  (interactive)
+  (let ((keys (recent-keys)) (text "") (column 0))
+    (dolist (key keys)
+      (when (> (+ column (length key) 1) 76)
+        (setq text (concat text "\n"))
+        (setq column 0))
+      (setq text (concat text " " key))
+      (setq column (+ column (length key) 1)))
+    (help-display-report
+     (concat text "\n\n[back]\n"))))
+
+(defun view-echo-area-messages ()
+  "View the log of recent echo-area messages: the `*Messages*' buffer."
+  (interactive)
+  (let ((buffer (get-buffer-create "*Messages*")))
+    (display-buffer buffer)
+    (let ((window (get-buffer-window buffer)))
+      (when window
+        (with-current-buffer buffer (set-window-point window (point-max)))))))
+
+(defun display-local-help (&optional arg)
+  "Display local help in the echo area."
+  (interactive "P")
+  (let ((text (get-text-property (point) 'help-echo)))
+    (message "%s" (if (stringp text) text "No local help at point"))))
+
+(defun help-quit ()
+  "Just exit from the Help command's command loop."
+  (interactive)
+  nil)
+
+(defun describe-syntax ()
+  "Describe the syntax of the character after point."
+  (interactive)
+  (if (eobp) (user-error "End of buffer")
+    (message "%s has the syntax %s" (char-to-string (following-char))
+             (let ((class (char-syntax (following-char))))
+               (cond ((eq class ?w) "word") ((eq class ?_) "symbol")
+                     ((eq class ?\() "open") ((eq class ?\)) "close")
+                     ((eq class ?\") "string") ((eq class ?\s) "whitespace")
+                     ((eq class ?<) "comment start") ((eq class ?>) "comment end")
+                     ((eq class ?\\) "escape") ((eq class ?') "prefix")
+                     (t "punctuation"))))))
+
+(defun about-emacs ()
+  "Display the about page."
+  (interactive)
+  (help-display-report
+   (concat "Glemax\n======\n\n"
+           "An Emacs drawn by the GPU, extended in Monad.\n\n"
+           "C-h t  the tutorial\nC-h b  all key bindings\n"
+           "C-h k  what a key does\nC-h f  what a function does\n"
+           "C-h m  the modes of this buffer\n")))

@@ -1,4 +1,8 @@
+#include "hooks.h"
+#include "text_input.h"
 #include "buffer.h"
+#include "keystrokes.h"
+#include "which_key.h"
 #include "context.h"
 #include "edit.h"
 #include "faces.h"
@@ -13,10 +17,11 @@
 #include "modeline.h"
 #include "modeline_drag.h"
 #include "monad_image.h"
+#include "profiler_native.h"
 #include "mouse_wheel.h"
 #include "obsidian.h"
 #include "paren.h"
-#include "render_scheduler.h"
+#include "event_loop.h"
 #include "renderer.h"
 #include "trace.h"
 #include "util.h"
@@ -195,7 +200,7 @@ static void key_hotpath_profile_start(void) {
   edit_reset_hotpath_profile();
   buffer_reset_hotpath_profile();
   undo_reset_hotpath_profile();
-  lisp_reset_hook_hotpath_profile();
+  hooks_reset_profile();
   lisp_reset_interactive_hotpath_profile();
   glemax_monad_image_reset_binding_enumeration_count();
 }
@@ -220,6 +225,7 @@ static LispBindingCache this_command_binding;
 static LispBindingCache this_command_event_binding;
 static LispBindingCache last_command_binding;
 static LispBindingCache last_command_event_binding;
+static LispBindingCache last_nonmenu_event_binding;
 static LispBindingCache pointer_visible_binding;
 static const char *binding_command_name(const KeyChordBinding *binding,
                                         Lisp command, char **owned);
@@ -230,6 +236,8 @@ static const char *binding_command_name(const KeyChordBinding *binding,
  * that borrowed entry across user code. */
 typedef struct {
   Lisp command;
+  size_t point; // Before the command
+  Buffer *buffer;
   char *long_name;
   char inline_name[128];
   uint64_t event_start_ns;
@@ -267,6 +275,8 @@ key_command_snapshot_push(const KeyChordBinding *binding) {
   KeyCommandSnapshot *snapshot =
       &key_command_snapshots[key_command_snapshot_count++];
   snapshot->command = lisp_own(command);
+  snapshot->point = current_buffer ? current_buffer->pt : 0;
+  snapshot->buffer = current_buffer;
   snapshot->long_name = long_name;
   if (long_name)
     memcpy(long_name, name, name_length + 1);
@@ -317,14 +327,24 @@ static const char *binding_command_name(const KeyChordBinding *binding,
 /* The key that ended the sequence NOTATION. */
 static const char *final_key(const char *notation) {
   const char *space = notation ? strrchr(notation, ' ') : NULL;
-  return space && space[1] ? space + 1 : notation;
+  const char *key = space && space[1] ? space + 1 : notation;
+  return key && *key == TYPED_KEY ? typed_text() : key;
 }
 
 static void define_event(LispBindingCache *binding, const char *variable,
                          const char *key) {
-  bool character = key && key[0] && !key[1];
+  /* As in Emacs, a key that types a character is this character. */
+  static const struct {
+    const char *name;
+    int character;
+  } named[] = {{"RET", 13}, {"TAB", 9}, {"SPC", 32}, {"ESC", 27}, {"DEL", 127}};
+  int character = key && key[0] && !key[1] ? (unsigned char)key[0] : 0;
+  for (size_t i = 0; key && !character && i < sizeof(named) / sizeof(*named);
+       i++)
+    if (strcmp(key, named[i].name) == 0)
+      character = named[i].character;
   lisp_c_define_cached(binding, variable,
-                       character ? lisp_from_char(key[0])
+                       character ? lisp_from_char(character)
                                  : lisp_from_locale_string(key ? key : ""));
 }
 
@@ -332,7 +352,14 @@ static void before_keychord_hook(const char *notation,
                                  KeyChordBinding *binding) {
   uint64_t profile_start =
       key_hotpath_profile.enabled ? key_hotpath_now_ns() : 0;
+  glemax_profile_leave(0);
+  glemax_forget_error();
+  (void)glemax_profile_enter("command-execute");
+  if (binding && binding->action_type == ACTION_C_FUNCTION &&
+      binding->command_name)
+    (void)glemax_profile_enter(binding->command_name);
   clear_minibuffer_message();
+  which_key_hide();
   // Reset idle timers before dispatching the command.  Show Paren uses a
   // repeating idle timer and must wait for a genuinely quiet editor.
   lisp_note_activity();
@@ -348,9 +375,13 @@ static void before_keychord_hook(const char *notation,
   if (key_hotpath_profile.enabled)
     key_hotpath_profile.before_state_ns += phase - profile_start;
 
+  static LispBindingCache this_command_keys_binding;
+  lisp_c_define_cached(&this_command_keys_binding, "this-command--keys",
+                       lisp_string(notation ? notation : ""));
   notation = final_key(notation);
   define_event(&this_command_event_binding, "this-command-event", notation);
   define_event(&last_command_event_binding, "last-command-event", notation);
+  define_event(&last_nonmenu_event_binding, "last-nonmenu-event", notation);
   if (key_hotpath_profile.enabled) {
     uint64_t now = key_hotpath_now_ns();
     key_hotpath_profile.before_event_ns += now - phase;
@@ -359,7 +390,7 @@ static void before_keychord_hook(const char *notation,
 
   // Match Emacs' command-loop ordering.  Transient keymaps use this hook
   // after the command has been selected but before it is invoked.
-  run_scheme_hook("pre-command-hook");
+  run_hook("pre-command-hook");
   /* A pre-command hook may itself enter a recursive edit, moving the
    * snapshot stack. Reacquire the top frame before using its inline name. */
   snapshot = key_command_snapshot_count
@@ -399,6 +430,7 @@ static void before_keychord_hook(const char *notation,
 static void after_keychord_hook(const char *notation,
                                 KeyChordBinding *binding) {
   (void)binding; /* The entry may have changed during a recursive edit. */
+  glemax_profile_leave(1);
   KeyCommandSnapshot *dispatch_snapshot =
       key_command_snapshot_count
           ? &key_command_snapshots[key_command_snapshot_count - 1]
@@ -414,6 +446,12 @@ static void after_keychord_hook(const char *notation,
   uint64_t profile_start =
       key_hotpath_profile.enabled ? key_hotpath_now_ns() : 0;
   reset_cursor_blink(current_buffer);
+  if (selected_frame && selected_frame->wm.selected &&
+      !selected_frame->wm.selected->is_minibuffer)
+    buffer_note_visited(selected_frame->wm.selected->buffer);
+  if (dispatch_snapshot && dispatch_snapshot->buffer == current_buffer &&
+      !lisp_get_bool("disable-point-adjustment", false))
+    leave_hidden_text(dispatch_snapshot->point);
   uint64_t view_phase = key_hotpath_profile.enabled ? key_hotpath_now_ns() : 0;
   if (key_hotpath_profile.enabled)
     key_hotpath_profile.after_reset_blink_ns =
@@ -462,7 +500,8 @@ static void after_keychord_hook(const char *notation,
     phase = now;
   }
 
-  last_command_was_kill = is_kill_command_name(command_name);
+  last_command_was_kill = killed_by_this_command;
+  killed_by_this_command = false;
   last_command = command;
   lisp_c_define_cached(&last_command_binding, "last-command",
                        lisp_own(last_command));
@@ -480,13 +519,13 @@ static void after_keychord_hook(const char *notation,
                           command_name_is(command_name, "undo-only");
 
   // Run post-command-hook
-  run_scheme_hook("post-command-hook");
+  run_hook("post-command-hook");
   prefix_arg_end_command();
   // This event is limited to key-dispatched commands.  UI pointer events also
   // use post-command-hook for renderer refreshes and must not replay command
   // documentation from the previous key.
   Lisp command_documentation = lisp_procedure_documentation(command);
-  run_scheme_hook1("post-key-command-hook", command_documentation);
+  run_hook1("post-key-command-hook", command_documentation);
   lisp_drop(&command_documentation);
 
   if (key_hotpath_profile.enabled) {
@@ -506,7 +545,7 @@ static void after_keychord_hook(const char *notation,
           profile_snapshot ? profile_snapshot->command_start_ns : 0;
       fprintf(stderr,
               "key-event key=%s command=%s before_ms=%.3f command_ms=%.3f "
-              "after_ms=%.3f total_ms=%.3f\n",
+              "after_ms=%.3f (point %.3f scroll %.3f) total_ms=%.3f\n",
               notation ? notation : "?", name ? name : "<unbound>",
               (command_start >= event_start
                    ? (command_start - event_start) / 1000000.0
@@ -515,12 +554,15 @@ static void after_keychord_hook(const char *notation,
                    ? (command_end_ns - command_start) / 1000000.0
                    : 0.0),
               (now - profile_start) / 1000000.0,
+              key_hotpath_profile.after_reset_blink_ns / 1000000.0,
+              key_hotpath_profile.after_scroll_ns / 1000000.0,
               (event_start && now >= event_start
                    ? (now - event_start) / 1000000.0
                    : 0.0));
     }
   }
   key_command_snapshot_pop();
+  glemax_profile_leave(0);
 }
 
 /* What happens around the commands that keys run, with or without a window. */
@@ -608,7 +650,7 @@ static void click_mode_line(Window *window, float x, int button) {
   }
   selected_frame->mode_line_hover = NULL;
   lisp_note_activity();
-  run_scheme_hook("post-command-hook");
+  run_hook("post-command-hook");
 }
 
 /* Highlight the mode line text under the pointer and explain it. */
@@ -924,7 +966,7 @@ static bool restore_divider_positions() {
   return true;
 }
 
-static void mouse_button_callback(int button, int action, int mods) {
+static void handle_mouse_button(int button, int action, int mods) {
   (void)mods;
   if ((button == MOUSE_BUTTON_MIDDLE || button == MOUSE_BUTTON_RIGHT) &&
       action == RELEASE) {
@@ -1057,7 +1099,7 @@ static void mouse_button_callback(int button, int action, int mods) {
         if (textprop_activate_button(clicked_window->buffer,
                                      clicked_window->buffer->pt)) {
           lisp_note_activity();
-          run_scheme_hook("post-command-hook");
+          run_hook("post-command-hook");
           return;
         }
 
@@ -1066,17 +1108,17 @@ static void mouse_button_callback(int button, int action, int mods) {
             minibuffer_vertico_mouse_select_at_point()) {
           minibuffer_complete_and_exit();
           lisp_note_activity();
-          run_scheme_hook("post-command-hook");
+          run_hook("post-command-hook");
           return;
         }
 
         // Which-Key descriptions carry a canonical command name. Resolve and
         // invoke it after restoring the source window, just like completing
         // the corresponding key sequence.
-        if (lisp_which_key_dispatch_command(clicked_window->buffer,
+        if (which_key_run_command_at(clicked_window->buffer,
                                             clicked_window->buffer->pt)) {
           lisp_note_activity();
-          run_scheme_hook("post-command-hook");
+          run_hook("post-command-hook");
           return;
         }
 
@@ -1090,7 +1132,7 @@ static void mouse_button_callback(int button, int action, int mods) {
           dragging_selection_window = NULL;
           reset_cursor_blink(clicked_window->buffer);
           lisp_note_activity();
-          run_scheme_hook("post-command-hook");
+          run_hook("post-command-hook");
           return;
         }
 
@@ -1107,7 +1149,7 @@ static void mouse_button_callback(int button, int action, int mods) {
         // Run the same post-command path as keyboard movement so Show
         // Paren updates after the click has settled.
         lisp_note_activity();
-        run_scheme_hook("post-command-hook");
+        run_hook("post-command-hook");
       }
     } else if (action == RELEASE) {
       if (is_dragging_selection) {
@@ -1164,7 +1206,7 @@ static void mouse_button_callback(int button, int action, int mods) {
                   current_buffer->pt, current_buffer->region.mark,
                   current_buffer->region.active ? 1 : 0);
         lisp_note_activity();
-        run_scheme_hook("post-command-hook");
+        run_hook("post-command-hook");
       }
 
       // Handle window selection on release for draggable modelines
@@ -1202,7 +1244,7 @@ static void mouse_button_callback(int button, int action, int mods) {
   reset_cursor_blink(current_buffer);
 }
 
-static void scroll_callback(double xoffset, double yoffset) {
+static void handle_scroll(double xoffset, double yoffset) {
   TRACE_SCOPE(TRACE_MOUSE_WHEEL);
   (void)xoffset;
   // Get mouse position
@@ -1331,7 +1373,7 @@ static float snap_delta_to_char_width(float delta, float char_width,
 // min-width or min-height, it doesn't work really nice rn
 // TODO Fix cursor hiding after we move at least once
 // on a window divider thus changing the cursor
-static void cursor_pos_callback(double xpos, double ypos) {
+static void handle_cursor_pos(double xpos, double ypos) {
   bool profile_selection_drag =
       is_dragging_selection && getenv("GLEMAX_PROFILE_MOUSE_DRAG");
   double drag_callback_start =
@@ -1417,7 +1459,7 @@ static void cursor_pos_callback(double xpos, double ypos) {
         selection_drag_extend_total_ms += (now - drag_phase_start) * 1000.0;
         drag_phase_start = now;
       }
-      run_scheme_hook("post-command-hook");
+      run_hook("post-command-hook");
       if (profile_selection_drag) {
         double now = monotonic_seconds();
         selection_drag_hook_total_ms += (now - drag_phase_start) * 1000.0;
@@ -1606,6 +1648,8 @@ static void window_resize_callback(int width, int height) {
   if (!f)
     f = selected_frame;
 
+  if (f == selected_frame && (f->width != width || f->height != height))
+    which_key_hide();
   f->height = height;
   f->width = width;
 
@@ -1972,7 +2016,10 @@ static Lisp batch_ops_body(void *data) {
   return LISP_UNSPECIFIED;
 }
 
-static void run_kill_glemax_hook(void) { run_scheme_hook("kill-glemax-hook"); }
+static void run_kill_glemax_hook(void) {
+  run_hook("kill-emacs-hook");
+  run_hook("kill-glemax-hook"); /* Its older name here */
+}
 
 // The headless startup path: same editor state as the GUI — buffers, faces,
 // frame, window tree, Monad bindings — minus everything that needs a GPU, an
@@ -1988,7 +2035,7 @@ static int batch_main(void) {
   {
     TRACE_SCOPE(TRACE_BATCH_BUFS);
     scratch_buffer = buffer_create("*scratch*");
-    minibuf = buffer_create("minibuf");
+    minibuf = buffer_create(" *Minibuf-0*");
     messages = buffer_create("*Messages*");
   }
   (void)minibuf;
@@ -2035,6 +2082,9 @@ static int batch_main(void) {
   init_draw_cache();
   profile_draw_config_hotpath();
 
+  init_text_input();
+  init_function_keys();
+  init_keystrokes();
   register_command_loop();
   if (getenv("GLEMAX_PROFILE_KEY_HOTPATH")) {
     key_hotpath_profile_start();
@@ -2055,18 +2105,19 @@ static int batch_main(void) {
   Lisp cla = LISP_NIL;
   for (int i = g_argc - 1; i >= 0; i--)
     cla = lisp_cons(lisp_from_locale_string(g_argv[i]), cla);
-  lisp_c_define("command-line-args", cla);
   lisp_gc_protect_object(cla);
+  lisp_c_define("command-line-args", cla);
 
   Lisp argv_list = LISP_NIL;
   for (int i = batch_op_count - 1; i >= 0; i--)
     if (batch_ops[i].kind == OP_ARGV)
       argv_list =
           lisp_cons(lisp_from_locale_string(batch_ops[i].arg), argv_list);
-  lisp_c_define("argv", argv_list);
   lisp_gc_protect_object(argv_list);
+  lisp_c_define("argv", argv_list);
 
   OpContext ctx = {.print_evals = false, .stop = false};
+  run_hook("after-init-hook");
   {
     TRACE_SCOPE(TRACE_BATCH_OPS);
     lisp_c_catch(LISP_T, batch_ops_body, &ctx, batch_error_handler, NULL, NULL,
@@ -2105,7 +2156,7 @@ static int batch_main(void) {
     fprintf(stderr, "key-hotpath newline_cache_fast_updates=%" PRIu64 "\n",
             newline_cache_fast_updates());
     fprintf(stderr, "key-hotpath post_self_insert_fast_skips=%" PRIu64 "\n",
-            lisp_post_self_insert_fast_skips());
+            hooks_self_insert_skips());
     fprintf(stderr, "key-hotpath shader_insert_event_reuses=%" PRIu64 "\n",
             buffer_shader_insert_event_reuses());
     fprintf(stderr, "key-hotpath undo_record_pool_allocations=%" PRIu64 "\n",
@@ -2141,7 +2192,7 @@ bool glemax_render_frames_once(void) {
   if (!head)
     return false;
 
-  modeline_frame_tick();
+  double started = getTime();
   show_paren_native_tick();
 
   // Close requests are handled before recording another frame.  Delete at
@@ -2179,8 +2230,13 @@ bool glemax_render_frames_once(void) {
     if (f->message_expiry > 0.0 && getTime() > f->message_expiry) {
       f->message_expiry = 0.0;
       message("");
+    } else if (f->message_expiry > 0.0) {
+      redraw_at(f->message_expiry);
     }
 
+    frame_update_title(f);
+
+    int profile_depth = glemax_profile_enter("redisplay_internal (C function)");
     TRACE_SCOPE(TRACE_FRAME);
     {
       TRACE_SCOPE(TRACE_BEGIN_FRAME);
@@ -2209,6 +2265,10 @@ bool glemax_render_frames_once(void) {
       TRACE_SCOPE(TRACE_END_FRAME);
       obs_end_frame(f->oswin);
     }
+    glemax_profile_leave(profile_depth);
+    /* A new size is taken once it has stopped changing. */
+    if (f->oswin->framebufferResized || f->oswin->swapchainOutOfDate)
+      redraw_soon();
     if (glemax_trace_enabled) {
       ObsFrameProfile profile = {0};
       obs_frame_profile_get(&profile);
@@ -2233,7 +2293,42 @@ bool glemax_render_frames_once(void) {
     obs_window_set_current(saved_oswin);
     f = f->next_frame;
   } while (f && f != head);
+  modeline_note_frame(getTime() - started);
   return true;
+}
+
+/* Nothing catches an error above these: it would end the editor. */
+typedef struct {
+  int button, action, mods;
+  double x, y;
+} MouseEvent;
+
+static void run_mouse_button(void *data) {
+  const MouseEvent *event = data;
+  handle_mouse_button(event->button, event->action, event->mods);
+}
+
+static void run_scroll(void *data) {
+  const MouseEvent *event = data;
+  handle_scroll(event->x, event->y);
+}
+
+static void run_cursor_pos(void *data) {
+  const MouseEvent *event = data;
+  handle_cursor_pos(event->x, event->y);
+}
+
+static void mouse_button_callback(int button, int action, int mods) {
+  lisp_run_event(run_mouse_button,
+                 &(MouseEvent){.button = button, .action = action, .mods = mods});
+}
+
+static void scroll_callback(double x, double y) {
+  lisp_run_event(run_scroll, &(MouseEvent){.x = x, .y = y});
+}
+
+static void cursor_pos_callback(double x, double y) {
+  lisp_run_event(run_cursor_pos, &(MouseEvent){.x = x, .y = y});
 }
 
 static void inner_main(void *data, int argc, char **argv) {
@@ -2255,7 +2350,11 @@ static void inner_main(void *data, int argc, char **argv) {
     startup_phase = now;
   }
 
+  /* So that the debugger can tell how an error came about. */
+  profiler_keep_call_stack(!batch_mode);
+
   if (batch_mode) {
+    lisp_set_value(lisp_symbol("noninteractive"), lisp_own(LISP_T));
     // Headless: no window, no Vulkan, no X11, no cursor timers.  The
     // editor data model (buffers, faces, frame, windows, Monad) is built
     // exactly as in the GUI so scripts see the same editor.
@@ -2283,11 +2382,15 @@ static void inner_main(void *data, int argc, char **argv) {
   registerScrollCallback(scroll_callback);
   register_command_loop();
 
+  init_text_input();
+  text_input_attach(obs_window_glfw(context.primary));
+  init_function_keys();
   register_raw_key_interceptor(quoted_insert_interceptor);
   register_raw_key_interceptor(describe_key_interceptor);
+  init_keystrokes();
 
   Buffer *scratch_buffer = buffer_create("*scratch*");
-  Buffer *minibuf = buffer_create("minibuf");
+  Buffer *minibuf = buffer_create(" *Minibuf-0*");
   Buffer *messages = buffer_create("*Messages*");
   (void)messages;
 
@@ -2327,12 +2430,16 @@ static void inner_main(void *data, int argc, char **argv) {
   // Run the command-line ops now that every procedure is registered.  This
   // is the scripting entry point: `glemax -e '(insert "hi")'`.  GUI startup
   // evals keep printing their value, as they always have.
+  run_hook("after-init-hook");
   {
     TRACE_SCOPE(TRACE_SETUP);
     OpContext ctx = {.print_evals = true, .stop = false};
     lisp_c_catch(LISP_T, batch_ops_body, &ctx, batch_error_handler, NULL, NULL,
                  NULL);
   }
+
+  run_hook("emacs-startup-hook");
+  run_hook("window-setup-hook");
 
   bool resize_pixelwise = lisp_get_bool("frame-resize-pixelwise", false);
   if (!resize_pixelwise && selected_frame->oswin) {
@@ -2344,38 +2451,9 @@ static void inner_main(void *data, int argc, char **argv) {
         selected_frame->line_height);
   }
 
-  RenderScheduler render_scheduler;
-  render_scheduler_init(&render_scheduler);
-
-  while (!should_quit && live_frame_count() > 0) {
-    // Input is always drained before presentation.  Rendering is uncapped
-    // by default; GLEMAX_MAX_FPS opts into a ceiling instead of silently
-    // forcing every display down to 60 Hz.
-    update_input();
-    obs_poll_events();
-
-    double now = render_scheduler_now();
-    if (render_scheduler_frame_due(&render_scheduler, now)) {
-      if (!glemax_render_frames_once())
-        break;
-      render_scheduler_note_frame(&render_scheduler, render_scheduler_now());
-    }
-
-    now = render_scheduler_now();
-    if (render_scheduler_timer_due(&render_scheduler, now)) {
-      call_scheme_procedure("timer-event-handler");
-      render_scheduler_note_timer(&render_scheduler, render_scheduler_now());
-    }
-
-    if (render_scheduler_benchmark_done(&render_scheduler,
-                                        render_scheduler_now()))
-      should_quit = true;
-
-    double wait_seconds = render_scheduler_wait_seconds(&render_scheduler,
-                                                        render_scheduler_now());
-    if (wait_seconds > 0.0)
-      obs_wait_events_timeout(wait_seconds);
-  }
+  event_loop_init();
+  while (event_loop_step())
+    ;
 
   // Run kill-glemax-hook before cleanup
   run_kill_glemax_hook();

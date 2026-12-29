@@ -26,7 +26,7 @@ line while MODE is on.  See `mode-line-format'.")
 (define (minor-mode-info-disable-hook info) (assq-ref info 'disable-hook))
 (define (minor-mode-info-global? info)      (assq-ref info 'global?))
 
-(define (register-minor-mode [mode-symbol : Symbol] info)
+(define (register-minor-mode mode-symbol info)
   "Register a minor mode with its metadata."
   (setq minor-mode-table (acons mode-symbol info minor-mode-table))
   (let ([lighter (minor-mode-info-lighter info)])
@@ -39,26 +39,6 @@ line while MODE is on.  See `mode-line-format'.")
   "Get metadata for a minor mode."
   (assq-ref minor-mode-table mode-symbol))
 
-
-(define (parse-minor-mode-options options)
-  "Parse keyword options for define-minor-mode."
-  (letrec ([loop (lambda (opts result)
-    (if (nil? opts)
-        result
-        (let ([key (car opts)])
-          (cond
-           [(eq? key ':lighter)
-            (loop (cddr opts) (acons 'lighter (cadr opts) result))]
-           [(eq? key ':keymap)
-            (loop (cddr opts) (acons 'keymap (cadr opts) result))]
-           [(eq? key ':enable-hook)
-            (loop (cddr opts) (acons 'enable-hook (cadr opts) result))]
-           [(eq? key ':disable-hook)
-            (loop (cddr opts) (acons 'disable-hook (cadr opts) result))]
-           [(eq? key ':global)
-            (loop (cddr opts) (acons 'global (cadr opts) result))]
-           [else
-           (acons 'body opts result)]))))]) (loop options '())))
 
 (define (minor-mode-enable [mode-symbol : Symbol] info global? body)
   "Enable a minor mode."
@@ -91,11 +71,13 @@ line while MODE is on.  See `mode-line-format'.")
   "Toggle or set a minor mode state."
   (let* ([info (get-minor-mode-info mode-symbol)]
          [global? (and info (minor-mode-info-global? info))]
-         [current-value
+         [value
           (if global?
               (let ([var (module-variable (current-module) mode-symbol)])
                 (if var (variable-ref var) f))
               (buffer-local-value mode-symbol (current-buffer)))]
+         ;; Until it is first turned on, the variable is the command.
+         [current-value (and value (not (procedure? value)))]
          [new-value
           (cond
            [(eq? arg 'toggle) (not current-value)]
@@ -118,3 +100,76 @@ line while MODE is on.  See `mode-line-format'.")
   "Return list of active minor modes in BUF (or current buffer)."
   (let ([buffer (if (nil? buf) (current-buffer) (car buf))])
     (active-minor-modes-list buffer)))
+
+;;; What `define-minor-mode' turns into
+
+(defvar minor-mode--global nil "Minor modes that are on in all buffers.")
+
+(defun minor-mode--keymap (value)
+  "Return VALUE, a keymap or an alist of keys and commands, as a keymap."
+  (if (pair? value)
+      (let ((map (make-sparse-keymap)))
+        (dolist (binding value) (define-key map (car binding) (cdr binding)))
+        map)
+    value))
+
+(defvar minor-mode--global-modes nil "Every minor mode that is global.")
+
+(defun minor-mode--register (mode lighter global)
+  (when global (setq minor-mode--global-modes (cons mode minor-mode--global-modes)))
+  (register-minor-mode mode (make-minor-mode-info lighter nil nil nil global)))
+
+(defun minor-mode--enter-buffer ()
+  "Turn on the global modes in the current buffer."
+  (dolist (mode minor-mode--global) (enable-minor-mode mode (current-buffer))))
+(add-hook 'after-change-major-mode-hook 'minor-mode--enter-buffer)
+
+(defun minor-mode--set (mode on global)
+  (if global
+      (progn
+        (setq minor-mode--global
+              (if on (cons mode (delq mode minor-mode--global))
+                (delq mode minor-mode--global)))
+        (dolist (buffer (buffer-list))
+          (if on (enable-minor-mode mode buffer)
+            (disable-minor-mode mode buffer))))
+    (if on (enable-minor-mode mode (current-buffer))
+      (disable-minor-mode mode (current-buffer)))))
+
+(defun minor-mode--switch (mode arg global)
+  "Turn MODE on or off as ARG says, and return whether it is on.
+With `toggle' for ARG that changes; a number turns it on if it is positive,
+and nil turns it on."
+  (let ((on (cond ((eq arg 'toggle)
+                   (not (if global (memq mode minor-mode--global)
+                          (minor-mode-active? mode (current-buffer)))))
+                  ((Number? arg) (> arg 0))
+                  ((pair? arg) (> (car arg) 0))
+                  (t t))))
+    (minor-mode--set mode on global)
+    (force-mode-line-update)
+    (if on t nil)))
+
+(defun minor-mode--report (mode arg on)
+  "Say whether MODE is on if ARG shows that the user has changed that."
+  (when (eq arg 'toggle)
+    (message "%s mode %s%s"
+             (capitalize (replace-regexp-in-string "-mode$" "" (symbol-name mode)))
+             (if on "enabled" "disabled")
+             (if (memq mode minor-mode--global-modes) ""
+               " in current buffer"))))
+
+(defun minor-mode--globalize (local turn-on on)
+  "Turn the mode LOCAL on, by calling TURN-ON, or off in all buffers."
+  (if on (add-hook 'after-change-major-mode-hook turn-on)
+    (remove-hook 'after-change-major-mode-hook turn-on))
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (if on (funcall turn-on) (funcall local -1)))))
+
+(defun minor-mode--value (mode)
+  "Return t if MODE is on here: what the variable of that name says in Emacs."
+  (if (cond ((eq mode 'font-lock-mode) (font-lock--on-p))
+            ((memq mode minor-mode--global) t)
+            (t (minor-mode-active? mode (current-buffer))))
+      t nil))

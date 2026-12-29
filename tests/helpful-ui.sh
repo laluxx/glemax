@@ -25,7 +25,7 @@ trap cleanup EXIT INT TERM
 pid=$!
 
 for _ in $(seq 1 100); do
-    [ -f "$root/build/test/helpful-ui-pass" ] && break
+    [ -s "$root/build/test/helpful-ui-pass" ] && break
     sleep 0.1
 done
 if ! grep -q '^ok: Helpful navigation, command Apropos, and mode links render in GUI$' \

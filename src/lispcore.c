@@ -2,13 +2,18 @@
  * value helpers, global environment, definition index, property registry,
  * the error protocol, printing, and the reader. */
 
+#include "string_props.h"
+#include "marker.h"
 #include "buffer.h"
+#include "condition.h"
 #include "lisp_internal.h"
+#include "tables.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include <time.h>
 
@@ -229,6 +234,8 @@ Lisp lisp_string(const char *utf8) {
 Lisp lisp_symbol(const char *name) {
   Lisp value = NULL;
   monad_error_t error = {0};
+  if (!name || !*name) /* Emacs has such a symbol, `##' */
+    lisp_errorf("intern", "A symbol without a name");
   if (monad_value_intern_symbol(lisp_space(), name, &value, &error) != MONAD_OK)
     die("could not intern symbol", &error);
   return value;
@@ -287,7 +294,8 @@ bool lisp_true_p(Lisp v) {
     if (name && (!strcmp(name, "False") || !strcmp(name, "false")))
       return false;
   }
-  return monad_value_is_true(v);
+  /* Numbers are true, even 0. */
+  return lisp_is_number(v) || monad_value_is_true(v);
 }
 /* False is another name for nil, which Monad code returns as a boolean. */
 bool lisp_nil_p(Lisp v) {
@@ -496,8 +504,12 @@ bool lisp_equal(Lisp a, Lisp b) {
     a = lisp_cdr_borrowed(a);
     b = lisp_cdr_borrowed(b);
   }
-  if (lisp_eq(a, b))
+  if (lisp_eq(a, b) || vector_equal(a, b))
     return true;
+  Marker *marker = marker_of(a), *other = marker ? marker_of(b) : NULL;
+  if (other)
+    return marker->buffer == other->buffer &&
+           marker->position == other->position;
   int equal = 0;
   monad_error_t error = {0};
   if (monad_value_equal(a, b, &equal, &error) != MONAD_OK)
@@ -543,6 +555,13 @@ const char *lisp_throw_key;
 char *lisp_throw_message;
 Lisp lisp_throw_data;
 
+static bool signaling_again;
+
+void lisp_throw_again(const char *key, Lisp data, char *message) {
+  signaling_again = true;
+  lisp_throw_with_message(key, data, message);
+}
+
 static void throw_impl(const char *key, Lisp data, char *message_owned) {
   /* message_owned (may be NULL) replaces any previous preformatted
    * message; passing NULL clears it. */
@@ -562,6 +581,10 @@ static void throw_impl(const char *key, Lisp data, char *message_owned) {
     free(rendered);
     exit(255);
   }
+  if (!signaling_again && !(key && key[0] == ' ')) /* `throw' is none */
+    glemax_note_error();
+  signaling_again = false;
+  glemax_profile_leave(lisp_protected_top->calls);
   longjmp(lisp_protected_top->target, 1);
 }
 
@@ -630,6 +653,7 @@ char *lisp_take_error(void) {
 char *lisp_eval_string_protected(const char *script, Lisp *result) {
   ProtectedFrame frame;
   frame.previous = lisp_protected_top;
+  frame.calls = glemax_profile_depth();
   lisp_protected_top = &frame;
   if (setjmp(frame.target)) {
     lisp_protected_top = frame.previous;
@@ -650,6 +674,7 @@ char *lisp_call_protected(Lisp proc, size_t argc, const Lisp *argv,
                           Lisp *result) {
   ProtectedFrame frame;
   frame.previous = lisp_protected_top;
+  frame.calls = glemax_profile_depth();
   lisp_protected_top = &frame;
   if (setjmp(frame.target)) {
     lisp_protected_top = frame.previous;
@@ -673,6 +698,7 @@ typedef struct DefEntry {
   Lisp procedure; /* retained when it is a procedure */
   monad_dynamic_binding_t *binding;
   bool is_command;
+  bool forgotten; /* The binding stays, but nothing looks at it */
   struct DefEntry *next;
 } DefEntry;
 
@@ -729,6 +755,7 @@ void lisp_record_definition(const char *name, monad_dynamic_binding_t *binding,
                             Lisp procedure) {
   DefEntry *entry = def_intern(name);
   entry->binding = binding;
+  entry->forgotten = false;
   if (procedure && lisp_is_procedure(procedure)) {
     lisp_ref(&entry->procedure, procedure);
   } else {
@@ -764,7 +791,16 @@ void lisp_mark_interactive_procedure(Lisp procedure, const char *name) {
    * the definition index: that both wastes image memory and makes repeated
    * startup/module loads look like a leak. */
   DefEntry *entry = def_find(name);
-  if (!entry || entry->procedure != procedure)
+  /* A primitive comes back from the image without its optional arguments:
+   * keep the one that has them, unless Monad code redefined the name. */
+  bool primitive = false;
+  if (entry && entry->procedure && entry->binding) {
+    GlemaxMonadDefinitionInfo info = {0};
+    primitive = !glemax_monad_image_definition_info(lisp_monad_image(), name,
+                                                    &info) ||
+                !info.has_source;
+  }
+  if (!primitive && (!entry || entry->procedure != procedure))
     lisp_record_definition(name, NULL, procedure);
   entry = def_find(name);
   if (entry && !entry->is_command) {
@@ -929,6 +965,9 @@ void lisp_forget_properties(Lisp obj) {
 /* ── Global environment ────────────────────────────────────────────────── */
 
 static monad_dynamic_binding_t *global_find(const char *name) {
+  DefEntry *entry = def_find(name);
+  if (entry && entry->forgotten)
+    return NULL;
   monad_dynamic_binding_t *binding = NULL;
   monad_error_t error = {0};
   monad_status_t status =
@@ -952,6 +991,7 @@ void lisp_define_procedure(const char *name, size_t min_arity, size_t max_arity,
                                      &error) != MONAD_OK)
     die("procedure registration failed", &error);
   def_intern(name)->binding = binding;
+  def_intern(name)->forgotten = false;
   if (binding) {
     Lisp proc = NULL;
     if (monad_dynamic_binding_get_function(binding, &proc, &error) ==
@@ -960,6 +1000,36 @@ void lisp_define_procedure(const char *name, size_t min_arity, size_t max_arity,
       lisp_drop(&proc);
     }
   }
+}
+
+Lisp lisp_make_function(const char *name, size_t min_arity, size_t max_arity,
+                        LispPrimitive fn, void *context) {
+  monad_dynamic_procedure_descriptor_t descriptor;
+  monad_dynamic_procedure_descriptor_init(&descriptor);
+  descriptor.name = name ? name : "lambda";
+  descriptor.docstring = "";
+  descriptor.minimum_arity = min_arity;
+  descriptor.maximum_arity = max_arity;
+  descriptor.function = fn;
+  descriptor.context = context;
+  monad_error_t error = {0};
+  Lisp function = NULL;
+  if (monad_value_make_procedure(lisp_space(), &descriptor, &function,
+                                 &error) != MONAD_OK)
+    die("procedure creation failed", &error);
+  return function;
+}
+
+void lisp_forget_definition(const char *name) {
+  DefEntry *entry = def_find(name);
+  if (!entry)
+    return;
+  lisp_unref(&entry->procedure);
+  entry->binding = NULL;
+  entry->is_command = false;
+  entry->forgotten = true;
+  def_generation++;
+  lisp_image_lookup_cache_clear();
 }
 
 char *lisp_proc_name(Lisp proc) {
@@ -983,6 +1053,7 @@ char *lisp_proc_name(Lisp proc) {
   return NULL;
 }
 
+/* This releases VALUE. */
 void lisp_define_variable_cached(LispBindingCache *cache, const char *name,
                                  Lisp value, const char *doc) {
   monad_error_t error = {0};
@@ -1003,12 +1074,15 @@ void lisp_define_variable_cached(LispBindingCache *cache, const char *name,
     if (monad_dynamic_binding_set(binding, value, &error) != MONAD_OK)
       die("variable set failed", &error);
     lisp_drop(&value);
-  } else if (monad_dynamic_define(lisp_space(), name, value, doc ? doc : "",
-                                  &binding, &error) != MONAD_OK) {
-    die("variable definition failed", &error);
+  } else {
+    if (monad_dynamic_define(lisp_space(), name, value, doc ? doc : "",
+                             &binding, &error) != MONAD_OK)
+      die("variable definition failed", &error);
+    lisp_drop(&value);
   }
   if (binding) {
     def_intern(name)->binding = binding;
+    def_intern(name)->forgotten = false;
     if (cache) {
       cache->name = name;
       cache->binding = binding;
@@ -1035,6 +1109,7 @@ void lisp_define_global_procedure_value(const char *name, Lisp proc) {
   if (binding)
     monad_dynamic_binding_set_function(binding, proc, &error);
   def_intern(name)->binding = binding;
+  def_intern(name)->forgotten = false;
   lisp_record_definition(name, binding, proc);
 }
 
@@ -1139,13 +1214,17 @@ void lisp_set_value(Lisp sym, Lisp value) {
 Lisp lisp_call(Lisp proc, size_t argc, const Lisp *argv) {
   Lisp result = NULL;
   monad_error_t error = {0};
+  int depth = glemax_profile_enter_procedure(proc);
   monad_status_t status =
       monad_value_call(lisp_space(), proc, argc, argv, &result, &error);
+  glemax_profile_leave(depth);
   if (status != MONAD_OK) {
     const char *message =
         error.message ? error.message : monad_status_name(status);
     if (strstr(message, "arity")) {
+      Lisp data = LISP_NIL;
       const char *name = NULL;
+      char described[256];
       size_t minimum = 0, maximum = 0;
       monad_error_t info_error = {0};
       if (monad_value_procedure_info(proc, &name, &minimum, &maximum,
@@ -1155,77 +1234,40 @@ Lisp lisp_call(Lisp proc, size_t argc, const Lisp *argv) {
                                                       .actual = argc,
                                                       .minimum = minimum,
                                                       .maximum = maximum};
+        snprintf(described, sizeof(described), "%s called with %zu argument%s",
+                 name && *name ? name : "A function", argc,
+                 argc == 1 ? "" : "s");
+        message = described;
+        Lisp function = lisp_symbol(name && *name ? name : "lambda");
+        Lisp number = lisp_int((int64_t)argc);
+        data = lisp_list2(function, number);
+        /* It has not begun, but as in Emacs it is the innermost call. */
+        (void)glemax_profile_enter(lisp_symbol_name(function));
+        lisp_drop(&function);
+        lisp_drop(&number);
       }
-      lisp_throw("wrong-number-of-args",
-                 lisp_list2(lisp_string(message), LISP_NIL));
+      lisp_throw_with_message("wrong-number-of-args", data, strdup(message));
     }
     if (status == MONAD_ERROR_TYPE_MISMATCH)
       lisp_throw("wrong-type-arg", lisp_list2(lisp_string(message), LISP_NIL));
-    lisp_throw("misc-error", lisp_list2(lisp_string(message), LISP_NIL));
+    condition_signal_message(message);
   }
   return result;
 }
 
 Lisp lisp_call_named(const char *name, size_t argc, const Lisp *argv) {
   monad_dynamic_binding_t *binding = global_find(name);
-  if (!binding || !monad_dynamic_binding_is_function_bound(binding))
-    lisp_throw("void-function", lisp_list1(lisp_symbol(name)));
   Lisp proc = NULL;
-  monad_error_t error = {0};
-  monad_dynamic_binding_get_function(binding, &proc, &error);
+  if (binding && monad_dynamic_binding_is_function_bound(binding)) {
+    monad_error_t error = {0};
+    monad_dynamic_binding_get_function(binding, &proc, &error);
+  } else
+    proc = lisp_lookup(name, NULL); /* Defined in Lisp */
+  if (!lisp_is_procedure(proc))
+    lisp_throw("void-function", lisp_list1(lisp_symbol(name)));
   Lisp result = lisp_call(proc, argc, argv);
   lisp_drop(&proc);
   return result;
-}
-
-void lisp_run_hook(const char *name, size_t argc, const Lisp *argv) {
-  bool found = false;
-  Lisp hook = lisp_lookup(name, &found);
-  if (!found)
-    return;
-  Lisp cursor = hook;
-  while (lisp_is_cons(cursor)) {
-    Lisp entry = lisp_car(cursor);
-    Lisp proc = entry;
-    bool proc_is_owned = false;
-    if (lisp_is_symbol(entry)) {
-      bool bound = false;
-      proc = lisp_symbol_value(entry, &bound);
-      proc_is_owned = true;
-      if (!bound || !lisp_is_procedure(proc)) {
-        lisp_drop(&proc);
-        Lisp rest = lisp_cdr(cursor);
-        lisp_drop(&entry);
-        lisp_drop(&cursor);
-        cursor = rest;
-        continue;
-      }
-    }
-    if (lisp_is_procedure(proc)) {
-      /* Tolerant: one failing hook entry does not abort the rest. */
-      LISP_PROTECT(
-          hook_frame,
-          {
-            Lisp result = lisp_call(proc, argc, argv);
-            lisp_drop(&result);
-          },
-          { lisp_take_error(); });
-    }
-    lisp_drop(&entry);
-    if (proc_is_owned)
-      lisp_drop(&proc);
-    Lisp rest = lisp_cdr(cursor);
-    lisp_drop(&cursor);
-    cursor = rest;
-  }
-  lisp_drop(&cursor);
-  lisp_drop(&hook);
-}
-
-void lisp_run_hook1(const char *name, Lisp arg) {
-  Lisp owned = lisp_own(arg);
-  lisp_run_hook(name, 1, &owned);
-  lisp_drop(&owned);
 }
 
 /* ── Printing ──────────────────────────────────────────────────────────── */
@@ -1343,7 +1385,8 @@ void lisp_write_repr(Lisp v, StrBuf *sb, bool display, int depth) {
     if (display) {
       lisp_sb_append_n(sb, bytes, byte_count);
     } else {
-      lisp_sb_append(sb, "\"");
+      bool properties = string_props_any(v);
+      lisp_sb_append(sb, properties ? "#(\"" : "\"");
       for (size_t i = 0; i < byte_count; i++) {
         char c = bytes[i];
         if (c == '"' || c == '\\')
@@ -1356,6 +1399,21 @@ void lisp_write_repr(Lisp v, StrBuf *sb, bool display, int depth) {
           lisp_sb_append_n(sb, &c, 1);
       }
       lisp_sb_append(sb, "\"");
+      if (properties) { // #("text" START END PLIST ...)
+        size_t length = lisp_string_characters(bytes, byte_count);
+        for (size_t at = 0, next; at < length; at = next) {
+          Buffer *opened = string_props_open(v, false);
+          Lisp list = textprop_list_at(opened, at);
+          next = textprop_next_change(opened, at);
+          string_props_close();
+          if (lisp_is_pair(list)) {
+            lisp_sb_printf(sb, " %zu %zu ", at, next);
+            lisp_write_repr(list, sb, display, depth + 1);
+          }
+          lisp_drop(&list);
+        }
+        lisp_sb_append(sb, ")");
+      }
     }
     return;
   }
@@ -1367,6 +1425,14 @@ void lisp_write_repr(Lisp v, StrBuf *sb, bool display, int depth) {
     return;
   }
   case MONAD_VALUE_HOST_REF:
+    if (lisp_describe_host_ref) {
+      char *text = lisp_describe_host_ref(v, display);
+      if (text) {
+        lisp_sb_append(sb, text);
+        free(text);
+        return;
+      }
+    }
     lisp_sb_printf(sb, "#<host-ref %p>", (void *)v);
     return;
   case MONAD_VALUE_PROCEDURE: {
@@ -1741,11 +1807,14 @@ static void ports_shutdown(void) {
 
 /* ── Reader ────────────────────────────────────────────────────────────── */
 
+char *(*lisp_describe_host_ref)(Lisp value, bool display);
+
 void reader_init_string(Reader *r, const char *text) {
   r->text = text;
   r->position = 0;
   r->port = NULL;
   r->unget_count = 0;
+  r->vectors = false;
 }
 
 void reader_init_port(Reader *r, LispPort *port) {
@@ -1753,6 +1822,7 @@ void reader_init_port(Reader *r, LispPort *port) {
   r->position = 0;
   r->port = port;
   r->unget_count = 0;
+  r->vectors = false;
 }
 
 static int reader_getc(Reader *r) {
@@ -2081,8 +2151,18 @@ static Lisp read_datum(Reader *r) {
   switch (c) {
   case '(':
     return read_list(r, ')');
-  case '[':
-    return read_list(r, ']');
+  case '[': {
+    Lisp items = read_list(r, ']');
+    if (!r->vectors)
+      return items;
+    LispVec all = {0};
+    for (Lisp at = items; lisp_is_cons(at); at = lisp_cdr_borrowed(at))
+      lisp_vec_push(&all, lisp_own(lisp_car_borrowed(at)));
+    Lisp vector = vector_create(all.count, all.items);
+    free(all.items);
+    lisp_drop(&items);
+    return vector;
+  }
   case ')':
   case ']':
     lisp_errorf("read", "unexpected closing parenthesis");
@@ -2126,6 +2206,21 @@ static Lisp read_datum(Reader *r) {
       return read_number_or_symbol(r, c);
     return read_symbol_token(r, c);
   }
+}
+
+/* The first datum in TEXT, and in *END the byte after it. */
+Lisp lisp_read_first(const char *text, size_t *end) {
+  Reader reader;
+  reader_init_string(&reader, text);
+  reader.vectors = true;
+  bool eof = false;
+  Lisp result = reader_read(&reader, &eof);
+  if (eof)
+    lisp_throw("end-of-file", LISP_NIL);
+  *end = reader.position;
+  for (int i = 0; i < reader.unget_count; i++)
+    *end -= reader.unget[i] != EOF;
+  return result;
 }
 
 Lisp lisp_read_all(const char *text) {
@@ -2246,22 +2341,33 @@ void lisp_core_shutdown(void) {
 bool lisp_monad_eval(const char *source) {
   bool ok =
       editor_monad_image && glemax_monad_image_eval(editor_monad_image, source);
-  if (ok)
+  if (ok) {
     lisp_image_lookup_cache_clear();
+    lisp_forget_hot_scalars();
+  }
   return ok;
 }
 
 bool lisp_monad_eval_quiet(const char *source) {
   bool ok = editor_monad_image &&
             glemax_monad_image_eval_quiet(editor_monad_image, source);
-  if (ok)
+  if (ok) {
     lisp_image_lookup_cache_clear();
+    lisp_forget_hot_scalars();
+  }
   return ok;
 }
 
 static bool load_monad_file(const char *path, bool reload) {
   if (!editor_monad_image || !path)
     return false;
+  /* init.mon names the editor's own files from its directory. */
+  char own[4096];
+  const char *root = getenv("GLEMAX_PROJECT_ROOT");
+  if (root && *path != '/' && access(path, R_OK) != 0 &&
+      (size_t)snprintf(own, sizeof(own), "%s/%s", root, path) < sizeof(own) &&
+      access(own, R_OK) == 0)
+    path = own;
   char *canonical = realpath(path, NULL);
   const char *key = canonical ? canonical : path;
   for (LoadedMonadFile *entry = loaded_monad_files; entry; entry = entry->next)
@@ -2292,6 +2398,7 @@ static bool load_monad_file(const char *path, bool reload) {
     return false;
   }
   lisp_image_lookup_cache_clear();
+  lisp_forget_hot_scalars();
   for (LoadedMonadFile *existing = loaded_monad_files; existing;
        existing = existing->next)
     if (strcmp(existing->path, key) == 0) {

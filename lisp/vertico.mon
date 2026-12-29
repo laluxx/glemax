@@ -36,23 +36,27 @@
 (define vertico--scroll 0
   "Index of the first visible candidate.")
 
+(define (vertico--spans? annotation)
+  "Non-nil if ANNOTATION is (TEXT SPANS) with spans like (START END FACE)."
+  (pair? (cadr annotation)))
+
 (define (vertico--annotation-key annotation)
   "Return the key binding in ANNOTATION as displayed after the candidate."
-  (let ([key (list-ref annotation 10)])
+  (let ([key (if (vertico--spans? annotation) "" (list-ref annotation 10))])
     (if (string=? key "") "" (string-append " (" key ")"))))
 
-(define (vertico--insert-annotation candidate annotation)
-  (let ([key (vertico--annotation-key annotation)]
-        [key-start (point-max)])
-    (unless (string=? key "")
-      (insert key)
-      (put-text-property (+ key-start 1) (point-max) 'face
-                         (face-id-from-name "marginalia-key")))
-    (let ([padding (- vertico--annotation-column
-                      (+ (string-length candidate) (string-length key)))])
-      (when (> padding 0)
-        (insert (make-string padding (Char 32))))))
-  (insert "  ")
+(define (vertico--insert-spans annotation)
+  "Insert the text of ANNOTATION with its faces."
+  (let ([start (point-max)])
+    (insert (car annotation))
+    (for-each
+     (lambda (span)
+       (when (> (cadr span) (car span))
+         (put-text-property (+ start (car span)) (+ start (cadr span))
+                            'face (caddr span))))
+     (cadr annotation))))
+
+(define (vertico--insert-columns annotation)
   (let ([start (point-max)])
     (insert (car annotation))
     (put-text-property start (point-max) 'face (face-id-from-name "shadow"))
@@ -70,9 +74,27 @@
          documentation-face))))
   f)
 
+(define (vertico--insert-annotation candidate annotation)
+  (let ([key (vertico--annotation-key annotation)]
+        [key-start (point-max)])
+    (unless (string=? key "")
+      (insert key)
+      (put-text-property (+ key-start 1) (point-max) 'face
+                         (face-id-from-name "marginalia-key")))
+    (let ([padding (- vertico--annotation-column
+                      (+ (string-length candidate) (string-length key)))])
+      (when (> padding 0)
+        (insert (make-string padding (Char 32))))))
+  (insert "  ")
+  (if (vertico--spans? annotation)
+      (vertico--insert-spans annotation)
+      (vertico--insert-columns annotation)))
+
 (define (vertico--annotation candidate style)
   (cond
    [(eq? style 'none) '()]
+   [(and (nil? style) (eq? (minibuffer-completion-category) 'file))
+    (marginalia-annotate-file (minibuffer-completion-file candidate))]
    [(nil? style) (minibuffer-completion-annotation candidate)]
    [else (minibuffer-completion-annotation candidate style)]))
 

@@ -1,0 +1,43 @@
+;;; dired-icons.mon --- Icons, omitted files and the heading of Dired
+
+(defun icons-require (condition what) (unless condition (error what)))
+
+(define icons-directory (concat (make-temp-file "glemax-icons" t) "/"))
+(defun icons-write (name)
+  (write-region "x\n" nil (concat icons-directory name)))
+(mapc 'icons-write '("Makefile" "notes.org" "old~" "main.c"))
+(make-directory (concat icons-directory "sub"))
+(dired icons-directory)
+(nerd-icons-dired-mode 1)
+
+(defun icons-shown (name)
+  "Return the icon before NAME, and its face."
+  (dired-goto-file (concat icons-directory name))
+  (let ((at (- (dired--name-position) 1)))
+    (list (get-text-property at 'display) (get-text-property at 'face))))
+
+(for-each
+ (lambda (expected)
+   (icons-require
+    (equal (icons-shown (car expected))
+           (list (concat " " (nerd-icons-glyph (cadr expected)) " ") (car (cddr expected))))
+    (format "Wrong icon for %s: %S" (car expected) (icons-shown (car expected)))))
+ '(("Makefile" "nf-seti-makefile" nerd-icons-dorange)
+   ("notes.org" "nf-custom-orgmode" nerd-icons-lgreen)
+   ("main.c" "nf-custom-c" nerd-icons-blue)
+   ("sub" "nf-custom-folder_oct" nerd-icons-dired-dir-face)))
+
+(icons-require (string-match "GiB available\\|MiB available\\|TiB available" (buffer-string))
+               "The heading lacks the free space")
+(icons-require (string-match "old~" (buffer-string)) "old~ is missing")
+(dired-mark-directories)
+(dired-mark-directories)
+(icons-require (equal (dired--all-marked-files) (list (concat icons-directory "sub")))
+               "Marking directories failed")
+(dired-omit-mode 1)
+(icons-require (not (string-match "old~" (buffer-string))) "old~ was not omitted")
+(icons-require (car (icons-shown "main.c")) "Reading again lost the icons")
+(nerd-icons-dired-mode -1)
+(icons-require (null (car (icons-shown "main.c"))) "The icons are still shown")
+(delete-directory icons-directory t)
+(message "ok: Dired icons and omitted files")

@@ -2,6 +2,8 @@
 #include "marker.h"
 #include "prefix_arg.h"
 #include "obsidian.h"
+#include "overlay.h"
+#include "rows.h"
 #include "rope.h"
 #include "textprop.h"
 #include "treesit.h"
@@ -20,6 +22,7 @@ typedef struct {
 typedef struct {
   ssize_t mark;
   bool active;
+  bool rectangle; // The columns between point and mark, of each line
 } Region;
 
 typedef struct {
@@ -38,6 +41,7 @@ typedef struct {
   bool valid;
   float cached_window_width;
   Font *cached_font;
+  uint64_t serial; // Changes with the breaks
 } WrapCache;
 
 typedef struct FaceShaderEditEvent {
@@ -54,6 +58,8 @@ typedef struct FaceShaderEditEvent {
 
 #define GLEMAX_FACE_SHADER_EVENT_DURATION 0.85
 
+enum { MARK_RING_MAX = 16 };
+
 typedef struct Buffer {
   uint64_t foreign_generation; // stale Scheme wrappers are generation-checked
   struct Buffer *next;         // Next buffer in circular list
@@ -64,15 +70,22 @@ typedef struct Buffer {
   rope_t *rope;
   Cursor cursor;
   size_t pt;
+  size_t narrow_start, narrow_tail; // Characters hidden before and after
   float last_scrollx, last_scrolly; // of the window that last showed it
+  uint64_t visited; // Larger the more recently it was used in a window
   Region region;
+  Marker *mark_ring[MARK_RING_MAX]; // Newest first
+  int mark_count;
   /* TextProp *props; */
   /* IntervalTree intervals; */
   TextPropStore props;
+  OverlayList overlays;
+  RowIndex rows;
   Lisp local_var_alist;      // Alist of (SYMBOL . VALUE) pairs
   Lisp active_minor_modes;   // List of active minor mode symbols
   KeyChordMap *keymap;       // Buffer-local keymap (can be NULL)
   Lisp keymap_owner;         // Protected Scheme keymap object, if any
+  bool unfontified;          // Font Lock mode is off
   TreeSitterState *ts_state; // (NULL if not using tree-sitter)
   bool rainbow_delimiters_enabled;
   UndoState *undo_state; // Undo information for this buffer
@@ -80,7 +93,10 @@ typedef struct Buffer {
   unsigned edit_transaction_depth;
   bool edit_transaction_changed;
   bool read_only;
+  bool overwrite; // Typing replaces text: overwrite-mode
   bool modified;
+  bool backed_up;            // The file has been copied to FILE~
+  struct timespec file_time; // When the visited file last changed
   uint64_t edit_serial;
   size_t temporary_goal_column;
   bool temporary_goal_column_valid;
@@ -94,12 +110,27 @@ typedef struct Buffer {
   size_t last_edit_delete_chars;
   NewlineCache newline_cache;
   WrapCache wrap_cache;
+  struct Fontified *fontified; // NULL without Lisp functions that highlight
   FaceShaderEditEvent *shader_insert_event;
   FaceShaderEditEvent *shader_delete_event;
 } Buffer;
 
 extern Buffer *all_buffers;
 extern Buffer *current_buffer;
+
+/* BUFFER is what the user works with now. */
+void buffer_note_visited(Buffer *buffer);
+
+/* The accessible portion: all of the text unless narrowed. */
+static inline size_t buffer_begin(const Buffer *buffer) {
+  return buffer->narrow_start;
+}
+static inline size_t buffer_end(const Buffer *buffer) {
+  return rope_char_length(buffer->rope) - buffer->narrow_tail;
+}
+static inline bool buffer_narrowed(const Buffer *buffer) {
+  return buffer->narrow_start || buffer->narrow_tail;
+}
 
 // Keymap functions
 KeyChordMap *make_sparse_keymap(void);
@@ -198,16 +229,14 @@ bool minor_mode_active_p(Lisp mode_symbol, Buffer *buf);
 extern Lisp last_command;
 extern Lisp last_command_event;
 extern bool last_command_was_kill;
+extern bool killed_by_this_command;
 
-bool is_kill_command(Lisp proc);
-bool is_kill_command_name(const char *name);
 void kill_word();
 void backward_kill_word();
 
 #include "wm.h"
 typedef struct Window Window;
 
-bool is_pair(uint32_t left, uint32_t right);
 
 /// Lisp
 Lisp lisp_goto_char(Lisp pos);
@@ -233,3 +262,8 @@ void adjust_all_window_points_after_modification(size_t pos, int delta);
 /* void append_to_buffer(Buffer *buf, const char *text, bool prepend_newline);
  */
 void append_to_buffer(Buffer *target, size_t start, size_t end);
+
+/* Strings in the `display' property, shown instead of the text. */
+bool display_strings_present(Buffer *buffer);
+const char *display_string_at(Buffer *buffer, size_t at, Font *font,
+                              float *width);

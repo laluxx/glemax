@@ -1,7 +1,10 @@
+#include "host_vars.h"
+#include "interpret.h"
 #include "buffer.h"
 #include "lisp_internal.h"
 #include "monad_image.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -95,18 +98,34 @@ static LocalVariable *local_variable(Lisp symbol) {
 
 /// Cells
 
+/* A variable that interpreted code has defined has its value in the host, which
+ * cannot tell whether it was assigned: it always looks new. */
+
 static const void *cell_contents(const LocalVariable *variable) {
+  if (interpreted_variable(variable->name)) {
+    static uintptr_t count;
+    return (const void *)++count;
+  }
   return glemax_monad_image_binding_identity(lisp_monad_image(),
                                              variable->name);
 }
 
 static bool cell_read(const LocalVariable *variable, Lisp *value) {
+  if (interpreted_variable(variable->name)) {
+    *value = lisp_lookup(variable->name, NULL);
+    return true;
+  }
   return glemax_monad_image_binding_value(lisp_monad_image(), variable->name,
                                           value);
 }
 
 static void cell_write(LocalVariable *variable, const Buffer *buffer,
                        Lisp value) {
+  if (interpreted_variable(variable->name)) {
+    lisp_c_define(variable->name, lisp_own(value));
+    variable->seen = cell_contents(variable);
+    return;
+  }
   CellImage *image = variable->images;
   while (image && image->buffer != buffer)
     image = image->next;
@@ -225,8 +244,11 @@ static void exchange_cells(Buffer *buffer) {
 }
 
 void buffer_locals_enter(void) {
-  if (cells_buffer != current_buffer && current_buffer && !exchanging)
+  if (exchanging)
+    return;
+  if (cells_buffer != current_buffer && current_buffer)
     exchange_cells(current_buffer);
+  host_variables_publish();
 }
 
 void buffer_locals_refresh(void) {
@@ -301,7 +323,8 @@ void set_default(Lisp symbol, Lisp value) {
     return;
   }
   if (name &&
-      glemax_monad_image_binding_is_bound_fast(lisp_monad_image(), name)) {
+      (interpreted_variable(name) ||
+       glemax_monad_image_binding_is_bound_fast(lisp_monad_image(), name))) {
     lisp_hot_scalar_update(name, value);
     lisp_set_value(symbol, lisp_own(value));
     return;
@@ -316,6 +339,8 @@ Lisp default_value(Lisp symbol) {
   examine(variable);
   if (variable && variable->loaded && variable->default_value)
     return lisp_own(variable->default_value);
+  if (name && interpreted_variable(name))
+    return lisp_lookup(name, NULL);
   if (name && lisp_monad_image()) {
     Lisp value = NULL;
     if (glemax_monad_image_binding_value(lisp_monad_image(), name, &value))
@@ -349,6 +374,9 @@ Lisp buffer_local_value(Lisp variable, Buffer *buf) {
 
   const char *name =
       lisp_is_symbol(variable) ? lisp_symbol_name(variable) : NULL;
+  Lisp field = name ? host_variable_value(name, buf) : NULL;
+  if (field)
+    return field;
   if (name && strcmp(name, "temporary-goal-column") == 0 &&
       buf->temporary_goal_column_valid)
     return lisp_from_size_t(buf->temporary_goal_column);
@@ -373,6 +401,8 @@ Lisp buffer_set(Lisp symbol, Lisp newval, Buffer *buf) {
     return newval;
 
   const char *name = lisp_is_symbol(symbol) ? lisp_symbol_name(symbol) : NULL;
+  if (name && host_variable_set(name, buf, newval))
+    return newval;
   /* Values produced by a live Monad image belong to that image's object
    * space.  Buffer-local variables are retained in the editor's C-owned
    * alist, whose cons cells require both key and value to share the C
@@ -380,7 +410,8 @@ Lisp buffer_set(Lisp symbol, Lisp newval, Buffer *buf) {
    * ordinary commands such as dired and isearch fail with the rather
    * opaque "same-space value" error. */
   if (name && lisp_monad_image() &&
-      glemax_monad_image_binding_is_bound_fast(lisp_monad_image(), name)) {
+      (interpreted_variable(name) ||
+       glemax_monad_image_binding_is_bound_fast(lisp_monad_image(), name))) {
     /* `symbol` arrives from the live image along with `newval`.  The
      * local-variable alist is rooted by the editor's object space, so
      * both halves of its key/value pair must be copied into that space.
@@ -423,6 +454,8 @@ bool local_variable_p(Lisp symbol, Buffer *buf) {
   if (!buf)
     return false;
 
+  if (lisp_is_symbol(symbol) && is_host_variable(lisp_symbol_name(symbol)))
+    return true;
   if (buf == cells_buffer)
     examine(local_variable(symbol));
   Lisp entry = lisp_assq(symbol, buf->local_var_alist);

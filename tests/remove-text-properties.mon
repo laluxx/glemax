@@ -1,0 +1,14 @@
+;; Removing a property from a part of a range keeps it on the rest, and leaves
+;; the other properties alone.
+(switch-to-buffer (get-buffer-create "remove-text-properties"))
+(insert "abcdefghij")
+(put-text-property 0 10 'invisible t)
+(put-text-property 0 10 'face 'bold)
+(remove-text-properties 3 6 '(invisible nil))
+(unless (equal? (map (lambda (p) (get-text-property p 'invisible)) '(2 3 5 6 9))
+                '(t nil nil t t))
+  (error "The property was not removed from exactly the range"))
+(unless (equal? (map (lambda (p) (get-text-property p 'face)) '(2 3 5 6 9))
+                '(bold bold bold bold bold))
+  (error "Another property changed"))
+(message "ok: remove-text-properties changes exactly its range")

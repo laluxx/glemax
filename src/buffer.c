@@ -1,6 +1,13 @@
+#include "event_loop.h"
+#include "line_numbers.h"
+#include "visit.h"
 #include "buffer.h"
+#include "edit.h"
+#include "marks.h"
+#include "narrow.h"
 #include "buffer_edit.h"
 #include "faces.h"
+#include "fontify.h"
 #include "frame.h"
 #include "fringe.h"
 #include "glemax.h"
@@ -48,23 +55,7 @@ Lisp last_command = NULL;
 Lisp last_command_event = NULL;
 bool last_command_was_kill = false;
 
-bool is_kill_command(Lisp proc) {
-  return lisp_is_proc_named(proc, "kill-word") ||
-         lisp_is_proc_named(proc, "backward-kill-word") ||
-         lisp_is_proc_named(proc, "kill-line") ||
-         lisp_is_proc_named(proc, "kill-sexp") ||
-         lisp_is_proc_named(proc, "kill-region") ||
-         lisp_is_proc_named(proc, "copy-region-as-kill");
-}
-
-bool is_kill_command_name(const char *name) {
-  return name &&
-         (strcmp(name, "kill-word") == 0 ||
-          strcmp(name, "backward-kill-word") == 0 ||
-          strcmp(name, "kill-line") == 0 || strcmp(name, "kill-sexp") == 0 ||
-          strcmp(name, "kill-region") == 0 ||
-          strcmp(name, "copy-region-as-kill") == 0);
-}
+bool killed_by_this_command = false;
 
 /* A new buffer starts in the directory of the current one, or in that of the
  * editor. */
@@ -89,7 +80,7 @@ static void inherit_default_directory(Buffer *buffer) {
 }
 
 Buffer *buffer_create(const char *name) {
-  Buffer *buffer = (Buffer *)malloc(sizeof(Buffer));
+  Buffer *buffer = calloc(1, sizeof(*buffer));
   if (!buffer)
     return NULL;
   buffer->foreign_generation = foreign_lifetime_register(buffer);
@@ -97,6 +88,7 @@ Buffer *buffer_create(const char *name) {
   buffer->name = strdup(name);
   buffer->rope = rope_new();
   buffer->pt = 0;
+  buffer->narrow_start = buffer->narrow_tail = 0;
   buffer->cursor.x = 0;
   buffer->cursor.y = 0;
   buffer->cursor.visible = true;
@@ -105,6 +97,7 @@ Buffer *buffer_create(const char *name) {
   buffer->cursor.blink_count = 0;
   buffer->region.active = false;
   buffer->region.mark = -1;
+  buffer->mark_count = 0;
   textprop_store_init(&buffer->props);
   buffer->ts_state = NULL;
   buffer->markers = NULL;
@@ -118,6 +111,7 @@ Buffer *buffer_create(const char *name) {
   buffer->newline_cache.last_line = 0;
   buffer->newline_cache.last_pos = 0;
 
+  buffer->fontified = NULL;
   buffer->wrap_cache.wrap_positions = NULL;
   buffer->wrap_cache.count = 0;
   buffer->wrap_cache.capacity = 0;
@@ -224,7 +218,11 @@ void buffer_destroy(Buffer *buffer) {
 
   /* Scheme markers outlive buffers; killing a buffer detaches them just as
    * Emacs does instead of leaving borrowed Buffer* pointers behind. */
+  marks_forget(buffer);
   marker_detach_buffer(buffer);
+  overlays_forget_buffer(buffer);
+  fontify_forget(buffer);
+  rows_forget(buffer);
   undo_cleanup(buffer->undo_state);
   free(buffer->newline_cache.newline_positions);
   free(buffer->wrap_cache.wrap_positions);
@@ -338,24 +336,6 @@ void switch_to_buffer(Buffer *buf) {
     window_show_buffer(selected_frame->wm.selected, buf);
 }
 
-Buffer *other_buffer() {
-  if (!current_buffer || !current_buffer->next)
-    return current_buffer;
-
-  Buffer *buf = current_buffer->next;
-  Buffer *minibuf = selected_frame->wm.minibuffer_window->buffer;
-
-  // Skip minibuffer and return to start if needed
-  while (buf != current_buffer) {
-    if (buf != minibuf) {
-      return buf;
-    }
-    buf = buf->next;
-  }
-
-  return current_buffer;
-}
-
 static bool buffer_is_minibuffer(Buffer *buf) {
   Frame *head = frame_ring_head();
   if (!head)
@@ -370,19 +350,68 @@ static bool buffer_is_minibuffer(Buffer *buf) {
   return false;
 }
 
+void buffer_note_visited(Buffer *buffer) {
+  static uint64_t clock;
+  if (buffer && (!clock || buffer->visited != clock))
+    buffer->visited = ++clock;
+}
+
+static bool buffer_displayed(const Buffer *buffer) {
+  Frame *head = frame_ring_head(), *frame = head;
+  if (!frame)
+    return false;
+  do {
+    Window *leaves[MAX_LEAF_WINDOWS];
+    int count = collect_leaf_windows(frame->wm.root, leaves, MAX_LEAF_WINDOWS);
+    for (int i = 0; i < count; i++)
+      if (leaves[i]->buffer == buffer)
+        return true;
+    frame = frame_next(frame);
+  } while (frame && frame != head);
+  return false;
+}
+
+/* The buffer to show in place of BUFFER: the one visited last that no window
+ * shows, or else that one does.  NULL if there is no other. */
+static Buffer *most_recent_other(Buffer *buffer) {
+  Buffer *best = NULL;
+  bool best_displayed = false;
+  for (Buffer *other = buffer->next; other != buffer; other = other->next) {
+    if (other->name[0] == ' ' || buffer_is_minibuffer(other))
+      continue;
+    bool displayed = buffer_displayed(other);
+    if (!best || displayed < best_displayed ||
+        (displayed == best_displayed && other->visited > best->visited)) {
+      best = other;
+      best_displayed = displayed;
+    }
+  }
+  return best;
+}
+
+Buffer *other_buffer() {
+  Buffer *other = current_buffer ? most_recent_other(current_buffer) : NULL;
+  return other ? other : current_buffer;
+}
+
+/* What WINDOW showed before BUFFER, or NULL. */
+static Buffer *previous_in_window(const Window *window, Buffer *buffer) {
+  for (int i = 0; i < WINDOW_HISTORY && window->history[i]; i++)
+    for (Buffer *other = buffer->next; other != buffer; other = other->next)
+      if (other->foreign_generation == window->history[i] &&
+          !buffer_is_minibuffer(other))
+        return other;
+  return NULL;
+}
+
 void do_kill_buffer(Buffer *buf) {
   if (!buf || buffer_is_minibuffer(buf))
     return;
 
-  // Find a valid replacement shared by every frame that displayed BUF.
-  Buffer *replacement = buf->next;
-  while (replacement == buf || buffer_is_minibuffer(replacement)) {
-    replacement = replacement->next;
-    if (replacement == buf) {
-      replacement = buffer_create("*scratch*");
-      break;
-    }
-  }
+  Buffer *replacement = most_recent_other(buf);
+  if (!replacement)
+    replacement = buffer_create("*scratch*");
+  Buffer *selected_replacement = replacement;
 
   /* Buffers are global objects, so every frame is part of the mutation
    * domain.  Leaving a window in another frame pointing at BUF would turn
@@ -395,8 +424,10 @@ void do_kill_buffer(Buffer *buf) {
       int count = collect_leaf_windows(f->wm.root, leaves, MAX_LEAF_WINDOWS);
       for (int i = 0; i < count; i++) {
         if (leaves[i]->buffer == buf) {
-          leaves[i]->buffer = replacement;
-          leaves[i]->point = replacement->pt;
+          Buffer *previous = previous_in_window(leaves[i], buf);
+          window_show_buffer(leaves[i], previous ? previous : replacement);
+          if (f == selected_frame && leaves[i] == f->wm.selected)
+            selected_replacement = leaves[i]->buffer;
         }
       }
       f = frame_next(f);
@@ -404,14 +435,17 @@ void do_kill_buffer(Buffer *buf) {
   }
 
   if (buf == current_buffer)
-    set_buffer(replacement);
+    set_buffer(selected_replacement);
 
   buffer_destroy(buf);
 }
 
 void kill_buffer() { do_kill_buffer(current_buffer); }
 
-void kill_current_buffer() { do_kill_buffer(current_buffer); }
+void kill_current_buffer() {
+  if (visit_may_kill(current_buffer))
+    do_kill_buffer(current_buffer);
+}
 
 void next_buffer() {
   int arg = get_prefix_arg();
@@ -512,10 +546,14 @@ void adjust_all_window_points_after_modification(size_t pos, int delta) {
 }
 
 inline void set_point(size_t new_pt) {
+  if (buffer_narrowed(current_buffer))
+    new_pt = clip_to_bounds(buffer_begin(current_buffer), new_pt,
+                            buffer_end(current_buffer));
   size_t old_pt = current_buffer ? current_buffer->pt : 0;
   Window *window = selected_frame ? selected_frame->wm.selected : NULL;
   current_buffer->pt = new_pt;
-  if (window) {
+  /* Code may be at work in a buffer that the window does not show. */
+  if (window && window->buffer == current_buffer) {
     size_t old_window_pt = window->point;
     window->point = new_pt;
     wm_note_point_change(window, current_buffer, old_window_pt, new_pt);
@@ -524,7 +562,8 @@ inline void set_point(size_t new_pt) {
 }
 
 size_t goto_char(size_t pos) {
-  set_point(clip_to_bounds(0, pos, rope_char_length(current_buffer->rope)));
+  set_point(clip_to_bounds(buffer_begin(current_buffer), pos,
+                           buffer_end(current_buffer)));
   return pos;
 }
 
@@ -555,7 +594,7 @@ Lisp lisp_goto_char(Lisp pos) {
     n = lisp_to_size_t(pos);
   }
   goto_char(n);
-  return LISP_UNSPECIFIED;
+  return LISP_UNBOUND_P(pos) ? LISP_UNSPECIFIED : lisp_own(pos);
 }
 
 inline void move_point(int delta) {
@@ -858,7 +897,7 @@ size_t buffer_line_count(Buffer *buf) {
 /// Keymap
 
 KeyChordMap *make_sparse_keymap(void) {
-  KeyChordMap *map = malloc(sizeof(KeyChordMap));
+  KeyChordMap *map = calloc(1, sizeof(KeyChordMap));
   if (!map)
     return NULL;
 
@@ -1123,6 +1162,67 @@ void profile_draw_config_hotpath(void) {
           cold, steady, steady_ns);
 }
 
+typedef struct CursorShape {
+  enum { CURSOR_NONE, CURSOR_BOX, CURSOR_HOLLOW, CURSOR_BAR, CURSOR_HBAR } kind;
+  float size; /* Of a bar */
+} CursorShape;
+
+/* What `cursor-type' wants in BUFFER. */
+static CursorShape cursor_shape(Buffer *buffer) {
+  static Lisp symbol;
+  Lisp type = buffer_local_value(lisp_cached_symbol(&symbol, "cursor-type"),
+                                 buffer);
+  CursorShape shape = {CURSOR_BOX, 2};
+  Lisp name = lisp_is_cons(type) ? lisp_car_borrowed(type) : type;
+  if (lisp_is_cons(type) && lisp_is_number(lisp_cdr_borrowed(type)))
+    shape.size = (float)lisp_to_double(lisp_cdr_borrowed(type));
+  if (lisp_is_symbol(name) && !lisp_nil_p(name)) {
+    const char *text = lisp_symbol_name(name);
+    shape.kind = strcmp(text, "bar") == 0      ? CURSOR_BAR
+                 : strcmp(text, "hbar") == 0   ? CURSOR_HBAR
+                 : strcmp(text, "hollow") == 0 ? CURSOR_HOLLOW
+                                               : CURSOR_BOX;
+  } else if (lisp_nil_p(name)) {
+    bool known = false; /* Before cus-start.mon there is no such variable */
+    Lisp value = lisp_lookup("cursor-type", &known);
+    lisp_drop(&value);
+    shape.kind = known ? CURSOR_NONE : CURSOR_BOX;
+  }
+  lisp_drop(&type);
+  return shape;
+}
+
+/* The whitespace at the end of the line drawn last. */
+typedef struct TrailingWhitespace {
+  bool shown;
+  size_t start, end;
+} TrailingWhitespace;
+
+static bool is_trailing_whitespace(TrailingWhitespace *space, Buffer *buffer,
+                                   size_t position, size_t point) {
+  if (!space->shown)
+    return false;
+  if (position >= space->end || position < space->start) {
+    size_t length = rope_char_length(buffer->rope);
+    size_t end = next_line_at_char(buffer, position);
+    if (end > position && end <= length &&
+        rope_char_at(buffer->rope, end - 1) == '\n')
+      end--;
+    size_t start = end;
+    while (start > 0) {
+      uint32_t before = rope_char_at(buffer->rope, start - 1);
+      if (before != ' ' && before != '\t')
+        break;
+      start--;
+    }
+    space->start = start;
+    space->end = end;
+  }
+  /* Not while it is being typed. */
+  return position >= space->start && position < space->end &&
+         point != space->end;
+}
+
 typedef struct {
   int scale;
   Font **by_face_id;
@@ -1278,6 +1378,7 @@ static float draw_deleted_shader_event(Buffer *buffer,
                        &background_data);
     }
 
+    redraw_soon();
     ghost_x += character_ex(font, cp, ghost_x, y, face->fg, &data);
     total_advance += advance;
   }
@@ -1320,90 +1421,111 @@ static float draw_character_with_face(
   return advance;
 }
 
-// (no per-char Lisp/face lookups in the wrap walk)
+/// Strings shown instead of text
+
+bool display_strings_present(Buffer *buffer) {
+  static Buffer *last;
+  static uint64_t generation;
+  static bool present;
+  uint64_t now = textprop_generation(buffer);
+  if (last != buffer || generation != now) {
+    present = g_sym.display && char_property_used(buffer, g_sym.display);
+    last = buffer;
+    generation = now;
+  }
+  return present;
+}
+
+/* The text that a string as the `display' property shows for the character at
+ * AT, with its WIDTH in FONT, or NULL.  It stands for all the characters that
+ * have it, so only the first one gets the text and the others are empty. */
+const char *display_string_at(Buffer *buffer, size_t at, Font *font,
+                              float *width) {
+  if (!display_strings_present(buffer))
+    return NULL;
+  Lisp value = char_property_at(buffer, at, g_sym.display);
+  if (!lisp_is_string(value))
+    return NULL;
+  const char *text = lisp_c_string(value);
+  if (at > 0) {
+    Lisp before = char_property_at(buffer, at - 1, g_sym.display);
+    if (lisp_is_string(before) && strcmp(lisp_c_string(before), text) == 0 &&
+        rope_char_at(buffer->rope, at - 1) != '\n')
+      text = "";
+  }
+  *width = 0.0f;
+  size_t left = strlen(text), size;
+  for (const char *c = text; left; c += size, left -= size)
+    *width += character_width(font, utf8_decode(c, left, &size));
+  return text;
+}
+
+static void draw_display_string(const char *text, float x, float y, Face *face,
+                                Font *font, Color color) {
+  size_t left = strlen(text), size;
+  for (; left; text += size, left -= size)
+    x += draw_character_with_face(utf8_decode(text, left, &size), x, y, face,
+                                  font, color, face->underline,
+                                  face->underline_color, face->strike_through,
+                                  face->strike_through_color, NULL);
+}
+
+/* The dots in place of hidden text, the first of them under the cursor if
+ * ON_CURSOR. */
+static void draw_ellipsis(Buffer *buffer, float x, float y, const Face *face,
+                          Font *font, bool on_cursor) {
+  const char *dots = buffer_ellipsis(buffer);
+  size_t left = strlen(dots), size;
+  for (; left; dots += size, left -= size) {
+    uint32_t c = utf8_decode(dots, left, &size);
+    character_ex(font, c, x, y, on_cursor ? face->bg : face->fg, NULL);
+    x += character_width(font, c);
+    on_cursor = false;
+  }
+}
+
 size_t find_start_position(Buffer *buffer, Window *win, float *out_start_y) {
-  if (!win || win->is_minibuffer) {
-    *out_start_y = 0;
+  *out_start_y = 0;
+  if (!win || win->is_minibuffer)
     return 0;
-  }
-
-  Face *default_face = get_face(FACE_DEFAULT);
-  Font *default_font =
-      default_face ? get_buffer_face_font(buffer, default_face) : NULL;
-  if (!default_font) {
-    *out_start_y = 0;
-    return 0;
-  }
-
-  float line_height = default_font->ascent + default_font->descent;
-  float max_x = win->width - (selected_frame->left_fringe_width +
-                              selected_frame->right_fringe_width);
-
-  // Use cached symbol — no allocation.
-  Lisp truncate_lines_val = buffer_local_value(g_sym.truncate_lines, buffer);
-  bool truncate_lines = lisp_is_true(truncate_lines_val);
-
-  float lines_scrolled = win->scrolly / line_height;
-  size_t target_visual_line =
-      lines_scrolled > 2.0f ? (size_t)lines_scrolled - 2 : 0;
-
-  size_t total_lines = buffer_line_count(buffer);
-  if (truncate_lines) {
-    if (target_visual_line >= total_lines)
-      target_visual_line = total_lines - 1;
-    *out_start_y = target_visual_line * line_height;
-    return line_start_for_line(buffer, target_visual_line);
-  }
-
-  /* The viewport and cursor geometry both use visual rows.  Select the
-   * matching row start from the buffer's newline/wrap indexes instead of
-   * treating a visual row number as a logical line number.  The two-row
-   * lookbehind leaves enough glyphs for clipping at the viewport edge. */
-  wrap_cache_ensure(buffer, max_x, max_x);
-  WrapCache *cache = &buffer->wrap_cache;
-  size_t visual_line_count = total_lines + (cache->valid ? cache->count : 0);
-  if (target_visual_line >= visual_line_count)
-    target_visual_line = visual_line_count - 1;
-
-  size_t pos = wrap_cache_line_start_at(buffer, target_visual_line);
-  *out_start_y = target_visual_line * line_height;
-  return pos;
+  Rows rows = rows_of_buffer(buffer, window_text_width(win));
+  /* Two rows more leave enough glyphs for clipping at the edge. */
+  size_t row = row_at_y(&rows, win->scrolly), first = rows_first(&rows);
+  row = row > 2 ? row - 2 : 0;
+  if (row < first)
+    row = first;
+  if (row >= rows_count(&rows))
+    row = rows_count(&rows) - 1;
+  *out_start_y = row_top(&rows, row);
+  size_t start = row_start(&rows, row);
+  return start > buffer_begin(buffer) ? start : buffer_begin(buffer);
 }
 
 void window_visible_range(Window *win, Buffer *buffer, size_t *start,
                           size_t *end) {
-  *start = 0;
-  *end = rope_char_length(buffer->rope);
-  Font *font = get_buffer_face_font(buffer, get_face(FACE_DEFAULT));
+  *start = buffer_begin(buffer);
+  *end = buffer_end(buffer);
   Font *mode_line_font = get_face_font(get_face(FACE_DEFAULT));
-  if (!font || !mode_line_font || win->is_minibuffer)
+  if (!mode_line_font || win->is_minibuffer)
     return;
-  float line_height = font->ascent + font->descent;
   float height = win->height;
   if (modeline_format_visible(buffer))
     height -= mode_line_font->ascent + mode_line_font->descent;
-  size_t first = (size_t)fmaxf(win->scrolly / line_height + 0.01f, 0.0f);
+  Rows rows = rows_of_buffer(buffer, window_text_width(win));
+  size_t count = rows_count(&rows);
+  size_t first = row_at_y(&rows, win->scrolly);
+  if (first >= count)
+    first = count - 1;
+  *start = row_start(&rows, first);
   size_t limit =
-      (size_t)fmaxf(ceilf((win->scrolly + height) / line_height - 0.01f), 1.0f);
-
-  Lisp truncate = buffer_local_value(g_sym.truncate_lines, buffer);
-  bool wraps = !lisp_is_true(truncate);
-  lisp_drop(&truncate);
-  size_t lines = buffer_line_count(buffer);
-  if (wraps) {
-    float width = win->width - (selected_frame->left_fringe_width +
-                                selected_frame->right_fringe_width);
-    wrap_cache_ensure(buffer, width, width);
-    if (buffer->wrap_cache.valid)
-      lines += buffer->wrap_cache.count;
-  }
-  if (first >= lines)
-    first = lines ? lines - 1 : 0;
-  *start = wraps ? wrap_cache_line_start_at(buffer, first)
-                 : line_start_for_line(buffer, first);
-  if (limit < lines)
-    *end = wraps ? wrap_cache_line_start_at(buffer, limit)
-                 : line_start_for_line(buffer, limit);
+      row_at_y(&rows, fmaxf(win->scrolly + height - 0.02f * rows.height, 0)) +
+      1;
+  if (limit < count)
+    *end = row_start(&rows, limit);
+  if (*start < buffer_begin(buffer))
+    *start = buffer_begin(buffer);
+  if (*end > buffer_end(buffer))
+    *end = buffer_end(buffer);
 }
 
 static void draw_box_span(float x, float y, float width, float height,
@@ -1482,11 +1604,17 @@ typedef struct {
 typedef struct {
   Buffer *buffer;
   Lisp face_remappings;
+  const Visibility *visibility;
 } RenderFaceQueryContext;
 
 static int render_plan_face_query(void *context, size_t pos, size_t limit,
                                   size_t *next_change) {
   RenderFaceQueryContext *query = context;
+  size_t visible = hidden_end(query->visibility, pos, NULL);
+  if (visible > pos) { // Nobody will look at those faces
+    *next_change = visible < limit ? visible : limit;
+    return FACE_DEFAULT;
+  }
   return textprop_get_face_and_next_change_with_remappings(
       query->buffer, pos, limit, next_change, query->face_remappings);
 }
@@ -1508,7 +1636,7 @@ static inline int prepared_face_id_and_next_change(Buffer *buffer,
 static LineRenderMetrics
 measure_line_render_metrics(Buffer *buffer, const RenderPlan *plan,
                             size_t line_start, size_t line_end,
-                            float default_lh, bool has_invisible_property,
+                            float default_lh, const Visibility *visibility,
                             RenderFontCache *font_cache, size_t *run_hint) {
   TRACE_SCOPE(TRACE_LINE_METRICS);
   LineRenderMetrics metrics = {.max_font_height = default_lh, .has_box = false};
@@ -1517,17 +1645,15 @@ measure_line_render_metrics(Buffer *buffer, const RenderPlan *plan,
     size_t run_end;
     int fid = prepared_face_id_and_next_change(buffer, plan, pos, line_end,
                                                &run_end, run_hint);
-    if (has_invisible_property) {
-      size_t invisible_end =
-          next_single_property_change(buffer, pos, g_sym.invisible);
-      if (invisible_end < run_end)
-        run_end = invisible_end;
-      if (lisp_is_true(get_text_property(buffer, pos, g_sym.invisible))) {
-        if (run_end <= pos)
-          break;
-        pos = run_end;
-        continue;
-      }
+    size_t visible = hidden_end(visibility, pos, NULL);
+    if (visible > pos) {
+      pos = visible;
+      continue;
+    }
+    if (visibility->used) {
+      size_t hidden = next_hidden(visibility, pos, run_end);
+      if (hidden < run_end)
+        run_end = hidden;
     }
     Face *face = get_face(fid);
     if (face) {
@@ -1574,9 +1700,8 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
   float modeline_height = modeline_font
                               ? modeline_font->ascent + modeline_font->descent
                               : selected_frame->line_height;
-  float max_x = start_x + (win->width - (selected_frame->left_fringe_width +
-                                         selected_frame->right_fringe_width));
-  size_t buf_len = rope_char_length(buffer->rope);
+  float max_x = start_x + window_text_width(win);
+  size_t buf_len = buffer_end(buffer);
 
   TraceScope _cfg_scope = {TRACE_SCONFIG, false};
   if (glemax_trace_enabled)
@@ -1593,7 +1718,9 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
   float column_width = space ? space->ax : selected_frame->column_width;
   if (column_width <= 0.0f)
     column_width = selected_frame->column_width;
-  float tab_pixel_width = tab_width * column_width;
+  const TextLayout layout = {.buffer = buffer,
+                             .column = column_width,
+                             .tab = tab_width * column_width};
 
   if (_cfg_scope.active)
     trace_scope_exit(&_cfg_scope);
@@ -1646,19 +1773,50 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                      : (size_t)buffer->region.mark;
   }
 
+  /* Of a rectangle, whole lines count, and then the columns on each. */
+  bool has_rectangle = has_region && buffer->region.rectangle;
+  float rectangle_left = 0, rectangle_right = 0;
+  if (has_rectangle) {
+    size_t mark = (size_t)buffer->region.mark;
+    size_t a = buffer_column_of(buffer, point), b = buffer_column_of(buffer, mark);
+    rectangle_left = (float)(a < b ? a : b) * column_width;
+    rectangle_right = (float)(a < b ? b : a) * column_width;
+    while (region_start > 0 &&
+           rope_char_at(buffer->rope, region_start - 1) != '\n')
+      region_start--;
+    while (region_end < buf_len &&
+           rope_char_at(buffer->rope, region_end) != '\n')
+      region_end++;
+    region_end++;
+  }
+
   bool should_draw_filled =
       (is_selected || buffer->cursor.selection_dragging) && selected_frame &&
       selected_frame->focused;
+  CursorShape shape = cursor_shape(buffer);
+  bool draw_box_cursor = should_draw_filled && shape.kind == CURSOR_BOX;
+  static Lisp trailing_symbol;
+  Lisp show_trailing = buffer_local_value(
+      lisp_cached_symbol(&trailing_symbol, "show-trailing-whitespace"), buffer);
+  TrailingWhitespace trailing = {.shown = lisp_is_true(show_trailing)};
+  lisp_drop(&show_trailing);
 
   float scroll_offset_y = 0;
   size_t start_pos = 0;
   if (win && !win->is_minibuffer)
     start_pos = find_start_position(buffer, win, &scroll_offset_y);
 
-  size_t vis_end_limit = start_pos + (size_t)(win->height / line_height + 2) *
-                                         (size_t)(max_x / column_width + 2);
-  if (vis_end_limit > buf_len)
-    vis_end_limit = buf_len;
+  size_t vis_end_limit = buf_len;
+  Visibility visibility = visibility_of(buffer);
+  if (win) {
+    Rows rows = rows_of_buffer(buffer, window_text_width(win));
+    float bottom = (win->is_minibuffer ? 0 : win->scrolly) + win->height;
+    size_t below = row_at_y(&rows, bottom) + 2;
+    if (below < rows_count(&rows))
+      vis_end_limit = row_start(&rows, below);
+    if (vis_end_limit > buf_len)
+      vis_end_limit = buf_len;
+  }
 
   /* The text-property lazy suffix is buffer-specific.  Using current_buffer
    * here corrupted the viewport hint when a non-selected window displayed a
@@ -1688,6 +1846,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
     RenderFaceQueryContext query_context = {
         .buffer = buffer,
         .face_remappings = face_remappings,
+        .visibility = &visibility,
     };
     RenderPlanKey key = {
         .buffer_identity = buffer,
@@ -1715,15 +1874,13 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
   bool previous_line_had_wrapped_box = false;
   float current_line_height = line_height;
 
-  size_t current_line_end = next_line_at_char(buffer, start_pos);
-  bool has_invisible_property =
-      textprop_property_present(buffer, g_sym.invisible);
+  size_t current_line_end = visible_next_line(&visibility, start_pos);
 
   // One pre-scan supplies both baseline geometry and box topology.
   size_t metric_run_cursor = 0;
   LineRenderMetrics line_metrics = measure_line_render_metrics(
       buffer, win ? &win->render_plan : NULL, start_pos, current_line_end,
-      line_height, has_invisible_property, &font_cache, &metric_run_cursor);
+      line_height, &visibility, &font_cache, &metric_run_cursor);
   float line_max_font_height = line_metrics.max_font_height;
 
   if (line_metrics.has_box) {
@@ -1753,6 +1910,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
   bool last_face_had_box = false;
 
   size_t i = start_pos;
+  LineNumbers numbers = line_numbers_begin(win, start_pos);
 
   size_t face_run_end;
   size_t draw_run_cursor = 0;
@@ -1784,35 +1942,29 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
         win->display_property_generation != property_generation) {
       TRACE_SCOPE(TRACE_DISPLAY_SCAN);
       win->display_property_present =
-          textprop_property_present(buffer, g_sym.display);
+          char_property_used(buffer, g_sym.display);
       win->display_property_buffer = buffer;
       win->display_property_generation = property_generation;
     }
     has_display_property = win->display_property_present;
   } else {
-    has_display_property = textprop_property_present(buffer, g_sym.display);
+    has_display_property = char_property_used(buffer, g_sym.display);
   }
 
   Lisp current_display_prop = has_display_property
-                                  ? get_text_property(buffer, i, g_sym.display)
+                                  ? char_property_at(buffer, i, g_sym.display)
                                   : LISP_NIL;
   size_t display_run_end =
       has_display_property
-          ? next_single_property_change(buffer, i, g_sym.display)
+          ? char_property_next_change(
+                  buffer, i, g_sym.display,
+                  i < vis_end_limit ? vis_end_limit : buf_len)
           : buf_len;
 
-  Lisp current_invisible_prop =
-      has_invisible_property ? get_text_property(buffer, i, g_sym.invisible)
-                             : LISP_NIL;
-  size_t invisible_run_end =
-      has_invisible_property
-          ? next_single_property_change(buffer, i, g_sym.invisible)
-          : buf_len;
+  size_t look_for_hidden = visibility.used ? i : SIZE_MAX;
 
   size_t next_run_end =
       face_run_end < display_run_end ? face_run_end : display_run_end;
-  if (invisible_run_end < next_run_end)
-    next_run_end = invisible_run_end;
 
   rope_iter_t iter;
   rope_iter_init(&iter, buffer->rope, start_pos);
@@ -1822,7 +1974,52 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
 
   {
     TRACE_SCOPE(TRACE_RENDER_GLYPHS);
-    while (rope_iter_next_char(&iter, &ch)) {
+    while (i < buf_len) {
+      if (i >= look_for_hidden) {
+        bool dots;
+        size_t visible = hidden_end(&visibility, i, &dots);
+        if (visible > i) {
+          /* With point in there the cursor is where it starts. */
+          bool holds_point = point >= i && point < visible;
+          float row_shift = (current_line_has_box ? box_line_thickness : 0) +
+                            line_max_font_height - line_height;
+          float dots_y = y - row_shift + char_font->descent * 2 -
+                         default_font->descent;
+          bool on_screen =
+              y + current_line_height > window_bottom && y < window_top;
+          if (holds_point) {
+            cursor_x = x;
+            cursor_y = dots_y - char_font->descent * 2;
+            cursor_width = character_width(char_font, ' ');
+            cursor_height = char_font->ascent + char_font->descent;
+            cursor_color = get_face(FACE_CURSOR)->bg;
+            cursor_found = true;
+            if (draw_box_cursor && buffer->cursor.visible && on_screen)
+              quad2D((vec2){cursor_x, cursor_y},
+                     (vec2){cursor_width, cursor_height}, cursor_color);
+          }
+          if (dots) {
+            if (on_screen)
+              draw_ellipsis(buffer, x, dots_y, face, char_font,
+                            holds_point && draw_box_cursor &&
+                                buffer->cursor.visible);
+            x += ellipsis_width(buffer, char_font);
+          }
+          if (numbers.digits)
+            numbers.line += line_index_at_pos(buffer, visible) -
+                            line_index_at_pos(buffer, i);
+          i = visible;
+          rope_iter_destroy(&iter);
+          rope_iter_init(&iter, buffer->rope, i);
+          if (i >= buf_len)
+            break;
+        }
+        look_for_hidden = next_hidden(&visibility, i,
+                                      i < vis_end_limit ? vis_end_limit
+                                                        : buf_len);
+      }
+      if (!rope_iter_next_char(&iter, &ch))
+        break;
 
       if (!deletion_event_drawn && buffer->shader_delete_event &&
           i == buffer->shader_delete_event->start) {
@@ -1852,28 +2049,14 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
             char_font = default_font;
         }
         if (has_display_property && i >= display_run_end) {
-          current_display_prop = get_text_property(buffer, i, g_sym.display);
+          current_display_prop = char_property_at(buffer, i, g_sym.display);
           display_run_end =
-              next_single_property_change(buffer, i, g_sym.display);
-        }
-        if (has_invisible_property && i >= invisible_run_end) {
-          current_invisible_prop =
-              get_text_property(buffer, i, g_sym.invisible);
-          invisible_run_end =
-              next_single_property_change(buffer, i, g_sym.invisible);
+              char_property_next_change(
+                  buffer, i, g_sym.display,
+                  i < vis_end_limit ? vis_end_limit : buf_len);
         }
         next_run_end =
             face_run_end < display_run_end ? face_run_end : display_run_end;
-        if (invisible_run_end < next_run_end)
-          next_run_end = invisible_run_end;
-      }
-
-      /* Invisible text consumes no horizontal layout or drawing space.
-       * Newlines remain structural line breaks; Dired hides only the
-       * metadata span preceding each filename. */
-      if (lisp_is_true(current_invisible_prop) && ch != '\n') {
-        i++;
-        continue;
       }
 
       float font_height = char_font->ascent + char_font->descent;
@@ -1888,8 +2071,15 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
           (ch < 0x20 && ch != '\t' && ch != '\n') || ch == 0x7f;
       Character *cached_char_info = NULL;
 
-      if (ch == '\t') {
-        char_width = tab_pixel_width;
+      /* What a `display' string shows here instead of the character. */
+      const char *shown = has_display_property &&
+                                  lisp_is_string(current_display_prop)
+                              ? display_string_at(buffer, i, char_font,
+                                                  &char_width)
+                              : NULL;
+      if (shown) {
+      } else if (ch == '\t') {
+        char_width = tab_advance(&layout, x - line_start_x);
         if (lisp_is_pair(current_display_prop) &&
             lisp_is_symbol(lisp_car(current_display_prop)) &&
             lisp_is_eq(lisp_car(current_display_prop), g_sym.space)) {
@@ -1917,7 +2107,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
         char_width = cached_char_info ? cached_char_info->ax : 0;
       }
 
-      float acw = (ch == '\t')
+      float acw = (ch == '\t' || shown)
                       ? char_width
                       : (cached_char_info ? cached_char_info->ax : char_width);
 
@@ -1926,9 +2116,19 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                      !transient_mark_mode && i == (size_t)buffer->region.mark &&
                      (size_t)buffer->region.mark != point;
       bool in_region = has_region && i >= region_start && i < region_end;
+      if (in_region && has_rectangle && ch != '\n')
+        in_region = x - line_start_x >= rectangle_left - 0.5f &&
+                    x - line_start_x < rectangle_right - 0.5f;
 
       if (y < window_bottom - current_line_height)
         break;
+
+      if (numbers.due && y < window_top) {
+        float slot = line_max_font_height - line_height;
+        line_numbers_draw(&numbers, default_font, start_x,
+                          (current_line_has_box ? y - box_line_thickness : y) -
+                              slot + default_font->descent);
+      }
 
       // NEWLINE
       if (ch == '\n') {
@@ -1942,10 +2142,16 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
         // viewport so the final row is allowed to be half visible when a
         // split modeline is dragged through it.
         if (y + current_line_height > window_bottom && y < window_top) {
-          if (in_region && region_extend && region_face) {
-            float ext_width = max_x - x;
+          if (in_region && region_face && (region_extend || has_rectangle)) {
+            /* A rectangle goes on past the end of a short line. */
+            float ext_x = has_rectangle
+                              ? fmaxf(x, line_start_x + rectangle_left)
+                              : x;
+            float ext_width =
+                (has_rectangle ? line_start_x + rectangle_right : max_x) -
+                ext_x;
             if (ext_width > 0)
-              draw_background_span(x,
+              draw_background_span(ext_x,
                                    y - current_line_height +
                                        (default_font->descent * 3.4f) - 3.0f,
                                    ext_width, current_line_height,
@@ -2013,7 +2219,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
           cursor_height = line_max_font_height;
           cursor_color = get_face(FACE_CURSOR)->bg;
           cursor_found = true;
-          if (should_draw_filled && buffer->cursor.visible &&
+          if (draw_box_cursor && buffer->cursor.visible &&
               y + current_line_height > window_bottom && y < window_top)
             quad2D((vec2){cursor_x, cursor_y},
                    (vec2){cursor_width, cursor_height}, cursor_color);
@@ -2044,17 +2250,18 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
         last_drawn_bg = base_bg;
         last_face_had_box = false;
 
-        current_line_end = next_line_at_char(buffer, i + 1);
+        current_line_end = visible_next_line(&visibility, i + 1);
         // Pre-scan next line once for both font and box geometry.
         line_metrics = measure_line_render_metrics(
             buffer, win ? &win->render_plan : NULL, i + 1, current_line_end,
-            line_height, has_invisible_property, &font_cache,
+            line_height, &visibility, &font_cache,
             &metric_run_cursor);
         line_max_font_height = line_metrics.max_font_height;
         if (line_metrics.has_box) {
           y -= box_line_thickness;
           current_line_has_box = true;
         }
+        line_numbers_next(&numbers);
 
         // ══════════════════════════════════════════════════════════════════════
         // NORMAL CHARACTER
@@ -2086,9 +2293,17 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
               fringe_draw_pair(trunc, false, true, win, y, current_line_height);
             }
 
-            while (rope_iter_next_char(&iter, &ch) && ch != '\n')
-              i++;
-            if (ch == '\n') {
+            size_t next = visible_next_line(&visibility, i);
+            if (next > buf_len || rope_char_at(buffer->rope, next - 1) != '\n')
+              break;
+            if (numbers.digits)
+              numbers.line += line_index_at_pos(buffer, next) -
+                              line_index_at_pos(buffer, i) - 1;
+            i = next - 1; // The newline
+            rope_iter_destroy(&iter);
+            rope_iter_init(&iter, buffer->rope, next);
+            look_for_hidden = visibility.used ? next : SIZE_MAX;
+            {
               x = line_start_x;
               y -= current_line_height;
               if (previous_line_had_wrapped_box)
@@ -2103,18 +2318,19 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
               last_drawn_font = NULL;
               last_drawn_bg = base_bg;
               last_face_had_box = false;
-              current_line_end = next_line_at_char(buffer, i + 1);
+              current_line_end = visible_next_line(&visibility, i + 1);
               line_metrics = measure_line_render_metrics(
                   buffer, win ? &win->render_plan : NULL, i + 1,
-                  current_line_end, line_height, has_invisible_property,
+                  current_line_end, line_height, &visibility,
                   &font_cache, &metric_run_cursor);
               line_max_font_height = line_metrics.max_font_height;
               if (line_metrics.has_box) {
                 y -= box_line_thickness;
                 current_line_has_box = true;
               }
+              line_numbers_next(&numbers);
             }
-            i += 2;
+            i = next;
             continue;
           }
           if (x + char_width < start_x) {
@@ -2165,7 +2381,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
             // Re-scan the remaining portion once for the new visual line.
             line_metrics = measure_line_render_metrics(
                 buffer, win ? &win->render_plan : NULL, i, current_line_end,
-                line_height, has_invisible_property, &font_cache,
+                line_height, &visibility, &font_cache,
                 &metric_run_cursor);
             line_max_font_height = line_metrics.max_font_height;
             if (wcb) {
@@ -2199,6 +2415,12 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
           needs_bg = true;
         }
 
+        if ((ch == ' ' || ch == '\t') && !in_region &&
+            is_trailing_whitespace(&trailing, buffer, i, point)) {
+          bg_color = get_face(face_id_from_name("trailing-whitespace"))->bg;
+          needs_bg = true;
+        }
+
         if (at_cursor) {
           Character *sp = font_get_character(char_font, ' ');
           float face_space_width = sp ? sp->ax : char_font->ascent;
@@ -2212,7 +2434,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
                                      : face->fg)
                   : get_face(FACE_CURSOR)->bg;
           cursor_found = true;
-          if (should_draw_filled && buffer->cursor.visible)
+          if (draw_box_cursor && buffer->cursor.visible)
             char_color = in_region ? region_face->bg : face->bg;
           needs_bg = !color_equals(bg_color, base_bg);
         } else if (at_mark && !in_region) {
@@ -2251,7 +2473,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
         if (at_cursor) {
           cursor_x = draw_x;
           cursor_y = draw_y - char_font->descent * 2;
-          if (should_draw_filled && buffer->cursor.visible &&
+          if (draw_box_cursor && buffer->cursor.visible &&
               y + current_line_height > window_bottom && y < window_top)
             quad2D((vec2){cursor_x, cursor_y},
                    (vec2){cursor_width, cursor_height}, cursor_color);
@@ -2276,6 +2498,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
         ObsFaceShaderData background_storage;
         const ObsFaceShaderData *background_shader_data = NULL;
         if (needs_shader_data) {
+          redraw_soon(); // Shaders move
           shader_storage = make_live_face_shader_data(
               buffer, face, i, face_run_start, ch, is_control_char ? 1u : 0u);
           shader_data = &shader_storage;
@@ -2290,7 +2513,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
         if (y + current_line_height > window_bottom && y < window_top) {
 
           if (needs_bg &&
-              (!at_cursor || !should_draw_filled || !buffer->cursor.visible)) {
+              (!at_cursor || !draw_box_cursor || !buffer->cursor.visible)) {
             float bg_x = draw_x;
             float bg_y, bg_h, bg_w;
             if (face->box) {
@@ -2379,13 +2602,16 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
               }
             }
 
-            if (ch != '\t') {
+            if (shown) {
+              draw_display_string(shown, draw_x, draw_y, face, char_font,
+                                  char_color);
+            } else if (ch != '\t') {
               if (is_control_char) {
                 Face *ef = get_face(FACE_ESCAPE_GLYPH);
                 Color efg = ef ? ef->fg : char_color;
                 uint32_t vis = (ch == 0x7f) ? '?' : (ch + 64);
                 Color cc =
-                    (at_cursor && should_draw_filled && buffer->cursor.visible)
+                    (at_cursor && draw_box_cursor && buffer->cursor.visible)
                         ? face->bg
                         : efg;
                 if (shader_data) {
@@ -2413,10 +2639,10 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
               }
             } else if (face->underline || face->strike_through) {
               if (face->underline)
-                quad2D((vec2){draw_x, draw_y}, (vec2){tab_pixel_width, 1.f},
+                quad2D((vec2){draw_x, draw_y}, (vec2){char_width, 1.f},
                        face->underline_color);
               if (face->strike_through)
-                quad2D((vec2){draw_x, draw_y}, (vec2){tab_pixel_width, 1.f},
+                quad2D((vec2){draw_x, draw_y}, (vec2){char_width, 1.f},
                        face->strike_through_color);
             }
 
@@ -2428,13 +2654,17 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
             last_face_had_box = true;
 
           } else {
-            if (ch != '\t') {
+            if (shown) {
+              draw_display_string(shown, draw_x, draw_y, face, char_font,
+                                  char_color);
+              x += char_width;
+            } else if (ch != '\t') {
               if (is_control_char) {
                 Face *ef = get_face(FACE_ESCAPE_GLYPH);
                 Color efg = ef ? ef->fg : char_color;
                 uint32_t vis = (ch == 0x7f) ? '?' : (ch + 64);
                 Color cc =
-                    (at_cursor && should_draw_filled && buffer->cursor.visible)
+                    (at_cursor && draw_box_cursor && buffer->cursor.visible)
                         ? face->bg
                         : efg;
                 if (shader_data) {
@@ -2566,7 +2796,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
     cursor_height = line_max_font_height;
     cursor_color = get_face(FACE_CURSOR)->bg;
     cursor_found = true;
-    if (should_draw_filled && buffer->cursor.visible &&
+    if (draw_box_cursor && buffer->cursor.visible &&
         eob_base_y >= window_bottom && eob_base_y <= window_top)
       quad2D((vec2){cursor_x, cursor_y}, (vec2){cursor_width, cursor_height},
              cursor_color);
@@ -2601,8 +2831,22 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
         if (buffer->cursor.visible)
           buffer->cursor.blink_count++;
       }
+      if (buffer->cursor.blink_count < blink_cursor_blinks)
+        redraw_at(buffer->cursor.last_blink + (buffer->cursor.visible
+                                                   ? blink_cursor_interval
+                                                   : blink_cursor_delay));
     }
-  } else {
+    if (cursor_in_view && buffer->cursor.visible && shape.kind == CURSOR_BAR)
+      quad2D((vec2){cursor_x, cursor_y}, (vec2){shape.size, cursor_height},
+             cursor_color);
+    else if (cursor_in_view && buffer->cursor.visible &&
+             shape.kind == CURSOR_HBAR)
+      quad2D((vec2){cursor_x, cursor_y}, (vec2){cursor_width, shape.size},
+             cursor_color);
+  }
+  if (shape.kind != CURSOR_NONE &&
+      (!should_draw_filled ||
+       (shape.kind == CURSOR_HOLLOW && buffer->cursor.visible))) {
     if (is_selected || buffer->cursor.selection_dragging) {
       buffer->cursor.visible = true;
       buffer->cursor.blink_count = 0;

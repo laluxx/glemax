@@ -9,6 +9,13 @@
 (define isearch-wrapped?       f  "Non-nil means the search has wrapped around.")
 (define isearch-case-fold      t  "Non-nil means the search ignores case.
 Unless it is `yes', an upper case letter in the search string prevents that.")
+(define isearch-match-length   0    "Length of the current match.")
+(define isearch-kind           nil
+  "What the search string is: nil, `regexp', `word' or `symbol'.")
+(define isearch-error          nil  "What is wrong with the regexp, or nil.")
+(define isearch-lax-whitespace t
+  "If non-nil, a space matches any sequence of spaces and tabs.")
+(define regexp-search-ring     '()  "Earlier regexps, newest first.")
 (define isearch-states         '()
   "Earlier states of this search, newest first, for `isearch-delete-char'.")
 (define search-ring            '()  "Earlier search strings, newest first.")
@@ -64,7 +71,8 @@ In an Info buffer that is the current node unless `Info-isearch-search'."
   (setq isearch-states
         (cons (list isearch-string (point) isearch-success? isearch-forward?
                     isearch-other-end isearch-current-match isearch-wrapped?
-                    isearch-barrier isearch-case-fold)
+                    isearch-barrier isearch-case-fold isearch-match-length
+                    isearch-kind isearch-error)
               isearch-states)))
 
 (define (isearch--restore-state state)
@@ -76,7 +84,10 @@ In an Info buffer that is the current node unless `Info-isearch-search'."
   (setq isearch-current-match (list-ref state 5))
   (setq isearch-wrapped?      (list-ref state 6))
   (setq isearch-barrier       (list-ref state 7))
-  (setq isearch-case-fold     (list-ref state 8)))
+  (setq isearch-case-fold     (list-ref state 8))
+  (setq isearch-match-length  (list-ref state 9))
+  (setq isearch-kind          (list-ref state 10))
+  (setq isearch-error         (list-ref state 11)))
 
 (define (isearch--pop-state)
   (setq isearch-states (cdr isearch-states))
@@ -93,13 +104,14 @@ In an Info buffer that is the current node unless `Info-isearch-search'."
                    [(not isearch-wrapped?) ""]
                    [passed-origin "overwrapped "]
                    [else "wrapped "])]
-         [direction (if isearch-forward? ": " " backward: ")])
-    (cond
-     [(not isearch-success?)
-      (string-append "Failing " wrapped "I-search" direction)]
-     [(not isearch-wrapped?) (string-append "I-search" direction)]
-     [passed-origin (string-append "Overwrapped I-search" direction)]
-     [else (string-append "Wrapped I-search" direction)])))
+         [kind (cond [(eq? isearch-kind 'regexp) "regexp "]
+                     [(eq? isearch-kind 'word) "word "]
+                     [(eq? isearch-kind 'symbol) "symbol "]
+                     [else ""])]
+         [text (string-append
+                (if isearch-success? "" "failing ") wrapped kind
+                (if isearch-forward? "I-search: " "I-search backward: "))])
+    (string-append (string-upcase (substring text 0 1)) (substring text 1))))
 
 (define (isearch--failing-from)
   "Return where the part of the search string that has no match begins."
@@ -118,7 +130,10 @@ In an Info buffer that is the current node unless `Info-isearch-search'."
          [start  (string-length prompt)]
          [end    (+ start (string-length isearch-string))]
          [buffer (current-buffer)])
-    (message (string-append prompt isearch-string))
+    (message (string-append prompt isearch-string
+                            (if isearch-error
+                                (string-append " [" isearch-error "]")
+                                "")))
     (set-buffer (window-buffer (minibuffer-window)))
     (put-text-property 0 start 'face 'minibuffer-prompt)
     (unless isearch-success?
@@ -139,10 +154,123 @@ In an Info buffer that is the current node unless `Info-isearch-search'."
      isearch-match-end 'face 'isearch)
     (setq isearch-match-end f)))
 
+;;; Regexps
+
+(define (isearch--words text word start end)
+  "Return the regexp of the WORDs of TEXT, between START and END."
+  (let ([parts (split-string text word t)] [other word])
+    (if (null parts)
+        other
+        (concat (if (= 0 (or (string-match other text) 1)) other start)
+                (mapconcat regexp-quote parts other)
+                (if (string-match (concat other "\\'") text) other end)))))
+
+(defun word-search-regexp (string &optional lax)
+  "Return a regexp which matches words, ignoring punctuation.
+Given STRING, a string of words separated by word delimiters,
+compute a regexp that matches those exact words separated by
+arbitrary punctuation.  If LAX is non-nil, the end of the string
+need not match a word boundary."
+  (cond ((equal string "") "")
+        ((string-match "\\`\\W+\\'" string) "\\W+")
+        (t (isearch--words string "\\W+" "\\<" (if lax "" "\\>")))))
+
+(defun isearch-symbol-regexp (string &optional lax)
+  "Return a regexp which matches STRING as an expression of symbols.
+If LAX is non-nil, the end of the string need not match a symbol boundary."
+  (cond ((equal string "") "")
+        (t (concat "\\_<" (regexp-quote string) (if lax "" "\\_>")))))
+
+(defun isearch--spaces (text)
+  "Return the regexp of the string TEXT with every space lax."
+  (mapconcat regexp-quote (split-string text " +") "[ \t]+"))
+
+(define isearch--whole nil "Non-nil if the string is a whole symbol.")
+
+(defun isearch--lax-regexp-p ()
+  "Return non-nil while the last word may not be complete: it is being typed."
+  (and (not isearch--whole)
+       (member (format "%s" (or (ignore-errors (procedure-name this-command)) ""))
+               '("isearch-printing-char" "isearch-delete-char"
+                 "isearch-del-char" "isearch-yank-char"
+                 "isearch-yank-word-or-char" "isearch-yank-symbol-or-char"
+                 "isearch-yank-kill"))))
+
+(defun isearch--regexp ()
+  "Return the regexp to search for, or nil if the string is literal."
+  (cond ((eq isearch-kind 'regexp) isearch-string)
+        ((eq isearch-kind 'word)
+         (word-search-regexp isearch-string (isearch--lax-regexp-p)))
+        ((eq isearch-kind 'symbol)
+         (isearch-symbol-regexp isearch-string (isearch--lax-regexp-p)))
+        ((and isearch-lax-whitespace (string-match "[^ ] +[^ ]" isearch-string))
+         (isearch--spaces isearch-string))
+        (t nil)))
+
 (define (isearch--fold?)
   (or (eq? isearch-case-fold 'yes)
       (and isearch-case-fold
            (string=? isearch-string (string-downcase isearch-string)))))
+
+(defun isearch--find-regexp (regexp from limit)
+  "Return (START . END) of the match of REGEXP nearest to FROM, or nil.
+Set `isearch-error' if REGEXP is not valid, or not yet."
+  (let ((fold case-fold-search) (match nil))
+    (setq isearch-error nil)
+    (save-excursion
+      (goto-char from)
+      (unwind-protect
+          (condition-case err
+              (progn
+                (setq case-fold-search (if (isearch--fold?) t nil))
+                (when (if (< limit from) (re-search-backward regexp limit t)
+                        (re-search-forward regexp limit t))
+                  (setq match (cons (match-beginning 0) (match-end 0)))))
+            (error (setq isearch-error
+                         (if (string-match "\\(?:\\`\\|[^\\]\\)\\(?:\\\\\\\\\\)*\\\\\\'\\|\\[[^]]*\\'"
+                                           isearch-string)
+                             "incomplete input"
+                           "incomplete or invalid regexp"))))
+        (setq case-fold-search fold)))
+    match))
+
+(defun isearch--find-match (from limit)
+  "Return (START . END) of the match nearest to FROM, or nil."
+  (let ((regexp (isearch--regexp)))
+    (if regexp (isearch--find-regexp regexp from limit)
+      (let ((start (isearch--find isearch-string from limit (isearch--fold?))))
+        (and start (cons start (+ start (length isearch-string))))))))
+
+(defun isearch--find-visible-match (from limit)
+  "Like `isearch--find-match', but not in text that is hidden for good.
+Text that can be shown, as in a fold, is; see `search-invisible'."
+  (let ((match (isearch--find-match from limit)))
+    (unless (eq search-invisible t)
+      (while (and match
+                  (funcall 'isearch-range-invisible (car match) (cdr match)))
+        (setq match
+              (cond ((if (< limit from) (<= (car match) limit)
+                       (>= (cdr match) limit))
+                     nil)
+                    ((< limit from) (isearch--find-match (car match) limit))
+                    (t (isearch--find-match (max (cdr match) (+ (car match) 1))
+                                            limit))))))
+    match))
+
+(defun isearch--lazy-highlight-regexp (regexp current)
+  "Show the matches of REGEXP near point, except the one at CURRENT."
+  (let* ((near (isearch--nearby)) (from (car near)) (more t))
+    (while more
+      (let ((match (and (< from (cdr near))
+                        (isearch--find-regexp regexp from (cdr near)))))
+        (cond ((null match) (setq more nil))
+              (t (unless (or (equal (car match) current)
+                             (= (car match) (cdr match)))
+                   (add-face-text-property (car match) (cdr match)
+                                           'lazy-highlight))
+                 (setq from (max (+ from 1) (cdr match)
+                                 (+ (car match) 1)))))))
+    near))
 
 (define (isearch-highlight start end)
   "Highlight the match from START to END, and the others near it."
@@ -155,13 +283,18 @@ In an Info buffer that is the current node unless `Info-isearch-search'."
   (isearch-clear-highlight)
   (unless (string=? isearch-string "")
     (when (and isearch-success? isearch-current-match)
+      (funcall 'isearch-close-unnecessary-overlays isearch-current-match
+               (+ isearch-current-match isearch-match-length))
       (isearch-highlight isearch-current-match
                          (+ isearch-current-match
-                            (string-length isearch-string))))
-    (when isearch-lazy-highlight
+                            isearch-match-length)))
+    (when (and isearch-lazy-highlight (not isearch-error))
       (setq isearch-lazy-highlight-overlays
-            (list (isearch--lazy-highlight isearch-string (isearch--fold?)
-                                           isearch-current-match)))))
+            (list (if (isearch--regexp)
+                      (isearch--lazy-highlight-regexp (isearch--regexp)
+                                                      isearch-current-match)
+                      (isearch--lazy-highlight isearch-string (isearch--fold?)
+                                               isearch-current-match))))))
   (isearch-update-message))
 
 ;;; Searching
@@ -169,11 +302,12 @@ In an Info buffer that is the current node unless `Info-isearch-search'."
 (define (isearch-search)
   "Search from point in the current direction, and move to the match."
   (let* ([bounds (isearch--bounds)]
-         [match (isearch--find isearch-string (point)
-                               (if isearch-forward? (cadr bounds) (car bounds))
-                               (isearch--fold?))])
+         [found (isearch--find-visible-match
+                 (point) (if isearch-forward? (cadr bounds) (car bounds)))]
+         [match (and found (car found))])
     (if match
-        (let ([end (+ match (string-length isearch-string))])
+        (let ([end (cdr found)])
+          (setq isearch-match-length (- end match))
           (setq isearch-success? t)
           (setq isearch-current-match match)
           (setq isearch-other-end (if isearch-forward? match end))
@@ -196,18 +330,30 @@ In an Info buffer that is the current node unless `Info-isearch-search'."
 (define (isearch-process-search-string text)
   "Add TEXT to the search string, and search for the result."
   (setq isearch-string (string-append isearch-string text))
-  ;; More characters cannot make a failing search succeed.
-  (when isearch-success?
+  ;; More characters cannot make a failing search succeed, except in a regexp.
+  (when (or isearch-success? (isearch--regexp))
     (when isearch-other-end
       (goto-char (if isearch-forward?
                      isearch-other-end
                      (min-int isearch-origin
                               (min-int isearch-barrier
                                        (+ isearch-other-end
-                                          (string-length text)))))))
+                                          (string-length text)
+                                          (if (isearch--regexp) 1 0)))))))
     (isearch-search))
   (isearch--push-state)
   (isearch-update))
+
+(defun isearch--ring ()
+  "Return the earlier strings of this kind of search."
+  (if (eq isearch-kind 'regexp) regexp-search-ring search-ring))
+
+(defun isearch--skip-empty-match ()
+  "Leave an empty match of a regexp, which would be found again."
+  (when (and isearch-success? isearch-current-match (= isearch-match-length 0))
+    (if isearch-forward?
+        (unless (eobp) (forward-char 1))
+      (unless (bobp) (backward-char 1)))))
 
 (define (isearch-repeat forward?)
   "Search again for the same string, FORWARD? or backward."
@@ -215,12 +361,13 @@ In an Info buffer that is the current node unless `Info-isearch-search'."
    [(not (eq? forward? isearch-forward?))
     (setq isearch-forward? forward?)]
    [(string=? isearch-string "")
-    (when (pair? search-ring)
-      (setq isearch-string (car search-ring)))]
+    (when (pair? (isearch--ring))
+      (setq isearch-string (car (isearch--ring))))]
    [(not isearch-success?)
     (setq isearch-wrapped? t)
     (goto-char (if forward? (car (isearch--bounds)) (cadr (isearch--bounds))))])
   (setq isearch-barrier (point))
+  (isearch--skip-empty-match)
   (if (string=? isearch-string "")
       (setq isearch-success? t)
       (begin
@@ -240,23 +387,33 @@ In an Info buffer that is the current node unless `Info-isearch-search'."
 (define (isearch-done)
   "Leave the search, remembering its string and where it started."
   (isearch-clear-highlight)
+  (funcall 'isearch-clean-overlays)
   (remove-hook 'pre-command-hook 'isearch--pre-command)
   (isearch-mode -1)
   (unless (or (string=? isearch-string "")
-              (and (pair? search-ring)
-                   (string=? isearch-string (car search-ring))))
-    (setq search-ring (cons isearch-string search-ring)))
+              (and (pair? (isearch--ring))
+                   (string=? isearch-string (car (isearch--ring)))))
+    (if (eq? isearch-kind 'regexp)
+        (setq regexp-search-ring (cons isearch-string regexp-search-ring))
+        (setq search-ring (cons isearch-string search-ring))))
   (isearch--info-call 'Info-isearch-end))
 
 (define (isearch--pre-command)
   "Leave the search before a command that is not part of it."
-  (unless (string-prefix? "isearch-" (procedure-name this-command))
+  (unless (or (string-prefix? "isearch-" (procedure-name this-command))
+              (member (procedure-name this-command)
+                      '("universal-argument" "digit-argument"
+                        "negative-argument")))
     (isearch-done)
     (message "")))
 
 (define (isearch-start forward?)
   "Initialise state and activate isearch-mode."
   (setq isearch-string        "")
+  (setq isearch-kind          nil)
+  (setq isearch-error         nil)
+  (setq isearch--whole        nil)
+  (setq isearch-match-length  0)
   (setq isearch-forward?      forward?)
   (setq isearch-origin        (point))
   (setq isearch-barrier       (point))
@@ -291,8 +448,8 @@ Quitting restores point to where the search started."
   (if isearch-success?
       (begin
         (isearch--info-call 'Info-isearch-abort)
-        (isearch-done)
         (goto-char isearch-origin)
+        (isearch-done)
         (message "Quit"))
       (begin
         (while (and (not isearch-success?) (pair? (cdr isearch-states)))
@@ -349,10 +506,10 @@ Quitting restores point to where the search started."
 
 (define (isearch--ring-goto index)
   "Search for the string at INDEX in `search-ring' instead."
-  (when (and (>= index 0) (< index (length search-ring)))
+  (when (and (>= index 0) (< index (length (isearch--ring))))
     (setq isearch-ring-index index)
     (isearch--restore-state (car (reverse isearch-states)))
-    (isearch-process-search-string (list-ref search-ring index))))
+    (isearch-process-search-string (list-ref (isearch--ring) index))))
 
 (define (isearch-ring-retreat)
   "Retreat to the previous search string in the ring."
@@ -364,6 +521,187 @@ Quitting restores point to where the search started."
   (interactive "")
   (isearch--ring-goto (- isearch-ring-index 1)))
 
+(defun isearch-yank-string (string)
+  "Pull STRING into search string."
+  (let ((text (if (isearch--fold?) (downcase string) string)))
+    (isearch-process-search-string
+     (if (eq isearch-kind 'regexp) (regexp-quote text) text))))
+
+;; Pieces of the buffer
+
+(defun isearch--yank-to (function)
+  "Pull the text from the end of the match to where FUNCTION moves."
+  (let* ((origin (point))
+         (start (if (and (not isearch-forward?) isearch-other-end)
+                    isearch-other-end (point)))
+         (text (save-excursion (goto-char start) (funcall function)
+                               (buffer-substring start (point)))))
+    (goto-char origin)
+    (isearch-yank-string text)))
+
+(defun isearch-yank-char (&optional arg)
+  "Pull next character from buffer into search string."
+  (interactive "p")
+  (isearch--yank-to (lambda () (forward-char 1))))
+
+(defun isearch-yank-word-or-char (&optional arg)
+  "Pull next character or word from buffer into search string."
+  (interactive "p")
+  (isearch--yank-to
+   (lambda ()
+     (if (memq (char-syntax (following-char)) '(?w))
+         (forward-word 1)
+       (forward-char 1)))))
+
+(defun isearch-yank-symbol-or-char (&optional arg)
+  "Pull next character or symbol from buffer into search string."
+  (interactive "p")
+  (isearch--yank-to
+   (lambda ()
+     (if (memq (char-syntax (following-char)) '(?w ?_))
+         (forward-symbol 1)
+       (forward-char 1)))))
+
+(defun isearch-yank-line (&optional arg)
+  "Pull rest of line from buffer into search string."
+  (interactive "p")
+  (isearch--yank-to
+   (lambda () (if (eolp) (forward-line 1) (goto-char (line-end-position))))))
+
+(defun isearch-yank-kill ()
+  "Pull string from kill ring into search string."
+  (interactive)
+  (isearch-yank-string (current-kill 0)))
+
+(defun isearch-yank-pop-only (&optional arg)
+  "Replace just-yanked search string with previously killed string."
+  (interactive "p")
+  (let ((text (current-kill (or arg 1))))
+    (when (consp (cdr isearch-states)) (isearch--pop-state))
+    (isearch-yank-string text)))
+
+(defun isearch-del-char (&optional arg)
+  "Delete character from end of search string and search again."
+  (interactive "p")
+  (let ((length (length isearch-string)))
+    (when (> length 0)
+      (setq isearch-string (substring isearch-string 0 (max 0 (- length (or arg 1)))))
+      (if (equal isearch-string "")
+          (progn (setq isearch-success? t) (setq isearch-current-match nil)
+                 (isearch--push-state) (isearch-update))
+        (isearch-search-and-update)))))
+
+(defun isearch-quote-char ()
+  "Quote special characters for incremental search."
+  (interactive)
+  (isearch-process-search-string (char-to-string (read-char))))
+
+(defun isearch--set-kind (kind)
+  (setq isearch-kind (if (eq isearch-kind kind) nil kind))
+  (setq isearch-success? t)
+  (if (equal isearch-string "") (isearch-update)
+    (isearch-search-and-update)))
+
+(defun isearch-toggle-regexp ()
+  "Toggle regexp searching on or off."
+  (interactive)
+  (isearch--set-kind 'regexp))
+
+(defun isearch-toggle-word ()
+  "Toggle word searching on or off."
+  (interactive)
+  (isearch--set-kind 'word))
+
+(defun isearch-toggle-symbol ()
+  "Toggle symbol searching on or off."
+  (interactive)
+  (isearch--set-kind 'symbol))
+
+(defun isearch-toggle-lax-whitespace ()
+  "Toggle whitespace matching in searching on or off."
+  (interactive)
+  (setq isearch-lax-whitespace (not isearch-lax-whitespace))
+  (isearch-search-and-update))
+
+(defun isearch-edit-string ()
+  "Edit the search string in the minibuffer, then go on searching."
+  (interactive)
+  (let ((kind isearch-kind) (forward isearch-forward?) (origin isearch-origin)
+        (old isearch-string) (buffer (current-buffer)) (start (point)))
+    (isearch-done)
+    (let ((text (read-from-minibuffer (isearch-prompt-string) old)))
+      (with-current-buffer buffer
+        (goto-char origin)
+        (isearch-start forward)
+        (setq isearch-kind kind)
+        (isearch-process-search-string text)))))
+
+(defun isearch-beginning-of-buffer (&optional arg)
+  "Go to the first occurrence of the current search string."
+  (interactive "p")
+  (unless isearch-forward? (setq isearch-forward? t))
+  (goto-char (point-min))
+  (setq isearch-other-end nil)
+  (isearch-search-and-update))
+
+(defun isearch-end-of-buffer (&optional arg)
+  "Go to the last occurrence of the current search string."
+  (interactive "p")
+  (setq isearch-forward? nil)
+  (goto-char (point-max))
+  (setq isearch-other-end nil)
+  (isearch-search-and-update))
+
+(defun isearch-complete ()
+  "Complete the search string from the strings on the search ring."
+  (interactive)
+  (let* ((text isearch-string)
+         (choices (filter (lambda (old) (string-prefix-p text old))
+                          (isearch--ring))))
+    (if (null choices) (message "No completions of search string")
+      (let ((choice (try-completion text choices)))
+        (when (and (stringp choice) (> (length choice) (length text)))
+          (isearch-process-search-string (substring choice (length text))))))))
+
+(defun isearch--current-regexp ()
+  (or (isearch--regexp) (regexp-quote isearch-string)))
+
+(defun isearch-occur (&optional nlines)
+  "Run `occur' using the last search string as the regexp."
+  (interactive "P")
+  (let ((regexp (isearch--current-regexp)))
+    (isearch-done)
+    (funcall 'occur regexp nlines)))
+
+(defun isearch-highlight-regexp ()
+  "Exit Isearch mode and call `highlight-regexp'."
+  (interactive)
+  (let ((regexp (isearch--current-regexp)))
+    (isearch-done)
+    (funcall 'highlight-regexp regexp (funcall 'hi-lock--next-face))))
+
+(defun isearch--query-replace (regexp-p)
+  (let ((text isearch-string) (at (or isearch-other-end (point)))
+        (forward isearch-forward?))
+    (isearch-done)
+    (when forward (goto-char at))
+    (let ((to (read-from-minibuffer
+               (format "Query replace%s %s with: "
+                       (if regexp-p " regexp" "") text)
+               "" 'query-replace-history)))
+      (if regexp-p (query-replace-regexp text to)
+        (query-replace text to)))))
+
+(defun isearch-query-replace ()
+  "Start `query-replace' with string to replace from last search string."
+  (interactive)
+  (isearch--query-replace (eq isearch-kind 'regexp)))
+
+(defun isearch-query-replace-regexp ()
+  "Start `query-replace-regexp' with string to replace from last search string."
+  (interactive)
+  (isearch--query-replace t))
+
 (define isearch-mode-map (make-sparse-keymap))
 
 (register-minor-mode (minor-mode-symbol "isearch-mode")
@@ -371,6 +709,7 @@ Quitting restores point to where the search started."
                                             f f f))
 
 (define-character-range isearch-mode-map 32 126 isearch-printing-char)
+(define-key isearch-mode-map "<text>"      isearch-printing-char)
 
 (define-key isearch-mode-map "C-s"         isearch-repeat-forward)
 (define-key isearch-mode-map "C-r"         isearch-repeat-backward)
@@ -379,20 +718,108 @@ Quitting restores point to where the search started."
 (define-key isearch-mode-map "DEL"         isearch-delete-char)
 (define-key isearch-mode-map "BS"          isearch-delete-char)
 (define-key isearch-mode-map "<backspace>" isearch-delete-char)
-(define-key isearch-mode-map "C-w"         isearch-yank-word)
 (define-key isearch-mode-map "M-c"         isearch-toggle-case-fold)
 (define-key isearch-mode-map "M-p"         isearch-ring-retreat)
 (define-key isearch-mode-map "M-n"         isearch-ring-advance)
+(define-key isearch-mode-map "C-w"         isearch-yank-word-or-char)
+(define-key isearch-mode-map "C-M-w"       isearch-yank-symbol-or-char)
+(define-key isearch-mode-map "C-M-y"       isearch-yank-char)
+(define-key isearch-mode-map "C-M-d"       isearch-del-char)
+(define-key isearch-mode-map "C-y"         isearch-yank-kill)
+(define-key isearch-mode-map "M-y"         isearch-yank-pop-only)
+(define-key isearch-mode-map "C-q"         isearch-quote-char)
+(define-key isearch-mode-map "C-M-s"       isearch-repeat-forward)
+(define-key isearch-mode-map "C-M-r"       isearch-repeat-backward)
+(define-key isearch-mode-map "C-M-i"       isearch-complete)
+(define-key isearch-mode-map "M-r"         isearch-toggle-regexp)
+(define-key isearch-mode-map "M-e"         isearch-edit-string)
+(define-key isearch-mode-map "M-%"         isearch-query-replace)
+(define-key isearch-mode-map "C-M-%"       isearch-query-replace-regexp)
+(define-key isearch-mode-map "M-s e"       isearch-edit-string)
+(define-key isearch-mode-map "M-s c"       isearch-toggle-case-fold)
+(define-key isearch-mode-map "M-s r"       isearch-toggle-regexp)
+(define-key isearch-mode-map "M-s w"       isearch-toggle-word)
+(define-key isearch-mode-map "M-s _"       isearch-toggle-symbol)
+(define-key isearch-mode-map "M-s SPC"     isearch-toggle-lax-whitespace)
+(define-key isearch-mode-map "M-s o"       isearch-occur)
+(define-key isearch-mode-map "M-s h r"     isearch-highlight-regexp)
+(define-key isearch-mode-map "M-s C-e"     isearch-yank-line)
+(define-key isearch-mode-map "M-s M-<"     isearch-beginning-of-buffer)
+(define-key isearch-mode-map "M-s M->"     isearch-end-of-buffer)
 
-(define (isearch-forward )
-  "Start incremental search forward."
-  (interactive "")
-  (isearch-start t))
+(defun isearch--start-kind (forward kind)
+  (isearch-start forward)
+  (setq isearch-kind kind)
+  (isearch-update-message))
 
-(define (isearch-backward )
-  "Start incremental search backward."
-  (interactive "")
-  (isearch-start f))
+(defun isearch-forward (&optional regexp-p no-recursive-edit)
+  "Do incremental search forward.
+With a prefix argument, do an incremental regular expression search instead.
+As you type characters, they add to the search string and are found.
+Type DEL to cancel last input item from end of search string.
+Type RET to exit, leaving point at location found.
+Type C-s to search again forward, C-r to search again backward.
+Type C-w to yank next word or character in buffer onto the search string.
+Type C-M-w to yank next symbol, M-s C-e to yank rest of line, C-y a kill.
+Type M-r to toggle regexp, M-s w word, M-s _ symbol, M-c case-sensitive search.
+Type M-p, M-n for earlier strings, M-e to edit the string in the minibuffer.
+Type M-% to replace the matches, M-s o to list them.
+Type C-g while searching or when search has failed cancels input
+back to what has been found successfully; when search is successful, aborts."
+  (interactive "P")
+  (isearch--start-kind t (and regexp-p 'regexp)))
+
+(defun isearch-backward (&optional regexp-p no-recursive-edit)
+  "Do incremental search backward.
+With a prefix argument, do a regular expression search instead.
+See the command `isearch-forward' for more information."
+  (interactive "P")
+  (isearch--start-kind nil (and regexp-p 'regexp)))
+
+(defun isearch-forward-regexp (&optional not-regexp no-recursive-edit)
+  "Do incremental search forward for regular expression."
+  (interactive "P")
+  (isearch--start-kind t (if not-regexp nil 'regexp)))
+
+(defun isearch-backward-regexp (&optional not-regexp no-recursive-edit)
+  "Do incremental search backward for regular expression."
+  (interactive "P")
+  (isearch--start-kind nil (if not-regexp nil 'regexp)))
+
+(defun isearch-forward-word (&optional not-word no-recursive-edit)
+  "Do incremental search forward for a sequence of words."
+  (interactive "P")
+  (isearch--start-kind t (if not-word nil 'word)))
+
+(defun isearch-forward-symbol (&optional not-symbol no-recursive-edit)
+  "Do incremental search forward for a symbol."
+  (interactive "P")
+  (isearch--start-kind t (if not-symbol nil 'symbol)))
+
+(defun isearch-forward-symbol-at-point (&optional arg)
+  "Do incremental search forward for a symbol found near point."
+  (interactive "P")
+  (let ((symbol (symbol-at-point)) (start (point)))
+    (if (null symbol) (progn (isearch-forward-symbol) (message "No symbol at point"))
+      (let ((name (format "%s" symbol)))
+        ;; From the start of the symbol, so that this one is found first.
+        (unless (looking-at "\\_<") (forward-symbol -1))
+        (isearch-forward-symbol)
+        (setq isearch-origin start)
+        (setq isearch--whole t)
+        (isearch-yank-string name)))))
+
+(defun isearch-forward-thing-at-point ()
+  "Do incremental search forward for the \"thing\" found near point:
+the active region, or the symbol."
+  (interactive)
+  (if (use-region-p)
+      (let ((text (buffer-substring (region-beginning) (region-end))))
+        (goto-char (region-beginning))
+        (deactivate-mark)
+        (isearch-forward)
+        (isearch-yank-string text))
+    (isearch-forward-symbol-at-point)))
 
 (define-key (current-global-map) "C-s" isearch-forward)
 (define-key (current-global-map) "C-r" isearch-backward)

@@ -1,0 +1,756 @@
+;;; grep.mon --- run grep, go to matches; projects and definitions  -*- mode: monad -*-
+;;
+;; The lines of a list of matches carry a `location', (FILE LINE COLUMN), which
+;; `next-error' (M-g n) uses too.
+
+(define grep-mode-map (make-sparse-keymap))
+(define grep-history nil "History list for grep.")
+(define grep-command "grep -nH -e " "The default grep command for \\[grep].")
+
+(define-derived-mode grep-mode fundamental-mode "Grep"
+  "Major mode for lists of matches.  RET goes to the one of this line."
+  (use-local-map grep-mode-map)
+  (setq truncate-lines t))
+
+(defun grep--insert-matches (output directory regexp)
+  "Insert the FILE:LINE:TEXT lines of OUTPUT.  Return their number."
+  (let ((count 0))
+    (dolist (line (split-string output "\n" t))
+      (let ((start (point)))
+        (insert line "\n")
+        (when (string-match "^\\([^:\n]+\\):\\([0-9]+\\):" line)
+          (let ((file (match-string 1 line)) (text (match-end 0))
+                (number (string-to-number (match-string 2 line)))
+                (file-end (match-end 1)) (column 0))
+            (setq count (+ count 1))
+            (when (and regexp
+                       (string-match regexp (substring line text)))
+              (setq column (match-beginning 0))
+              (put-text-property (+ start text column)
+                                 (+ start text (match-end 0)) 'face 'match))
+            (put-text-property start (+ start file-end) 'face
+                               'font-lock-function-name-face)
+            (put-text-property (+ start file-end 1) (+ start text -1) 'face
+                               'font-lock-number-face)
+            (put-text-property start (point) 'location
+                               (list (expand-file-name (concat directory file))
+                                     number column))
+            (put-text-property start (- (point) 1) 'mouse-face 'highlight)))))
+    count))
+
+(defun grep--show (name heading output directory regexp)
+  "Show OUTPUT in the buffer NAME.  Return the number of matches."
+  (let ((buffer (get-buffer-create name)) (count 0))
+    (with-current-buffer buffer
+      (%buffer-set-read-only nil)
+      (erase-buffer)
+      (grep-mode)
+      (setq default-directory directory)
+      (insert heading)
+      (setq count (grep--insert-matches output directory regexp))
+      (insert (format "\n%d match%s found\n" count (if (= count 1) "" "es")))
+      (goto-char (point-min))
+      (set-buffer-modified-p nil)
+      (%buffer-set-read-only t))
+    (setq next-error-last-buffer buffer)
+    (display-buffer buffer)
+    (message "%d match%s found" count (if (= count 1) "" "es"))
+    count))
+
+(defun grep (command-args)
+  "Run Grep with user-specified COMMAND-ARGS, collect output in a buffer.
+Use \\[next-error] to go to the text where grep hits are found."
+  (interactive (list (read-from-minibuffer "Run grep (like this): "
+                                           grep-command 'grep-history)))
+  (let ((directory default-directory))
+    (grep--show "*grep*" (concat command-args "\n\n")
+                (cdr (shell-command--run command-args nil directory))
+                directory nil)))
+
+(defun rgrep (regexp &optional files dir)
+  "Recursively grep for REGEXP in FILES in directory tree rooted at DIR."
+  (interactive (list (read-regexp "Search for")
+                     (read-string "Search in files matching wildcard: " "*")
+                     (read-directory-name "Base directory: ")))
+  (let ((directory (file-name-as-directory (expand-file-name (or dir ".")))))
+    (grep--show "*grep*" (format "rgrep %s in %s\n\n" regexp directory)
+                (cdr (shell-command--run
+                      (concat "grep -rnI --exclude-dir=.git --include="
+                              (shell-quote-argument (or files "*")) " -e "
+                              (shell-quote-argument regexp) " .")
+                      nil directory))
+                directory regexp)))
+
+(defun grep-goto-match ()
+  "Go to the match of the current line, in another window."
+  (interactive)
+  (let ((location (get-text-property (line-beginning-position) 'location)))
+    (unless location (user-error "No match on this line"))
+    (setq next-error-last-buffer (current-buffer))
+    (next-error--visit location)))
+
+(defun grep--move (step)
+  (let ((here (point)) (moving t))
+    (while moving
+      (let ((at (line-beginning-position)))
+        (forward-line step)
+        (cond ((or (= at (line-beginning-position)) (eobp))
+               (goto-char here)
+               (user-error (if (> step 0) "Moved past last error"
+                             "Moved back before first error")))
+              ((get-text-property (point) 'location) (setq moving nil)))))))
+
+(defun grep-next-match ()
+  "Move to the next match."
+  (interactive)
+  (grep--move 1))
+
+(defun grep-previous-match ()
+  "Move to the previous match."
+  (interactive)
+  (grep--move -1))
+
+(defun grep-display-match ()
+  "Show the match of the current line, without leaving the list."
+  (interactive)
+  (let ((window (selected-window)))
+    (grep-goto-match)
+    (recenter)
+    (select-window window)))
+
+(define-key grep-mode-map "RET" grep-goto-match)
+(define-key grep-mode-map "o" grep-display-match)
+(define-key grep-mode-map "C-o" grep-display-match)
+(define-key grep-mode-map "n" grep-next-match)
+(define-key grep-mode-map "p" grep-previous-match)
+(define-key grep-mode-map "q" quit-window)
+(define compile-command "make -k " "Last shell command used to do a compilation.")
+
+(defun project-root (&optional directory)
+  "Return the root directory of the project of DIRECTORY, or nil."
+  (locate-dominating-file (or directory default-directory) ".git"))
+(define compile--buffer-name nil)
+
+(defun compile--append (text directory)
+  "Add TEXT at the end; point stays, for `next-error' to start there."
+  (let ((at (point)))
+    (goto-char (point-max))
+    (dolist (line (split-string (substring text 0 (- (length text) 1)) "\n"))
+      (let ((start (point)))
+        (insert line "\n")
+        (when (string-match
+               "^\\([^: \n]+\\):\\([0-9]+\\):\\(\\([0-9]+\\):\\)?" line)
+          (let ((file (match-string 1 line)) (end (match-end 1))
+                (number (string-to-number (match-string 2 line)))
+                (column (match-string 4 line)))
+            (put-text-property start (+ start end) 'face
+                               (if (string-match "warning:" line) 'warning
+                                 (if (string-match "error:" line) 'error
+                                   'success)))
+            (put-text-property
+             start (point) 'location
+             (list (if (string-prefix-p "/" file) file (concat directory file))
+                   number
+                   (if column (- (string-to-number column) 1) 0)))))))
+    (goto-char at)))
+
+(define compile--job nil "The running compilation, or nil.")
+(define compile--rest "" "What it wrote of a line that is not complete.")
+(define compile--buffer nil)
+(define compile--directory nil)
+
+(defun compile--show-text (text)
+  (when (buffer-live-p compile--buffer)
+    (with-current-buffer compile--buffer
+      (compile--append text compile--directory))))
+
+(defun compile--output (piece)
+  "Show the complete lines of what was written up to PIECE."
+  (setq compile--rest (concat compile--rest piece))
+  (let ((end (string-rindex compile--rest (Char 10))))
+    (when end
+      (let ((lines (substring compile--rest 0 (+ end 1))))
+        (setq compile--rest (substring compile--rest (+ end 1)))
+        (compile--show-text lines)))))
+(define compile--timer nil)
+
+(defun compile--finish (status)
+  (let ((result (if (= status 0) "finished"
+                  (format "exited abnormally with code %d" status))))
+    (setq compile--job nil)
+    (when compile--timer (cancel-timer compile--timer))
+    (setq compile--timer nil)
+    (compile--show-text (concat compile--rest "\nCompilation " result "\n"))
+    (setq compile--rest "")
+    (message "Compilation %s" result)))
+
+(defun compile--poll ()
+  "Take what the compilation has written."
+  (let ((more compile--job))
+    (while more
+      (let ((piece (shell-command--read compile--job)))
+        (cond ((stringp piece) (compile--output piece))
+              ((numberp piece) (setq more nil) (compile--finish piece))
+              (t (setq more nil)))))))
+
+(defun compile--start (command directory buffer)
+  "Run COMMAND, with its output and the places it names in BUFFER."
+  (when compile--job (shell-command--kill compile--job))
+  (setq next-error-last-buffer buffer)
+  (setq compile--buffer buffer)
+  (setq compile--directory directory)
+  (setq compile--rest "")
+  (setq compile--job (shell-command--start command directory))
+  (unless compile--timer
+    (setq compile--timer (run-with-timer 0.05 0.05 compile--poll))))
+
+(defun kill-compilation ()
+  "Kill the process made by the \\[compile] command."
+  (interactive)
+  (unless compile--job (user-error "The compilation process is not running"))
+  (shell-command--kill compile--job)
+  (compile--finish 2))
+
+(defun compile--run (command directory name)
+  "Run COMMAND in DIRECTORY and show what it writes in the buffer NAME."
+  (save-some-buffers)
+  (setq compile--buffer-name name)
+  (let ((buffer (get-buffer-create name)))
+    (with-current-buffer buffer
+      (%buffer-set-read-only nil)
+      (erase-buffer)
+      (grep-mode)
+      (%buffer-set-read-only nil)
+      (setq default-directory directory)
+      (insert (format "-*- mode: compilation; default-directory: \"%s\" -*-\n\n%s\n"
+                      (abbreviate-file-name directory) command))
+      (goto-char (point-min)))
+    (display-buffer buffer)
+    (compile--start command directory buffer)))
+
+(defun compile (command)
+  "Compile the program including the current buffer.  Default: run `make'.
+Use \\[next-error] to go to the errors."
+  (interactive (list (read-from-minibuffer "Compile command: " compile-command
+                                           'compile-history)))
+  (setq compile-command command)
+  (compile--run command (or (project-root) default-directory) "*compilation*"))
+(define compile-history nil "List of recent compile commands.")
+
+(defun recompile ()
+  "Re-compile the program including the current buffer."
+  (interactive)
+  (compile compile-command))
+
+;;; Projects
+
+(define project--roots nil "Roots that were found, the last used one first.")
+
+(defun project--current ()
+  "Return the root of the current project; ask for one if there is none."
+  (let ((root (or (project-root)
+                  (project-root
+                   (file-name-as-directory
+                    (expand-file-name
+                     (read-directory-name "Select project: "))))
+                  (user-error "No project found"))))
+    (setq project--roots
+          (cons root (filter (lambda (old) (not (equal old root)))
+                             project--roots)))
+    root))
+
+(defun project--files (root)
+  "Return the names of the files of the project ROOT, relative to it."
+  (split-string (cdr (shell-command--run
+                      "git ls-files -co --exclude-standard" nil root))
+                "\n" t))
+
+(defun project-find-file (&optional include-all)
+  "Visit a file (with completion) in the current project."
+  (interactive "P")
+  (let* ((root (project--current))
+         (file (completing-read
+                (format "Find file in %s: " (abbreviate-file-name root))
+                (project--files root))))
+    (unless (equal file "") (find-file (concat root file)))))
+(define project-or-external-find-file project-find-file)
+
+(defun project-find-regexp (regexp)
+  "Find all matches for REGEXP in the current project's files."
+  (interactive (list (read-regexp "Find regexp")))
+  (let ((root (project--current)))
+    (grep--show "*xref*" (format "%s in %s\n\n" regexp root)
+                (cdr (shell-command--run
+                      (concat "git grep -nIE --untracked -e "
+                              (shell-quote-argument regexp))
+                      nil root))
+                root regexp)))
+(define project-or-external-find-regexp project-find-regexp)
+
+(defun project-find-dir ()
+  "Start Dired in a directory inside the current project."
+  (interactive)
+  (let ((root (project--current)) (dirs nil))
+    (dolist (file (project--files root))
+      (let ((dir (file-name-directory file)))
+        (when (and (stringp dir) (string-match "/" file)
+                   (not (equal dir (car dirs))) (not (member dir dirs)))
+          (setq dirs (cons dir dirs)))))
+    (dired (concat root (completing-read "Dired: " (cons "./" (reverse dirs)))))))
+
+(defun project-dired ()
+  "Start Dired in the current project's root."
+  (interactive)
+  (dired (project--current)))
+
+(defun project--with-root (function)
+  "Call FUNCTION with `default-directory' at the root of the project."
+  (let ((root (project--current)) (old default-directory)
+        (buffer (current-buffer)))
+    (setq default-directory root)
+    (unwind-protect (funcall function)
+      (with-current-buffer buffer (setq default-directory old)))))
+
+(defun project-shell-command ()
+  "Run `shell-command' in the current project's root directory."
+  (interactive)
+  (project--with-root (lambda () (call-interactively 'shell-command))))
+
+(defun project-async-shell-command ()
+  "Run `async-shell-command' in the current project's root directory."
+  (interactive)
+  (project--with-root (lambda () (call-interactively 'async-shell-command))))
+
+(defun project-compile ()
+  "Run `compile' in the project root."
+  (interactive)
+  (call-interactively 'compile))
+
+(defun project--buffers (root)
+  (filter (lambda (buffer)
+            (string-prefix-p root
+                             (or (buffer-file-name buffer)
+                                 (buffer-local-value 'default-directory buffer)
+                                 "")))
+          (buffer-list)))
+
+(defun project-switch-to-buffer (buffer)
+  "Display buffer BUFFER of the current project in the selected window."
+  (interactive
+   (list (completing-read "Switch to buffer: "
+                          (mapcar buffer-name
+                                  (project--buffers (project--current))))))
+  (switch-to-buffer buffer))
+
+(defun project--buffer-killed-p (buffer)
+  (or (buffer-file-name buffer)
+      (memq (buffer-local-value 'major-mode buffer)
+            '(dired-mode grep-mode compilation-mode shell-mode diff-mode))))
+
+(defun project-kill-buffers ()
+  "Kill the buffers belonging to the current project.
+These are the ones that visit files, and those of Dired and of commands."
+  (interactive)
+  (let* ((root (project--current))
+         (buffers (filter project--buffer-killed-p (project--buffers root))))
+    (when (yes-or-no-p (format "Kill %d buffers in %s? " (length buffers)
+                               (abbreviate-file-name root)))
+      (dolist (buffer buffers) (kill-buffer buffer)))))
+
+(defun project-switch-project (dir)
+  "\"Switch\" to another project by visiting one of its files."
+  (interactive
+   (list (completing-read "Select project: "
+                          (or project--roots (list (project--current))))))
+  (let ((root (file-name-as-directory (expand-file-name dir))))
+    (setq default-directory root)
+    (project-find-file)))
+
+;;; Definitions
+
+(define xref--history nil "Places that `xref-go-back' goes to.")
+(define xref--future nil "Places that `xref-go-forward' goes to.")
+
+(defun xref-push-marker ()
+  "Remember point for `xref-go-back'."
+  (setq xref--history (cons (copy-marker (point)) xref--history))
+  (setq xref--future nil))
+
+(defun xref--go (marker)
+  (unless (buffer-live-p (marker-buffer marker))
+    (user-error "The marked buffer has been deleted"))
+  (switch-to-buffer (marker-buffer marker))
+  (goto-char (marker-position marker)))
+
+(defun xref-go-back ()
+  "Go back to the previous position in xref history."
+  (interactive)
+  (unless xref--history (user-error "At start of xref history"))
+  (let ((marker (car xref--history)))
+    (setq xref--history (cdr xref--history))
+    (setq xref--future (cons (copy-marker (point)) xref--future))
+    (xref--go marker)))
+
+(defun xref-go-forward ()
+  "Go to the point where a previous \\[xref-go-back] was invoked."
+  (interactive)
+  (unless xref--future (user-error "At end of xref history"))
+  (let ((marker (car xref--future)))
+    (setq xref--future (cdr xref--future))
+    (setq xref--history (cons (copy-marker (point)) xref--history))
+    (xref--go marker)))
+
+(defun xref--identifier (prompt)
+  (let ((at (symbol-at-point)))
+    (if (and at (not current-prefix-arg)) (format "%s" at)
+      (let ((text (read-string (concat prompt ": "))))
+        (if (equal text "") (user-error "There is no identifier here") text)))))
+
+(defun xref--definition-pattern (identifier)
+  "Return the extended regexp of the lines that define IDENTIFIER."
+  (let ((name (regexp-quote identifier)))
+    (cond
+     ((memq major-mode '(c-mode))
+      (concat "^#[ \t]*define[ \t]+" name "([^A-Za-z0-9_]|$)"
+              "|^[A-Za-z_][A-Za-z0-9_ \t*]*[ \t*]" name "[ \t]*\\([^;]*$"
+              "|^" name "[ \t]*\\([^;]*$"
+              "|^(typedef )?(struct|enum|union)[ \t]+" name "[ \t]*\\{"
+              "|^\\}[ \t]*" name "[ \t]*;"
+              "|^typedef[^(]*[ \t*]" name "[ \t]*;"
+              "|^(static |const |_Thread_local )*[A-Za-z_][A-Za-z0-9_ \t*]*[ \t*]"
+              name "(\\[[^]]*\\])*[ \t]*="))
+     ((eq major-mode 'python-mode)
+      (concat "^[ \t]*(async )?(def|class)[ \t]+" name "([^A-Za-z0-9_]|$)|^"
+              name "[ \t]*="))
+     ((memq major-mode '(rust-mode zig-mode))
+      (concat "(fn|struct|enum|trait|type|const|static|mod|var|macro_rules!)[ \t]+"
+              name "([^A-Za-z0-9_]|$)"))
+     (t (concat "\\((defun|define|defvar|defconst|defmacro|defface|defcustom"
+                "|defsubst|define-derived-mode|cl-defun)[ \t]+[('\\[]*" name
+                "([] \t)]|$)")))))
+
+(defun xref--search (pattern)
+  "Return the lines FILE:LINE:TEXT of the project that match PATTERN."
+  (let ((root (or (project-root) default-directory)))
+    (cons root
+          (split-string
+           (cdr (shell-command--run
+                 (concat (if (project-root) "git grep -nIE --untracked -e "
+                           "grep -rnIE -e ")
+                         (shell-quote-argument pattern)
+                         (if (project-root) "" " ."))
+                 nil root))
+           "\n" t))))
+
+(defun xref--find-definitions (identifier other-window)
+  "Go to the definition of IDENTIFIER, or list them if there are more."
+  (let* ((result (xref--search (xref--definition-pattern identifier)))
+         (root (car result)) (lines (cdr result)))
+    (cond
+     ((null lines) (user-error "No definitions found for: %s" identifier))
+     ((null (cdr lines))
+      (string-match "^\\([^:]+\\):\\([0-9]+\\):" (car lines))
+      (let ((file (concat root (match-string 1 (car lines))))
+            (line (string-to-number (match-string 2 (car lines)))))
+        (xref-push-marker)
+        (if other-window (find-file-other-window file) (find-file file))
+        (goto-char (point-min))
+        (forward-line (- line 1))
+        (back-to-indentation)
+        (let ((end (line-end-position)) (here (point)))
+          (if (search-forward identifier end t)
+              (goto-char (- (point) (length identifier)))
+            (goto-char here)))))
+     (t (xref-push-marker)
+        (grep--show "*xref*" (format "Definitions of %s\n\n" identifier)
+                    (mapconcat 'identity lines "\n") root
+                    (regexp-quote identifier))))))
+
+(defun xref-find-definitions (identifier)
+  "Find the definition of the identifier at point.
+With prefix argument or when there's no identifier at point, prompt for it."
+  (interactive (list (xref--identifier "Find definitions of")))
+  (xref--find-definitions identifier nil))
+
+(defun xref-find-definitions-other-window (identifier)
+  "Like `xref-find-definitions' but switch to the other window."
+  (interactive (list (xref--identifier "Find definitions of")))
+  (xref--find-definitions identifier t))
+
+(defun xref-find-references (identifier)
+  "Find references to the identifier at point."
+  (interactive (list (xref--identifier "Find references of")))
+  (let ((result (xref--search
+                 (concat "(^|[^A-Za-z0-9_])" (regexp-quote identifier)
+                         "([^A-Za-z0-9_]|$)"))))
+    (unless (cdr result)
+      (user-error "No references found for: %s" identifier))
+    (xref-push-marker)
+    (grep--show "*xref*" (format "References to %s\n\n" identifier)
+                (mapconcat 'identity (cdr result) "\n") (car result)
+                (regexp-quote identifier))))
+
+(defun xref-find-apropos (pattern)
+  "Find all meaningful symbols that match PATTERN."
+  (interactive (list (read-string "Search for pattern (word list or regexp): ")))
+  (xref--find-definitions (concat "[A-Za-z0-9_-]*" pattern "[A-Za-z0-9_-]*") nil))
+
+;;; Imenu
+
+(defun imenu--entries ()
+  "Return the definitions of this buffer, a list of (NAME . POSITION)."
+  (let ((entries nil)
+        (regexp
+         (cond
+          ((eq major-mode 'c-mode)
+           "^[A-Za-z_][A-Za-z0-9_ \t*]*[ \t*]\\([A-Za-z_][A-Za-z0-9_]*\\)[ \t]*([^;{\n]*\\(?:{\\|$\\)")
+          ((eq major-mode 'python-mode)
+           "^[ \t]*\\(?:async \\)?\\(?:def\\|class\\)[ \t]+\\([A-Za-z0-9_]+\\)")
+          ((memq major-mode '(rust-mode zig-mode))
+           "^[ \t]*\\(?:pub \\)?\\(?:fn\\|struct\\|enum\\|trait\\|mod\\|const\\)[ \t]+\\([A-Za-z0-9_]+\\)")
+          (t "^([-a-z]*def[-a-z]*[ \t]+['(]*\\([^] \t\n()]+\\)"))))
+    (save-excursion
+      (goto-char (point-min))
+      (while (re-search-forward regexp nil t)
+        (setq entries (cons (cons (match-string 1) (match-beginning 1))
+                            entries))))
+    (reverse entries)))
+
+(defun imenu (index-item)
+  "Jump to a place in the buffer chosen using a buffer menu or mouse menu."
+  (interactive (list nil))
+  (let ((entries (imenu--entries)))
+    (unless entries (user-error "No items suitable for an index found in this buffer"))
+    (let* ((name (or index-item
+                     (completing-read "Index item: " (mapcar car entries))))
+           (entry (or (assoc name entries)
+                      (user-error "No such index item: %s" name))))
+      (push-mark)
+      (goto-char (cdr entry)))))
+
+;;; Version control
+
+(define diff-mode-map (make-sparse-keymap))
+
+(defface 'diff-added '((((background light)) (:background "#ddffdd" :extend t))
+                       (t (:background "#335533" :extend t)))
+  "Face for added lines in a diff.")
+(defface 'diff-removed '((((background light)) (:background "#ffdddd" :extend t))
+                         (t (:background "#553333" :extend t)))
+  "Face for removed lines in a diff.")
+(defface 'diff-file-header '((((background light)) (:background "grey70" :weight bold :extend t))
+                             (t (:background "grey60" :weight bold :extend t)))
+  "Face for the file headers of a diff.")
+(defface 'diff-hunk-header '((((background light)) (:background "grey85" :extend t))
+                             (t (:background "grey45" :extend t)))
+  "Face for the hunk headers of a diff.")
+
+(defun diff--fontify ()
+  "Give the lines of the diff faces, and `location's."
+  (let ((file nil) (line 0) (more t) (root default-directory))
+    (save-excursion
+      (goto-char (point-min))
+      (while more
+        (let* ((start (point)) (end (min (+ (line-end-position) 1) (point-max)))
+               (face nil))
+          (cond ((looking-at "\\+\\+\\+ \\(?:b/\\)?\\([^\t\n]+\\)")
+                 (setq file (concat root (match-string 1)))
+                 (setq face 'diff-file-header))
+                ((looking-at "---\\|diff \\|index ") (setq face 'diff-file-header))
+                ((looking-at "@@ -[0-9,]+ \\+\\([0-9]+\\)")
+                 (setq line (string-to-number (match-string 1)))
+                 (put-text-property start end 'location (list file line 0))
+                 (setq face 'diff-hunk-header))
+                ((looking-at "[+ ]")
+                 (when file
+                   (put-text-property start end 'location (list file line 0)))
+                 (when (looking-at "\\+") (setq face 'diff-added))
+                 (setq line (+ line 1)))
+                ((looking-at "-")
+                 (when file
+                   (put-text-property start end 'location (list file line 0)))
+                 (setq face 'diff-removed)))
+          (when (and face (< start end)) (put-text-property start end 'face face))
+          (goto-char end)
+          (when (>= end (point-max)) (setq more nil)))))))
+
+(define-derived-mode diff-mode fundamental-mode "Diff"
+  "Major mode for viewing context diffs.  RET goes to the source."
+  (use-local-map diff-mode-map)
+  (diff--fontify))
+
+(defun vc--root ()
+  (or (project-root) (user-error "Not under version control: no Git repository")))
+
+(defun vc--show (name command mode &optional root)
+  "Show the output of the git COMMAND in the buffer NAME."
+  (let* ((root (or root (vc--root)))
+         (output (cdr (shell-command--run (concat "git --no-pager " command)
+                                          nil root))))
+    (if (equal output "")
+        nil
+      (let ((buffer (get-buffer-create name)))
+        (with-current-buffer buffer (setq default-directory root))
+        (with-help-window--fill name output mode)))))
+
+(defun vc--file ()
+  "Return the quoted name of the file of this buffer."
+  (shell-quote-argument
+   (or (buffer-file-name) (user-error "Buffer is not visiting a file"))))
+
+(defun vc-diff (&optional historic)
+  "Display diffs between file revisions: the working file and the last commit."
+  (interactive "P")
+  (when (and (buffer-file-name) (buffer-modified-p)
+             (y-or-n-p (format "Buffer %s modified; save it? " (buffer-name))))
+    (save-buffer))
+  (or (vc--show "*vc-diff*" (concat "diff HEAD -- " (vc--file)) 'diff-mode)
+      (message "No changes between HEAD and working revision")))
+
+(defun vc-root-diff (&optional historic)
+  "Display diffs between the last commit and all of the working tree."
+  (interactive "P")
+  (or (vc--show "*vc-diff*" "diff HEAD" 'diff-mode)
+      (message "No changes between HEAD and working revision")))
+
+(define vc-log-mode-map (make-sparse-keymap))
+(define-derived-mode vc-log-mode fundamental-mode "Log-View"
+  "Major mode for lists of revisions.  RET shows the one of this line."
+  (use-local-map vc-log-mode-map)
+  (setq truncate-lines t))
+
+(defun vc-print-log (&optional limit)
+  "List the change log of the current file in a window."
+  (interactive "P")
+  (or (vc--show "*vc-change-log*"
+                (concat "log --follow -n 2000 -- " (vc--file)) 'vc-log-mode)
+      (user-error "This file has no history")))
+
+(defun vc-print-root-log (&optional limit)
+  "List the revision history for the whole repository in a window."
+  (interactive "P")
+  (vc--show "*vc-change-log*"
+            "log -n 2000 --date=short --pretty=format:'%h  %ad  %an  %s'"
+            'vc-log-mode))
+
+(defun vc-region-history (from to)
+  "Show the history of the region between FROM and TO."
+  (interactive "r")
+  (vc--show "*VC-history*"
+            (format "log -L %d,%d:%s" (line-number-at-pos from)
+                    (line-number-at-pos (if (and (> to from)
+                                                 (save-excursion (goto-char to) (bolp)))
+                                            (- to 1) to))
+                    (vc--file))
+            'diff-mode))
+
+(defun vc-annotate ()
+  "Display the edit history of the current file: who wrote each line, when."
+  (interactive)
+  (let ((line (line-number-at-pos (point)))
+        (buffer (vc--show (format "*Annotate %s*" (buffer-name))
+                          (concat "blame --date=short -- " (vc--file))
+                          'vc-log-mode)))
+    (when buffer
+      (switch-to-buffer-other-window buffer)
+      (goto-char (point-min))
+      (forward-line (- line 1)))))
+
+(defun vc-log-show-revision ()
+  "Show the changes of the revision of this line."
+  (interactive)
+  (save-excursion
+    (goto-char (line-beginning-position))
+    (unless (looking-at "\\(?:commit \\)?\\^?\\([0-9a-f]+\\)")
+      (unless (re-search-backward "^commit \\([0-9a-f]+\\)" nil t)
+        (user-error "No revision on this line")))
+    (vc--show "*vc-diff*" (concat "show " (match-string 1)) 'diff-mode)))
+
+(defun vc--run (command)
+  "Run the git COMMAND; signal an error with its output if it fails."
+  (let ((result (shell-command--run (concat "git " command " 2>&1") nil
+                                    (vc--root))))
+    (unless (= (car result) 0)
+      (user-error "Failed (status %d): git %s: %s" (car result) command
+                  (cdr result)))
+    (cdr result)))
+
+(defun vc-revert ()
+  "Revert working copy of the current file to the last commit's contents.
+This asks for confirmation, for the changes are lost."
+  (interactive)
+  (let ((file (vc--file)))
+    (vc-diff)
+    (when (yes-or-no-p (format "Discard changes in %s? " (buffer-name)))
+      (vc--run (concat "checkout HEAD -- " file))
+      (revert-buffer t t))))
+
+(defun vc-register ()
+  "Register the current file into Git: `git add'."
+  (interactive)
+  (vc--run (concat "add -- " (vc--file)))
+  (message "Registering %s...done" (buffer-name)))
+
+(defun vc-next-action (&optional verbose)
+  "Do the next logical version control operation on the current file.
+Register it if Git doesn't know it; commit it, asking for the message, if it
+has changes."
+  (interactive "P")
+  (let* ((file (vc--file)) (name (buffer-name)))
+    (when (buffer-modified-p)
+      (if (y-or-n-p (format "Buffer %s modified; save it? " name))
+          (save-buffer)
+        (user-error "Aborted")))
+    (let ((state (vc--run (concat "status --porcelain -- " file))))
+      (cond ((equal state "") (message "%s is up to date" name))
+            ((string-match "^\\?\\?" state) (vc-register))
+            (t (let ((text (read-string "Commit message: ")))
+                 (when (equal text "") (user-error "Aborted: empty message"))
+                 (vc--run (concat "commit -m " (shell-quote-argument text)
+                                  " -- " file))
+                 (vc-refresh-state)
+                 (message "Checking in %s...done" name)))))))
+
+(define vc-dir-mode-map (make-sparse-keymap))
+(define-derived-mode vc-dir-mode fundamental-mode "VC dir"
+  "Major mode for VC directory buffers.  RET visits the file of this line."
+  (use-local-map vc-dir-mode-map)
+  (setq truncate-lines t))
+
+(defun vc-dir (&optional dir)
+  "Show the VC status for \"interesting\" files in and below the repository."
+  (interactive)
+  (let* ((root (vc--root))
+         (branch (vc--run "rev-parse --abbrev-ref HEAD"))
+         (text (concat "VC backend : Git\nWorking dir: "
+                       (abbreviate-file-name root) "\nBranch     : " branch
+                       "\n" (vc--run "status --short")))
+         (buffer (get-buffer-create "*vc-dir*")))
+    (with-current-buffer buffer (setq default-directory root))
+    (with-help-window--fill "*vc-dir*" text 'vc-dir-mode)
+    (with-current-buffer buffer
+      (let ((last -1))
+        (goto-char (point-min))
+        (while (> (point) last)
+          (setq last (point))
+          (when (looking-at "[ MADRCU?!][ MADRCU?!] \\(?:.* -> \\)?\\(.+\\)$")
+            (put-text-property (point) (+ (point) 2) 'face 'warning)
+            (put-text-property (point) (line-end-position) 'location
+                               (list (concat root (match-string 1)) 1 0)))
+          (forward-line 1))
+        (goto-char (point-min))))))
+
+(define-key vc-dir-mode-map "RET" grep-goto-match)
+(define-key vc-dir-mode-map "n" grep-next-match)
+(define-key vc-dir-mode-map "p" grep-previous-match)
+(define-key vc-dir-mode-map "g" vc-dir)
+(define-key vc-dir-mode-map "q" quit-window)
+(define-key vc-log-mode-map "RET" vc-log-show-revision)
+(define-key vc-log-mode-map "d" vc-log-show-revision)
+(define-key vc-log-mode-map "n" next-line)
+(define-key vc-log-mode-map "p" previous-line)
+(define-key vc-log-mode-map "q" quit-window)
+(define-key diff-mode-map "RET" grep-goto-match)
+(define-key diff-mode-map "n" next-line)
+(define-key diff-mode-map "p" previous-line)
+(define-key diff-mode-map "q" quit-window)

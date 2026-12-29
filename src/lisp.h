@@ -44,6 +44,7 @@ typedef void (*LispNativeCommandAction)(void);
 /* Host-side idle activity clock. */
 void lisp_note_activity(void);
 double lisp_last_activity_time(void);
+double lisp_idle_seconds(void);
 
 /* ── Runtime lifecycle ─────────────────────────────────────────────────── */
 
@@ -271,6 +272,11 @@ typedef monad_status_t (*LispPrimitive)(LispSpace *space, size_t argc,
 
 /* Register a native procedure and bind it in the global environment.  Also
  * recorded in the definition index (M-x, describe-*). */
+/* An unbound function; NAME may be NULL. */
+Lisp lisp_make_function(const char *name, size_t min_arity, size_t max_arity,
+                        LispPrimitive fn, void *context);
+/* The host no longer defines NAME; the image may. */
+void lisp_forget_definition(const char *name);
 void lisp_define_procedure(const char *name, size_t min_arity, size_t max_arity,
                            LispPrimitive fn, void *context, const char *doc);
 
@@ -317,8 +323,6 @@ Lisp lisp_call_named(const char *name, size_t argc, const Lisp *argv);
 
 /* Run the hook variable NAME (a list of procedures or symbols).  Tolerant by
  * design: an unbound hook or a non-list value runs nothing. */
-void lisp_run_hook(const char *name, size_t argc, const Lisp *argv);
-void lisp_run_hook1(const char *name, Lisp arg);
 Lisp lisp_call_0(Lisp proc);
 Lisp lisp_call_1(Lisp proc, Lisp a);
 Lisp lisp_call_3(Lisp proc, Lisp a, Lisp b, Lisp c);
@@ -339,7 +343,6 @@ void lisp_mark_interactive_procedure(Lisp procedure, const char *name);
 bool lisp_lookup_definition_is_command(const char *name);
 /* Return the retained editor-owned command object, when one is indexed. */
 Lisp lisp_lookup_canonical_command(const char *name, bool *found);
-bool lisp_which_key_dispatch_command(Buffer *buffer, size_t position);
 /* Return an owned proper list of symbols for all registered commands. */
 Lisp lisp_command_names(void);
 
@@ -374,6 +377,7 @@ bool lisp_hot_bool(LispHotBool name);
 size_t lisp_get_size_t(const char *name, size_t default_value);
 int lisp_get_int(const char *name, int default_value);
 void lisp_prime_hot_scalar_cache(void);
+void lisp_forget_hot_scalars(void);
 void lisp_hot_scalar_update(const char *name, Lisp value);
 void lisp_reset_scalar_read_profile(void);
 uint64_t lisp_scalar_reflection_reads(void);
@@ -396,6 +400,7 @@ void *lisp_unwrap_host(const char *type_name, Lisp v);
 /* ── Interactive command system ────────────────────────────────────────── */
 
 /* Signature registered with the engine (register_call_interactively). */
+Lisp lisp_commandp(Lisp obj);
 Lisp call_interactively(Lisp proc);
 void call_interactively_monad(monad_value_t *proc);
 void call_interactively_monad_named(monad_value_t *proc,
@@ -411,6 +416,9 @@ void lisp_register_native_command(const char *name,
 bool lisp_native_command_action(const char *name,
                                 LispNativeCommandAction *action);
 void lisp_run_native_command(LispNativeCommandAction action);
+/* Call ACTION with DATA for an event of the mouse.  An error in it is shown as
+ * that of a command; false then. */
+bool lisp_run_event(void (*action)(void *data), void *data);
 
 /* Attach an interactive spec + documentation to an already-defined procedure,
  * making it a command: listed by M-x and honored by call_interactively. */
@@ -421,11 +429,6 @@ bool lisp_is_proc_named(Lisp proc, const char *name);
 monad_value_t *monad_value_for_scheme_proc(Lisp proc);
 Lisp scheme_proc_for_monad_value(monad_value_t *value);
 void call_scheme_procedure(const char *name);
-void run_scheme_hook(const char *name);
-void run_scheme_hook1(const char *name, Lisp arg);
-void run_scheme_hook3(const char *name, Lisp first, Lisp second, Lisp third);
-void lisp_reset_hook_hotpath_profile(void);
-uint64_t lisp_post_self_insert_fast_skips(void);
 void lisp_reset_interactive_hotpath_profile(void);
 uint64_t lisp_interactive_proc_fast_writes(void);
 uint64_t lisp_interactive_dispatch_name_cache_hits(void);
@@ -444,8 +447,6 @@ Lisp lisp_load_path(void); /* borrowed list of directories */
 size_t lisp_failed_load_count(void);
 
 void eval_last_sexp(void);
-void eval_region(void);
-void eval_buffer(void);
 void lisp_eval_and_print(const char *expr); /* --eval backend */
 
 /* Evaluate source in the persistent embedded Monad image.  The image owns
@@ -454,6 +455,8 @@ void lisp_eval_and_print(const char *expr); /* --eval backend */
 bool lisp_monad_eval(const char *source);
 void lisp_eval_monad_expression(const char *source);
 bool lisp_monad_eval_quiet(const char *source);
+/* PATH, relative to the source tree, as a name to open; to be freed. */
+char *project_source_path(const char *path);
 bool lisp_load_monad_file(const char *path);
 const char *lisp_current_loading_source(void);
 const char *lisp_loaded_module_source(const char *library);
@@ -472,6 +475,7 @@ void init_buffer_type(const char *name);
 void forget_buffer_object(Buffer *buffer);
 Lisp get_or_make_window_object(Window *window);
 Lisp window_p(Lisp object);
+Lisp frame_p(Lisp object);
 Window *lisp_to_window(Lisp object);
 bool window_live_object_p(Lisp object);
 void init_window_type(const char *name);

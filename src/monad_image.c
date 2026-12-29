@@ -1,7 +1,13 @@
 /* dl_iterate_phdr */
 #define _GNU_SOURCE
 
+#include "elisp.h"
+#include "elisp_cache.h"
+#include "mode_syntax.h"
+#include "host_vars.h"
 #include "monad_image.h"
+#include "marker.h"
+#include "profiler_native.h"
 #include "condition.h"
 #include "interpret.h"
 
@@ -13,6 +19,7 @@
 #include "theme.h"
 
 #include "lisp.h"
+#include "string_props.h"
 #include <ctype.h>
 #include <elf.h>
 #include <link.h>
@@ -33,6 +40,15 @@ struct MonadDocumentation {
   char *text;
   MonadDocumentation *next;
 };
+
+/* Pointers to values, with open addressing. */
+typedef struct KeptTable {
+  struct KeptEntry {
+    const void *key;
+    MonadImageValue *value;
+  } *entries;
+  size_t count, capacity; // A power of 2
+} KeptTable;
 
 struct MonadImageValue {
   Lisp value;
@@ -63,6 +79,8 @@ struct GlemaxMonadImage {
   size_t type_name_count;
   uint64_t documentation_generation;
   MonadImageValue *values;
+  KeptTable kept_by_value; // To find them by the Lisp value
+  KeptTable kept;          // and by themselves
   unsigned long sequence;
   uint64_t primitive_call_count;
   /* Reflection is demand-driven.  Rebuilding the complete compiler-owned
@@ -157,6 +175,10 @@ static void image_mark_documentation_dirty(GlemaxMonadImage *image) {
   image->documentation_generation++;
 }
 
+void glemax_monad_image_defined(GlemaxMonadImage *image) {
+  image_mark_documentation_dirty(image);
+}
+
 static void image_free_documentation(GlemaxMonadImage *image) {
   free(image ? image->documentation_names : NULL);
   if (image) {
@@ -198,6 +220,41 @@ image_find_documentation(const GlemaxMonadImage *image, const char *name) {
   return NULL;
 }
 
+/* The slot of KEY, or the free one where it belongs. */
+static size_t kept_slot(const KeptTable *table, const void *key) {
+  size_t mask = table->capacity - 1;
+  size_t slot = (size_t)(((uintptr_t)key >> 4) * 0x9E3779B97F4A7C15u >> 20);
+  while (table->entries[slot & mask].key &&
+         table->entries[slot & mask].key != key)
+    slot++;
+  return slot & mask;
+}
+
+static MonadImageValue *kept_find(const KeptTable *table, const void *key) {
+  return table->capacity && key ? table->entries[kept_slot(table, key)].value
+                                : NULL;
+}
+
+static void kept_add(KeptTable *table, const void *key,
+                     MonadImageValue *value) {
+  if (2 * table->count >= table->capacity) {
+    KeptTable grown = {.capacity = table->capacity ? table->capacity * 2 : 256};
+    grown.entries = calloc(grown.capacity, sizeof(*grown.entries));
+    if (!grown.entries)
+      abort();
+    for (size_t i = 0; i < table->capacity; i++)
+      if (table->entries[i].key)
+        grown.entries[kept_slot(&grown, table->entries[i].key)] =
+            table->entries[i];
+    grown.count = table->count;
+    free(table->entries);
+    *table = grown;
+  }
+  table->entries[kept_slot(table, key)] =
+      (struct KeptEntry){.key = key, .value = value};
+  table->count++;
+}
+
 static MonadImageValue *image_keep_value(GlemaxMonadImage *image, Lisp value) {
   if (!image || !value)
     return NULL;
@@ -205,9 +262,8 @@ static MonadImageValue *image_keep_value(GlemaxMonadImage *image, Lisp value) {
    * image boundary repeatedly (for example a timer callback assigned by
    * setq).  Besides avoiding needless allocations this gives the runtime
    * closure bridge below a context whose lifetime is the image itself. */
-  for (MonadImageValue *existing = image->values; existing;
-       existing = existing->next)
-    if (existing->value == value) {
+  MonadImageValue *existing = kept_find(&image->kept_by_value, value);
+  if (existing) {
       /* The caller still owns the Lisp value it is converting and may
        * drop that reference immediately after the conversion.  Retain
        * one temporary reference for this returned bridge object; the
@@ -221,6 +277,8 @@ static MonadImageValue *image_keep_value(GlemaxMonadImage *image, Lisp value) {
   kept->value = lisp_own(value);
   kept->next = image->values;
   image->values = kept;
+  kept_add(&image->kept_by_value, value, kept);
+  kept_add(&image->kept, kept, kept);
   return kept;
 }
 
@@ -272,11 +330,9 @@ static bool image_type_names_add_signature(char ***names, size_t *count,
 }
 
 static Lisp image_value_for_opaque(void *opaque) {
-  for (MonadImageValue *kept = active_image ? active_image->values : NULL; kept;
-       kept = kept->next)
-    if (kept == opaque)
-      return lisp_own(kept->value);
-  return NULL;
+  MonadImageValue *kept =
+      active_image ? kept_find(&active_image->kept, opaque) : NULL;
+  return kept ? lisp_own(kept->value) : NULL;
 }
 
 static MonadControlBinding *
@@ -497,7 +553,11 @@ static Lisp runtime_to_lisp(RuntimeValue *value, unsigned depth) {
   case RT_CHAR:
     return lisp_from_char((unsigned char)value->data.char_val);
   case RT_STRING:
-    return lisp_string(value->data.string_val);
+    {
+      Lisp string = lisp_string(value->data.string_val);
+      string_props_share(value->data.string_val, lisp_c_string(string));
+      return string;
+    }
   case RT_SYMBOL:
     return lisp_symbol(value->data.symbol_val);
   case RT_KEYWORD:
@@ -562,6 +622,14 @@ static Lisp runtime_to_lisp(RuntimeValue *value, unsigned depth) {
   }
 }
 
+/* Signal an error in compiled code.  FAILURE is released. */
+static void raise_host_error(char *failure) {
+  char diagnostic[4096];
+  snprintf(diagnostic, sizeof(diagnostic), "%s", failure);
+  free(failure);
+  monad_live_evaluator_raise_language_error(diagnostic);
+}
+
 /* A Lisp procedure which comes from a RuntimeValue closure must remain
  * callable when it is assigned through the object-space compatibility API.
  * Converting it to the old truthy fallback (integer 1) loses the callable
@@ -606,6 +674,28 @@ static RuntimeValue *call_lisp_procedure(void *environment, int argc,
   }
   for (int i = 0; i < argc; ++i)
     arguments[i] = runtime_to_lisp(argv[i], 0);
+  if (interpreted_procedure(kept->value)) {
+    /* As good as compiled: its errors reach the caller. */
+    Lisp volatile value = NULL;
+    char *volatile failure = NULL;
+    LISP_PROTECT(
+        frame,
+        {
+          value = lisp_call(kept->value, (size_t)argc,
+                            (const Lisp *)arguments);
+        },
+        { failure = condition_take_host_error(); });
+    for (int i = 0; i < argc; ++i)
+      lisp_drop(&arguments[i]);
+    free(arguments);
+    image_callback_depth--;
+    if (failure)
+      raise_host_error(failure);
+    Lisp owned = value;
+    RuntimeValue *returned = lisp_to_runtime(owned, 0);
+    lisp_drop(&owned);
+    return returned;
+  }
   Lisp result = LISP_NIL;
   char *call_error = lisp_call_protected(kept->value, (size_t)argc,
                                          (const Lisp *)arguments, &result);
@@ -635,6 +725,14 @@ static RuntimeValue *call_lisp_procedure(void *environment, int argc,
   if (image_callback_depth == 0)
     image_callback_reporting = false;
   return returned ? returned : rt_value_nil();
+}
+
+Lisp image_value_procedure(const RuntimeValue *value) {
+  const RuntimeClosure *closure =
+      value && value->type == RT_CLOSURE ? value->data.closure_val : NULL;
+  if (!closure || closure->fn_ptr != (void *)call_lisp_procedure)
+    return NULL;
+  return ((MonadImageValue *)closure->opaque_env)->value;
 }
 
 static RuntimeValue *lisp_to_runtime(Lisp value, unsigned depth) {
@@ -746,8 +844,10 @@ bool glemax_monad_image_binding_set(GlemaxMonadImage *image, const char *name,
   RuntimeValue *runtime_value = lisp_to_runtime(value, 0);
   if (!runtime_value)
     return false;
-  if (monad_live_evaluator_binding_set(image->evaluator, name, runtime_value))
+  if (monad_live_evaluator_binding_set(image->evaluator, name, runtime_value)) {
+    host_variables_collect();
     return true;
+  }
   /* Runtime values are arena-owned for the normal live image; releasing a
    * failed conversion is still the correct API hygiene for heap payloads. */
   rt_value_free(runtime_value);
@@ -764,6 +864,35 @@ Lisp glemax_monad_image_rehome_value(GlemaxMonadImage *image, Lisp value) {
   if (!runtime_value)
     return NULL;
   return runtime_to_lisp(runtime_value, 0);
+}
+
+bool glemax_monad_image_is_started(const GlemaxMonadImage *image) {
+  return image && image->started;
+}
+
+const void *const *glemax_monad_image_cell(GlemaxMonadImage *image,
+                                           const char *name) {
+  const void *address = NULL;
+  size_t size = 0;
+  int kind = 0;
+  return glemax_monad_image_binding_scalar(image, name, &address, &size,
+                                           &kind) &&
+                 kind == MONAD_LIVE_SCALAR_BOXED && size == sizeof(void *)
+             ? address
+             : NULL;
+}
+
+void glemax_monad_image_cell_set(GlemaxMonadImage *image, const char *name,
+                                 Lisp value) {
+  RuntimeValue *converted = lisp_to_runtime(value, 0);
+  if (converted)
+    monad_live_evaluator_binding_set(image->evaluator, name, converted);
+}
+
+Lisp glemax_monad_image_cell_value(GlemaxMonadImage *image, const char *name) {
+  RuntimeValue *value = NULL;
+  monad_live_evaluator_binding_value(image->evaluator, name, &value);
+  return runtime_to_lisp(value, 0);
 }
 
 bool glemax_monad_image_binding_scalar(GlemaxMonadImage *image,
@@ -790,6 +919,12 @@ const void *glemax_monad_image_binding_identity(GlemaxMonadImage *image,
                                                     &value)
              ? value ? (const void *)value : &nil_identity
              : NULL;
+}
+
+bool glemax_monad_image_binding_is_nil(GlemaxMonadImage *image,
+                                       const char *name) {
+  buffer_locals_enter();
+  return glemax_monad_image_binding_identity(image, name) == &nil_identity;
 }
 
 bool glemax_monad_image_binding_restore(GlemaxMonadImage *image,
@@ -936,9 +1071,7 @@ call_runtime_closure(monad_object_space_t *space, size_t argc,
 
   buffer_locals_enter();
   RuntimeValue *returned = NULL;
-  if (!monad_live_evaluator_call_closure_guarded(active_image->evaluator,
-                                                 closure, (int)argc,
-                                                 runtime_args, &returned)) {
+  if (!image_call(closure, (int)argc, runtime_args, &returned)) {
     free(runtime_args);
     image_callback_stack[image_callback_depth - 1] = NULL;
     image_callback_depth--;
@@ -1020,19 +1153,13 @@ bool monad_image_same_procedure(Lisp a, Lisp b) {
          rt_lisp_equal_p(left_context, right_context);
 }
 
-/* Signal an error in compiled code.  FAILURE is released. */
-static void raise_host_error(char *failure) {
-  char diagnostic[4096];
-  snprintf(diagnostic, sizeof(diagnostic), "%s", failure);
-  free(failure);
-  monad_live_evaluator_raise_language_error(diagnostic);
-}
-
 bool image_call(RuntimeValue *closure, int argc, RuntimeValue **argv,
                 RuntimeValue **result) {
-  return active_image && monad_live_evaluator_call_closure_guarded(
-                             active_image->evaluator, closure, argc, argv,
-                             result);
+  bool ok = active_image && monad_live_evaluator_call_closure_guarded(
+                                active_image->evaluator, closure, argc, argv,
+                                result);
+  host_variables_collect();
+  return ok;
 }
 
 Lisp image_value_to_lisp(RuntimeValue *value) {
@@ -1045,6 +1172,7 @@ RuntimeValue *image_value_from_lisp(Lisp value) {
 
 static RuntimeValue *call_published_primitive(void *environment, int argc,
                                               RuntimeValue **argv) {
+  host_variables_collect();
   if (active_image)
     ++active_image->primitive_call_count;
   PublishedPrimitive *primitive = environment;
@@ -1074,6 +1202,8 @@ static RuntimeValue *call_published_primitive(void *environment, int argc,
         !primitive->rest);
     return rt_value_nil();
   }
+
+  (void)glemax_profile_enter(primitive->name);
 
   /* keymap-global-set is the crossing point between the persistent Monad
    * image and Obsidian.  Preserve a live Monad closure instead of reducing
@@ -1113,8 +1243,8 @@ static RuntimeValue *call_published_primitive(void *environment, int argc,
    * integer or nil when a later form reads the global.  Keep the object in
    * the image-owned table and publish an opaque token for these constructors
    * so runtime_to_lisp can recover the original foreign value exactly. */
-  if (argc == 0 && (strcmp(primitive->name, "make-sparse-keymap") == 0 ||
-                    strcmp(primitive->name, "make-hash-table") == 0)) {
+  if (strcmp(primitive->name, "make-sparse-keymap") == 0 ||
+      (argc == 0 && strcmp(primitive->name, "make-hash-table") == 0)) {
     Lisp result =
         lisp_call_c_primitive(primitive->procedure, primitive->required,
                               primitive->optional, primitive->rest, 0, NULL);
@@ -1180,9 +1310,18 @@ static RuntimeValue *call_published_primitive(void *environment, int argc,
 
 static RuntimeValue *published_primitive_call(void *environment, int argc,
                                               RuntimeValue **argv) {
+  int depth = rt_profile_call_stack_enabled ? rt_profile_call_depth() : -1;
   RuntimeValue *result = call_published_primitive(environment, argc, argv);
+  glemax_profile_leave(depth);
   buffer_locals_enter(); // The primitive may have changed buffers
   return result;
+}
+
+/* In arithmetic a marker is its position. */
+static int64_t object_number(RuntimeValue *object) {
+  Lisp value = image_value_for_opaque(object->data.opaque_val);
+  Marker *marker = value ? marker_of(value) : NULL;
+  return marker ? (int64_t)marker->position : 0;
 }
 
 static bool primitive_returns_int(const char *name) {
@@ -1215,6 +1354,7 @@ static bool primitive_returns_char(const char *name) {
 
 static bool primitive_returns_float(const char *name) {
   return name && (strcmp(name, "monotonic-time") == 0 ||
+                  strcmp(name, "float-time") == 0 ||
                   strcmp(name, "timer-last-activity-time") == 0);
 }
 
@@ -1442,7 +1582,8 @@ bool glemax_monad_image_write(GlemaxMonadImage *image, const char *path) {
     path = default_path;
   }
   buffer_locals_unload();
-  return monad_live_evaluator_write_image(image->evaluator, path,
+  return elisp_cache_write(path, image_host_id()) &&
+         monad_live_evaluator_write_image(image->evaluator, path,
                                           image_host_id());
 }
 
@@ -1469,6 +1610,8 @@ static MonadLiveEvaluator *image_create_evaluator(GlemaxMonadImageMode mode,
       mode == GLEMAX_MONAD_IMAGE_USE && path && *image_host_id()
           ? monad_live_evaluator_create_from_image(path, image_host_id())
           : NULL;
+  if (evaluator)
+    elisp_cache_open(path, image_host_id());
   return evaluator ? evaluator : monad_live_evaluator_create();
 }
 
@@ -1496,6 +1639,7 @@ GlemaxMonadImage *glemax_monad_image_open(GlemaxMonadImageMode mode,
   image_quarantined_lisp_callback = NULL;
   active_image = image;
   rt_lisp_call_primitive = call_primitive_named;
+  rt_lisp_object_number = object_number;
   return image;
 }
 
@@ -1510,6 +1654,8 @@ void glemax_monad_image_close(GlemaxMonadImage *image) {
   image_quarantined_callback_fn = NULL;
   image_quarantined_lisp_callback = NULL;
   monad_live_evaluator_destroy(image->evaluator);
+  free(image->kept.entries);
+  free(image->kept_by_value.entries);
   while (image->values) {
     MonadImageValue *kept = image->values;
     image->values = kept->next;
@@ -1595,6 +1741,8 @@ bool glemax_monad_image_definition_info(GlemaxMonadImage *image,
     *info = (GlemaxMonadDefinitionInfo){0};
   if (!image || !name || !info)
     return false;
+  if (interpreted_definition_info(name, info))
+    return true;
   MonadLiveDefinitionInfo live = {0};
   if (!monad_live_evaluator_definition_info(image->evaluator, name, &live))
     return false;
@@ -1656,16 +1804,36 @@ void glemax_monad_image_started(GlemaxMonadImage *image) {
     image->started = true;
 }
 
+bool glemax_monad_image_interprets(const GlemaxMonadImage *image) {
+  const char *compile = getenv("GLEMAX_COMPILE"); /* To compare the two */
+  return image && image->started && glemax_monad_image_is_native(image) &&
+         !(compile && *compile);
+}
+
 /* Evaluate SOURCE without the compiler while that would have to be rebuilt
  * from the baked image. */
+static bool compile_interpreted(void *image, const char *source,
+                                const char *file, int line);
 static InterpretStatus image_interpret(GlemaxMonadImage *image,
-                                       const char *source, bool print) {
+                                       const char *file, const char *source,
+                                       bool print) {
   free(image->interpreter_error);
   image->interpreter_error = NULL;
-  if (!image->started || !glemax_monad_image_is_native(image))
+  if (!glemax_monad_image_interprets(image))
     return INTERPRET_UNSUPPORTED;
   InterpretStatus status =
-      interpret_source(image, source, print, &image->interpreter_error);
+      interpret_source(image, file, source, print, &image->interpreter_error);
+  char *reason = interpret_take_reason();
+  if (status == INTERPRET_UNSUPPORTED) {
+    /* The first time takes seconds, and the user should know why. */
+    static bool compiled;
+    if (!compiled || getenv("GLEMAX_TRACE_COMPILER"))
+      fprintf(stderr, "Starting the compiler for %s: %.300s\n",
+              file ? file : "an expression", reason ? reason : source);
+    compiled = true;
+    interpret_hand_over(image, compile_interpreted);
+  }
+  free(reason);
   if (status == INTERPRET_FAILED)
     fprintf(stderr, "%s\n", image->interpreter_error);
   return status;
@@ -1702,6 +1870,26 @@ static const char *skip_blank(const char *at, const char *end);
 static bool define_setq_targets(GlemaxMonadImage *image, const char *file,
                                 const char *form, const char *end, bool elisp);
 
+static bool image_eval_source(GlemaxMonadImage *image, const char *source,
+                              bool quiet);
+static bool compile_interpreted(void *image, const char *source,
+                                const char *file, int line) {
+  if (!file)
+    return image_eval_source(image, source, true);
+  size_t above = line > 1 ? (size_t)line - 1 : 0;
+  char *placed = malloc(above + strlen(source) + 1);
+  if (!placed)
+    return false;
+  memset(placed, '\n', above);
+  strcpy(placed + above, source);
+  GlemaxMonadImage *live = image;
+  bool ok = monad_live_evaluator_run_named_quiet(live->evaluator, placed,
+                                                 file) &&
+            register_command(live, file, source, false);
+  free(placed);
+  return ok;
+}
+
 /* Evaluate SOURCE, whose last expression shows its value unless QUIET. */
 static bool image_eval_source(GlemaxMonadImage *image, const char *source,
                               bool quiet) {
@@ -1727,13 +1915,35 @@ static bool image_eval_source(GlemaxMonadImage *image, const char *source,
   return true;
 }
 
-bool glemax_monad_image_eval(GlemaxMonadImage *image, const char *source) {
+static bool eval_expanded(GlemaxMonadImage *image, const char *source) {
   if (!image || !image->evaluator || !source)
     return false;
-  InterpretStatus status = image_interpret(image, source, true);
+  InterpretStatus status = image_interpret(image, NULL, source, true);
   if (status != INTERPRET_UNSUPPORTED)
     return status == INTERPRET_OK;
   bool ok = image_eval_source(image, source, false);
+  host_variables_collect();
+  if (ok)
+    image_mark_documentation_dirty(image);
+  return ok;
+}
+
+bool glemax_monad_image_eval(GlemaxMonadImage *image, const char *source) {
+  char *expanded = source ? expand_mode_definitions(source) : NULL;
+  bool ok = eval_expanded(image, expanded ? expanded : source);
+  free(expanded);
+  return ok;
+}
+
+static bool eval_expanded_quiet(GlemaxMonadImage *image,
+                                   const char *source) {
+  if (!image || !image->evaluator || !source)
+    return false;
+  InterpretStatus status = image_interpret(image, NULL, source, false);
+  if (status != INTERPRET_UNSUPPORTED)
+    return status == INTERPRET_OK;
+  bool ok = image_eval_source(image, source, true);
+  host_variables_collect();
   if (ok)
     image_mark_documentation_dirty(image);
   return ok;
@@ -1741,14 +1951,9 @@ bool glemax_monad_image_eval(GlemaxMonadImage *image, const char *source) {
 
 bool glemax_monad_image_eval_quiet(GlemaxMonadImage *image,
                                    const char *source) {
-  if (!image || !image->evaluator || !source)
-    return false;
-  InterpretStatus status = image_interpret(image, source, false);
-  if (status != INTERPRET_UNSUPPORTED)
-    return status == INTERPRET_OK;
-  bool ok = image_eval_source(image, source, true);
-  if (ok)
-    image_mark_documentation_dirty(image);
+  char *expanded = source ? expand_mode_definitions(source) : NULL;
+  bool ok = eval_expanded_quiet(image, expanded ? expanded : source);
+  free(expanded);
   return ok;
 }
 
@@ -1856,8 +2061,8 @@ static int digit_value(char c) {
 
 /* Read the character after `?' at AT, as `read' does.  Returns its end, or
  * NULL when the escape is incomplete. */
-static const char *read_elisp_character(const char *at, const char *end,
-                                        long *out) {
+const char *read_elisp_character(const char *at, const char *end,
+                                 long *out) {
   if (at >= end)
     return NULL;
   if (*at != '\\')
@@ -1907,11 +2112,6 @@ static const char *read_elisp_character(const char *at, const char *end,
     return at + 1;
   }
   return decode_utf8(at, end, out);
-}
-
-static bool path_is_elisp(const char *path) {
-  size_t length = path ? strlen(path) : 0;
-  return length >= 3 && strcmp(path + length - 3, ".el") == 0;
 }
 
 static bool elisp_character_starts_at(const char *at, const char *source,
@@ -2327,7 +2527,7 @@ static bool eval_monad_file_forms(GlemaxMonadImage *image, const char *path,
                                   const char *source, bool report) {
   SourcePosition position = {.start = source, .at = source};
   const char *end = source + strlen(source);
-  bool elisp = path_is_elisp(path);
+  bool elisp = path_is_elisp(path), ok = true;
 
   for (const char *at = source; at < end;) {
     if (isspace((unsigned char)*at)) {
@@ -2337,12 +2537,16 @@ static bool eval_monad_file_forms(GlemaxMonadImage *image, const char *path,
         at++;
     } else {
       const char *form_end = top_level_form_end(at, source, end, elisp);
-      if (!eval_monad_file_form(image, path, &position, at, form_end, report))
-        return false;
+      if (!eval_monad_file_form(image, path, &position, at, form_end, report)) {
+        /* One form that cannot be compiled does not cost the rest of a file. */
+        if (!elisp || !report)
+          return false;
+        ok = false;
+      }
       at = form_end;
     }
   }
-  return true;
+  return ok;
 }
 
 /* Compiling a file as one unit is much faster, but nothing in it runs until
@@ -2376,6 +2580,50 @@ static bool eval_monad_file_source(GlemaxMonadImage *image, const char *path,
    * table after every form would be quadratic.  A module that failed may have
    * defined something before that. */
   image_mark_documentation_dirty(image);
+  host_variables_collect();
+  return ok;
+}
+
+static bool eval_expanded_source(GlemaxMonadImage *image, const char *name,
+                                    const char *source) {
+  InterpretStatus status = image_interpret(image, name, source, false);
+  if (status == INTERPRET_FAILED)
+    image_report_failure(name, NULL, image->interpreter_error);
+  return status == INTERPRET_UNSUPPORTED
+             ? eval_monad_file_source(image, name, source)
+             : status == INTERPRET_OK;
+}
+
+bool glemax_monad_image_eval_source(GlemaxMonadImage *image, const char *name,
+                                    const char *source) {
+  char *plain = NULL;
+  if (source && path_is_elisp(name)) {
+    char *error = NULL;
+    const char *ran = NULL;
+    char *evaluated = NULL;
+    const char *baked =
+        image->started ? NULL : elisp_cache_find(name, source, &ran);
+    if (baked)
+      elisp_run_again(ran);
+    plain = baked ? strdup(baked)
+                  : elisp_expand_recording(source, &error, &evaluated);
+    if (!plain) {
+      free(evaluated);
+      image_report_failure(name, NULL, error);
+      free(error);
+      return false;
+    }
+    if (lisp_core_recording_image())
+      elisp_cache_add(name, source, plain, evaluated ? evaluated : "");
+    free(evaluated);
+    source = plain;
+    if (image->started && getenv("GLEMAX_TRACE_ELISP"))
+      fprintf(stderr, "%s\n", plain);
+  }
+  char *expanded = source ? expand_mode_definitions(source) : NULL;
+  bool ok = eval_expanded_source(image, name, expanded ? expanded : source);
+  free(expanded);
+  free(plain);
   return ok;
 }
 
@@ -2409,12 +2657,7 @@ bool glemax_monad_image_load_file(GlemaxMonadImage *image, const char *path) {
   bool ok = read_count == (size_t)size && fclose(file) == 0;
   if (ok) {
     source[size] = '\0';
-    InterpretStatus status = image_interpret(image, source, false);
-    ok = status == INTERPRET_UNSUPPORTED
-             ? eval_monad_file_source(image, path, source)
-             : status == INTERPRET_OK;
-    if (status == INTERPRET_FAILED)
-      image_report_failure(path, NULL, image->interpreter_error);
+    ok = glemax_monad_image_eval_source(image, path, source);
   } else {
     image_report_failure(path, NULL, "could not read the module file");
   }
@@ -2460,4 +2703,91 @@ bool glemax_monad_image_publish_primitive(GlemaxMonadImage *image,
   primitive->next = image->primitives;
   image->primitives = primitive;
   return true;
+}
+
+void glemax_monad_image_watch_strings(void (*copied)(const char *from,
+                                                     const char *to)) {
+  rt_string_copied = copied;
+}
+
+int glemax_profile_enter(const char *name) {
+  if (!rt_profile_call_stack_enabled)
+    return -1;
+  int depth = rt_profile_call_depth();
+  /* `list' is `builtin-list' where the compiler has one of its own. */
+  rt_profile_call_enter(strncmp(name, "builtin-", 8) == 0 ? name + 8 : name);
+  return depth;
+}
+
+void glemax_profile_leave(int depth) { rt_profile_call_restore(depth); }
+
+/* The same for a call of PROCEDURE, unless its compiled code does it. */
+int glemax_profile_enter_procedure(Lisp procedure) {
+  if (!rt_profile_call_stack_enabled)
+    return -1;
+  monad_error_t error = {0};
+  monad_dynamic_native_fn function;
+  void *context;
+  if (monad_value_procedure_target(procedure, &function, &context, &error) ==
+          MONAD_OK &&
+      function == call_runtime_closure)
+    return -1;
+  const char *name = NULL;
+  size_t minimum = 0, maximum = 0;
+  if (monad_value_procedure_info(procedure, &name, &minimum, &maximum,
+                                 &error) != MONAD_OK ||
+      !name || !*name)
+    name = "<anonymous>";
+  return glemax_profile_enter(name);
+}
+
+int glemax_profile_depth(void) {
+  return rt_profile_call_stack_enabled ? rt_profile_call_depth() : -1;
+}
+
+static Lisp keep_call_stack(Lisp keep) {
+  profiler_keep_call_stack(lisp_is_true(keep));
+  return lisp_own(keep);
+}
+
+void init_call_stack_bindings(void) {
+  lisp_c_define_gsubr("debugger-keep-calls", 1, 0, 0, keep_call_stack);
+}
+void glemax_note_error(void) { rt_profile_note_error(); }
+void glemax_forget_error(void) { rt_profile_forget_error(); }
+
+Lisp glemax_error_calls(void) {
+  const char(*calls)[64];
+  size_t count = rt_profile_error_calls(&calls);
+  Lisp list = lisp_own(LISP_NIL);
+  while (count--) {
+    const char *name = calls[count];
+    Lisp call = lisp_own(LISP_NIL);
+    GlemaxMonadDefinitionInfo info = {0};
+    if (glemax_monad_image_definition_info(active_image, name, &info) &&
+        info.has_source) {
+      Lisp line = lisp_int(info.line);
+      Lisp file = lisp_string(info.source_name);
+      Lisp tail = lisp_cons(line, call);
+      lisp_drop(&call);
+      call = lisp_cons(file, tail);
+      lisp_drop(&tail);
+      lisp_drop(&line);
+      lisp_drop(&file);
+    }
+    if (strncmp(name, "__anon", 6) == 0)
+      name = "lambda";
+    static const char renamed[] = "elisp--"; // To let Monad have the name
+    if (strncmp(name, renamed, sizeof(renamed) - 1) == 0 && !info.has_source)
+      name += sizeof(renamed) - 1;
+    Lisp first = lisp_string(name);
+    Lisp whole = lisp_cons(first, call);
+    Lisp longer = lisp_cons(whole, list);
+    lisp_drop(&first);
+    lisp_drop(&call);
+    lisp_drop(&whole);
+    lisp_drop(&list);
+    list = longer;
+  }
+  return list;
 }

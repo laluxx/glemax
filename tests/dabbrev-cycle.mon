@@ -1,0 +1,12 @@
+;;; dabbrev-cycle.mon --- M-/ starts again after the last expansion
+
+(switch-to-buffer "*dabbrev-cycle*")
+(insert "define default defer\ndef")
+(defun cycle-next ()
+  (keychord-process-key "M-/")
+  (buffer-substring (line-beginning-position) (line-end-position)))
+(let* ((first (cycle-next)) (second (cycle-next)) (third (cycle-next))
+       (again (cycle-next)))
+  (unless (equal (list first second third again) '("defer" "default" "define" "defer"))
+    (error (format "Wrong expansions: %S" (list first second third again)))))
+(message "ok: dabbrev expansion cycles")

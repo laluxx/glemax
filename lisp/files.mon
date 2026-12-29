@@ -7,7 +7,20 @@
         (cons "\\.py$" 'python-mode)
         (cons "\\.json$" 'json-mode)
         (cons "\\.rs$" 'rust-mode)
-        (cons "\\.zig$" 'zig-mode)) "Alist of file name patterns vs corresponding major mode functions.
+        (cons "\\.zig$" 'zig-mode)
+        (cons "\\.te?xt$" 'text-mode)
+        (cons "\\.md$" 'text-mode)
+        (cons "/\\(README\\|TODO\\|NEWS\\|ChangeLog\\|COMMIT_EDITMSG\\)$" 'text-mode)
+        (cons "\\.el$" 'emacs-lisp-mode)
+        (cons "/\\.?emacs$" 'emacs-lisp-mode)
+        (cons "\\.\\(scm\\|ss\\|sld\\)$" 'scheme-mode)
+        (cons "\\.pyi$" 'python-mode)
+        (cons "\\.\\(ba\\|z\\|k\\)?sh$" 'sh-mode)
+        (cons "/\\.\\(bash\\|zsh\\|z\\)?\\(rc\\|env\\|_?profile\\|_logout\\)$" 'sh-mode)
+        (cons "/\\(GNU\\)?[Mm]akefile$" 'makefile-mode)
+        (cons "\\.mk$" 'makefile-mode)
+        (cons "\\.\\(conf\\|cfg\\|ini\\|toml\\|ya?ml\\|desktop\\|service\\)$" 'conf-mode)
+        (cons "/\\.\\(git\\(ignore\\|config\\|attributes\\|modules\\)\\|editorconfig\\|env\\)$" 'conf-mode)) "Alist of file name patterns vs corresponding major mode functions.
 Each element looks like (REGEXP . FUNCTION) or (REGEXP FUNCTION NON-NIL).
 \(NON-NIL stands for anything that is not f
 Visiting a file whose name matches REGEXP specifies FUNCTION as the
@@ -24,26 +37,59 @@ See also `interpreter-mode-alist', which detects executable script modes
 based on the interpreters they specify to run,
 and `magic-mode-alist', which determines modes based on file contents.")
 
+(define interpreter-mode-alist
+  '(("\\(ba\\|z\\|k\\|da\\)?sh" . sh-mode) ("python[0-9.]*" . python-mode)
+    ("guile" . scheme-mode) ("emacs" . emacs-lisp-mode)
+    ("make" . makefile-mode))
+  "Alist of interpreter names in a first line starting with `#!', and modes.")
 
+(defun set-auto-mode--named ()
+  "Return the mode that a -*- line of the current buffer asks for, or nil."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((end (line-end-position)))
+      (when (looking-at "#!") (setq end (line-end-position 2)))
+      (if (re-search-forward
+           "-\\*-[ \t]*\\(?:.*;[ \t]*\\)?\\(?:[Mm]ode:[ \t]*\\)?\\([-+a-zA-Z0-9]+\\)[ \t]*\\(?:;.*\\)?-\\*-"
+           end t)
+          (let ((mode (intern (concat (downcase (match-string 1)) "-mode"))))
+            (if (fboundp mode) mode nil))
+        nil))))
 
+(defun set-auto-mode--interpreter ()
+  "Return the mode for the interpreter of the current buffer, or nil."
+  (save-excursion
+    (goto-char (point-min))
+    (if (looking-at "#![ \t]*\\(?:[^ \t\n]*/env[ \t]+\\(?:-S[ \t]+\\)?\\)?\\([^ \t\n]+\\)")
+        (let ((name (file-name-nondirectory (match-string 1))) (mode nil))
+          (dolist (entry interpreter-mode-alist)
+            (when (and (null mode)
+                       (string-match (concat "\\`\\(?:" (car entry) "\\)\\'") name))
+              (setq mode (cdr entry))))
+          mode)
+      nil)))
 
-(define (set-auto-mode)
+(defun set-auto-mode--by-name (name)
+  "Return the mode for the file NAME by `auto-mode-alist', or nil."
+  (let ((mode nil))
+    (dolist (entry auto-mode-alist)
+      (when (and (null mode) (string-match (car entry) name))
+        (setq mode (cdr entry))))
+    mode))
+
+(defun set-auto-mode ()
   "Select major mode appropriate for current buffer.
-This checks the file name against `auto-mode-alist'."
-  (let ([filename (buffer-file-name)])
-    (when (not (nil? filename))
-      (letrec ([loop (lambda (alist)
-        (cond
-         [(nil? alist)
-          (fundamental-mode)]
-         [else
-          (let* ([entry (car alist)]
-                 [pattern (car entry)]
-                 [mode (cdr entry)])
-            (if (not (nil? (string-match pattern filename)))
-                (let ([mode-function (module-ref (current-module) mode)])
-                  (funcall mode-function)
-                  t)
-                (loop (cdr alist))))]))]) (loop auto-mode-alist)))))
+A -*- mode -*- line decides, then a `#!' line by `interpreter-mode-alist',
+then the file name by `auto-mode-alist'."
+  (when (buffer-file-name)
+    (funcall (or (set-auto-mode--named) (set-auto-mode--interpreter)
+                 (set-auto-mode--by-name (buffer-file-name))
+                 'fundamental-mode))
+    t))
+
+(defun normal-mode (&optional find-file)
+  "Choose the major mode for this buffer automatically."
+  (interactive)
+  (or (set-auto-mode) (fundamental-mode)))
 
 (add-hook 'find-file-hook (lambda () (set-auto-mode)))

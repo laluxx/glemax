@@ -17,6 +17,7 @@ typedef enum {
 
 // Forward declaration
 typedef struct Window Window;
+enum { WINDOW_HISTORY = 16 };
 
 struct Window {
     uint64_t foreign_generation; // stale Scheme wrappers are generation-checked
@@ -27,14 +28,18 @@ struct Window {
 
     SplitType split_type;
     Buffer *buffer;
+    /* `foreign_generation' of those it showed before, the last one first */
+    uint64_t history[WINDOW_HISTORY];
     size_t point;
 
     float x, y;
     float scrollx, scrolly;
     double wheel_scroll_remainder;
     float width, height;
+    float header_height; // Of the header line, which is above the window's top
 
     float split_ratio;
+    float fixed_size; // What it gets of its parent whatever the ratio; 0: none
     bool is_selected;
     bool is_minibuffer;
 
@@ -51,6 +56,7 @@ struct Window {
     float scroll_cursor_usable_width;
     float scroll_cursor_usable_height;
     float scroll_cursor_line_height;
+    float scroll_cursor_top;
     void *scroll_cursor_font;
     bool scroll_cursor_truncate_lines;
     Buffer *scroll_cursor_buffer;
@@ -111,6 +117,13 @@ void split_window_right();
 
 Window* split_root_window_below(int size);
 
+/* A new window for BUFFER along a whole side of the frame, not selected. */
+typedef enum { WINDOW_BELOW, WINDOW_ABOVE, WINDOW_LEFT, WINDOW_RIGHT } WindowSide;
+Window *split_frame(WindowSide side, Buffer *buffer);
+/* Keep WINDOW, made by `split_frame', this large. */
+void window_fix_lines(Window *window, int lines);
+void window_fix_columns(Window *window, int columns);
+
 void fit_window_to_buffer(Window *win);
 
 
@@ -120,6 +133,8 @@ Window* split_window_sensibly();
 Window* display_buffer(Buffer *buffer);
 
 void delete_window();
+/* Delete WINDOW, which is not the only one; the others keep their state. */
+void remove_window(Window *window);
 void delete_other_windows();
 void other_window();
 Window* next_window(Window *current);
@@ -140,8 +155,12 @@ void wm_recalculate_layout();
 void wm_draw(WindowManager *wm);
 
 void balance_windows();
-void enlarge_window();
-void shrink_window();
+/* Make the selected window larger, or smaller for a negative number.  False if
+ * it has no neighbour to take the room from. */
+bool window_resize_lines(int lines);
+bool window_resize_columns(int columns);
+void window_layout_transpose(void);
+void window_layout_flip(bool horizontal);
 
 Window* window_create(Window *parent, Buffer *buffer);
 void window_destroy(Window *win);
@@ -155,7 +174,9 @@ int collect_leaf_windows(Window *win, Window **leaves, int max);
 
 void debug_print_windows();
 
+void wm_show_at_top(Window *win, size_t position);
 void update_window_scroll(Window *win);
+void wm_invalidate_scroll(void);
 void update_windows_scroll();
 void update_window_scroll_lerp(Window *win);
 

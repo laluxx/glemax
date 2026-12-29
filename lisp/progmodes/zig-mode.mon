@@ -292,5 +292,4 @@
   (setq comment-start "// ")
   (setq comment-end "")
   (zig-mode-setup-treesitter)
-  (run-hooks 'prog-mode-hook)
   (message "Zig mode enabled"))

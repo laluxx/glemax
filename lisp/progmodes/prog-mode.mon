@@ -25,5 +25,28 @@ Other major modes are defined by comparison with this one."
 (define-derived-mode prog-mode fundamental-mode "Prog"
   "Major mode for editing programming language source code."
   (use-local-map prog-mode-map)
-  (run-hooks 'prog-mode-hook)
+  (setq require-final-newline mode-require-final-newline)
   )
+
+;;; Font Lock mode
+
+(defun font-lock-mode (&optional arg)
+  "Toggle syntax highlighting in this buffer (Font Lock mode)."
+  (interactive (list (or current-prefix-arg 'toggle)))
+  (let ((on (cond ((eq arg 'toggle) (not (font-lock--on-p)))
+                  ((Number? arg) (> arg 0))
+                  (t t))))
+    (font-lock--set (if on t nil))
+    (when (eq arg 'toggle)
+      (message "Font-Lock mode %s in current buffer" (if on "enabled" "disabled")))
+    (if on t nil)))
+
+(defun turn-on-font-lock ()
+  "Turn on Font Lock mode."
+  (font-lock-mode 1))
+
+(defun font-lock-update ()
+  "Update the syntax highlighting in this buffer."
+  (interactive)
+  (treesit-apply-highlights))
+(global-set-key "C-x x f" 'font-lock-update)

@@ -1,4 +1,7 @@
+#include "fontify.h"
+#include "line_numbers.h"
 #include "wm.h"
+#include "narrow.h"
 #include "buffer.h"
 #include "edit.h"
 #include "faces.h"
@@ -20,6 +23,43 @@ static float window_modeline_height(Window *win, float height) {
   if (!win || win->is_minibuffer || !modeline_format_visible(win->buffer))
     return 0.0f;
   return height > 0.0f ? height : selected_frame->line_height;
+}
+
+/* The height of WIN with its header line, which is above what `height' is. */
+static float window_full_height(const Window *win) {
+  return win->height + win->header_height;
+}
+
+static void set_window_height(Window *win, float height) {
+  win->height = height;
+  win->header_height = 0.0f;
+}
+
+static bool header_line_visible(Window *win) {
+  return is_leaf_window(win) && !win->is_minibuffer &&
+         header_line_format_visible(win->buffer);
+}
+
+/* Give WIN the room of its header line, or take that back. */
+static void fit_header_line(Window *win) {
+  set_window_height(win, window_full_height(win));
+  if (header_line_visible(win) &&
+      win->height > 2.0f * selected_frame->line_height) {
+    win->header_height = selected_frame->line_height;
+    win->height -= win->header_height;
+  }
+}
+
+/* A header line can come and go with a variable. */
+static void fit_header_lines(void) {
+  Window *leaves[MAX_LEAF_WINDOWS];
+  int count =
+      collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
+  for (int i = 0; i < count; i++)
+    if (header_line_visible(leaves[i]) != (leaves[i]->header_height > 0.0f)) {
+      fit_header_line(leaves[i]);
+      scroll_layout_generation++;
+    }
 }
 
 void wm_reset_scroll_profile(void) {
@@ -98,6 +138,8 @@ Window *window_create(Window *parent, Buffer *buffer) {
 
   win->parent = parent;
   win->buffer = buffer;
+  if (parent)
+    memcpy(win->history, parent->history, sizeof(win->history));
   win->split_type = SPLIT_NONE;
   win->split_ratio = DEFAULT_SPLIT_RATIO;
   win->is_selected = false;
@@ -107,12 +149,24 @@ Window *window_create(Window *parent, Buffer *buffer) {
   return win;
 }
 
+static void remember_shown(Window *window, const Buffer *buffer) {
+  uint64_t moved = buffer->foreign_generation;
+  for (int i = 0; i < WINDOW_HISTORY; i++) {
+    uint64_t next = window->history[i];
+    window->history[i] = moved;
+    if (!next || next == buffer->foreign_generation)
+      break;
+    moved = next;
+  }
+}
+
 void window_show_buffer(Window *window, Buffer *buffer) {
   Buffer *shown = window->buffer;
   if (shown == buffer)
     return;
   Window *selected = selected_frame ? selected_frame->wm.selected : NULL;
   if (shown) {
+    remember_shown(window, shown);
     shown->last_scrollx = window->scrollx;
     shown->last_scrolly = window->scrolly;
     if (!selected || selected->buffer != shown)
@@ -125,6 +179,8 @@ void window_show_buffer(Window *window, Buffer *buffer) {
   window->scrolly = buffer->last_scrolly;
   window->wheel_scroll_remainder = 0;
   window->scroll_cursor_valid = false;
+  if (window == selected)
+    buffer_note_visited(buffer);
 }
 
 void window_destroy(Window *win) {
@@ -173,7 +229,7 @@ void wm_init(WindowManager *wm, Buffer *initial_buffer, Buffer *minibuffer,
   wm->root->x = x;
   wm->root->y = y + minibuffer_height;
   wm->root->width = width;
-  wm->root->height = height - minibuffer_height;
+  set_window_height(wm->root, height - minibuffer_height);
   wm->root->is_selected = true;
 
   wm->selected = wm->root;
@@ -416,7 +472,7 @@ void restore_window_configuration(WindowConfiguration *config) {
   selected_frame->wm.root->x = 0;
   selected_frame->wm.root->y = minibuffer_height;
   selected_frame->wm.root->width = selected_frame->width;
-  selected_frame->wm.root->height = selected_frame->height - minibuffer_height;
+  set_window_height(selected_frame->wm.root, selected_frame->height - minibuffer_height);
 
   // Find selected window
   Window *leaves[MAX_LEAF_WINDOWS];
@@ -452,36 +508,57 @@ void free_window_configuration(WindowConfiguration *config) {
   config->count = 0;
 }
 
+/* The part of WIN that its right (or bottom) child gets. */
+static float second_child_ratio(const Window *win) {
+  bool vertical = win->split_type == SPLIT_VERTICAL;
+  float total = vertical ? win->width : win->height;
+  float ratio = vertical ? 1.0f - win->split_ratio : win->split_ratio;
+  if (total <= 0.0f)
+    return ratio;
+  if (win->right && win->right->fixed_size > 0.0f)
+    ratio = win->right->fixed_size / total;
+  else if (win->left && win->left->fixed_size > 0.0f)
+    ratio = 1.0f - win->left->fixed_size / total;
+  return ratio < 0.0f ? 0.0f : ratio > 1.0f ? 1.0f : ratio;
+}
+
 void recalculate_window_geometry(Window *win) {
-  if (!win || is_leaf_window(win))
+  if (!win)
+    return;
+  fit_header_line(win);
+  if (is_leaf_window(win))
     return;
 
+  float ratio = second_child_ratio(win);
   if (win->split_type == SPLIT_VERTICAL) {
-    float split_x = win->x + win->width * win->split_ratio;
+    /* Text is only sharp on whole pixels. */
+    float right = roundf(win->width * ratio), left = win->width - right;
+    float split_x = win->x + left;
 
     if (win->left) {
       win->left->x = win->x;
       win->left->y = win->y;
-      win->left->width = win->width * win->split_ratio;
-      win->left->height = win->height;
+      win->left->width = left;
+      set_window_height(win->left, win->height);
       recalculate_window_geometry(win->left);
     }
 
     if (win->right) {
       win->right->x = split_x;
       win->right->y = win->y;
-      win->right->width = win->width * (1.0f - win->split_ratio);
-      win->right->height = win->height;
+      win->right->width = right;
+      set_window_height(win->right, win->height);
       recalculate_window_geometry(win->right);
     }
   } else if (win->split_type == SPLIT_HORIZONTAL) {
-    float split_y = win->y + win->height * win->split_ratio;
+    float bottom = roundf(win->height * ratio);
+    float split_y = win->y + bottom;
 
     if (win->left) { // Top window
       win->left->x = win->x;
       win->left->y = split_y;
       win->left->width = win->width;
-      win->left->height = win->height * (1.0f - win->split_ratio);
+      set_window_height(win->left, win->height - bottom);
       recalculate_window_geometry(win->left);
     }
 
@@ -489,7 +566,7 @@ void recalculate_window_geometry(Window *win) {
       win->right->x = win->x;
       win->right->y = win->y;
       win->right->width = win->width;
-      win->right->height = win->height * win->split_ratio;
+      set_window_height(win->right, bottom);
       recalculate_window_geometry(win->right);
     }
   }
@@ -624,68 +701,54 @@ void split_window_right() {
     debug_print_windows();
 }
 
-// TODO Implement split_root_window_right
-Window *split_root_window_below(int size) {
-  Window *root = selected_frame->wm.root;
-  Window *original_selected = selected_frame->wm.selected;
-
-  Window *top_wrapper = window_create(NULL, root->buffer);
-  Window *bottom_window = window_create(NULL, current_buffer);
-
-  if (!top_wrapper || !bottom_window) {
-    if (top_wrapper)
-      window_destroy(top_wrapper);
-    if (bottom_window)
-      window_destroy(bottom_window);
+Window *split_frame(WindowSide side, Buffer *buffer) {
+  WindowManager *wm = &selected_frame->wm;
+  Window *root = wm->root;
+  Window *parent = window_create(NULL, root->buffer);
+  Window *made = window_create(parent, buffer);
+  if (!parent || !made) {
+    window_destroy(parent);
+    window_destroy(made);
     return NULL;
   }
-
-  top_wrapper->split_type = root->split_type;
-  top_wrapper->left = root->left;
-  top_wrapper->right = root->right;
-  top_wrapper->buffer = root->buffer;
-  top_wrapper->point = root->point;
-  top_wrapper->scrollx = root->scrollx;
-  top_wrapper->scrolly = root->scrolly;
-  top_wrapper->is_selected = false;
-
-  if (root->left)
-    root->left->parent = top_wrapper;
-  if (root->right)
-    root->right->parent = top_wrapper;
-
-  // Calculate split ratio
-  // In SPLIT_HORIZONTAL: left=top gets (1-ratio), right=bottom gets ratio
-  // A positive size is a line count; a negative size is a line count in
-  // "content-fit" mode. Either way the bottom pane gets |size| text lines
-  // plus one extra line so the modeline/last line isn't clipped.
-  float split_ratio;
-  float total_height = root->height;
-
-  if (size == 0) {
-    split_ratio = DEFAULT_SPLIT_RATIO; // 50/50
-  } else {
-    float bottom_height =
-        (fabsf((float)size) + 1.0f) * selected_frame->line_height;
-    split_ratio = part_ratio(bottom_height, total_height);
-  }
-
-  root->split_type = SPLIT_HORIZONTAL;
-  root->left = top_wrapper;
-  root->right = bottom_window;
-  root->split_ratio = split_ratio;
-
-  top_wrapper->parent = root;
-  bottom_window->parent = root;
-
-  selected_frame->wm.window_count++;
+  bool first = side == WINDOW_ABOVE || side == WINDOW_LEFT;
+  parent->split_type = side == WINDOW_BELOW || side == WINDOW_ABOVE
+                           ? SPLIT_HORIZONTAL
+                           : SPLIT_VERTICAL;
+  parent->left = first ? made : root;
+  parent->right = first ? root : made;
+  parent->x = root->x;
+  parent->y = root->y;
+  parent->width = root->width;
+  set_window_height(parent, window_full_height(root));
+  root->parent = parent;
+  wm->root = parent;
+  wm->window_count++;
   wm_recalculate_layout();
+  return made;
+}
 
-  selected_frame->wm.selected = original_selected;
-  current_buffer = original_selected->buffer;
-  current_buffer->pt = original_selected->point;
+void window_fix_lines(Window *window, int lines) {
+  window->fixed_size = (float)lines * selected_frame->line_height;
+  wm_recalculate_layout();
+}
 
-  return bottom_window;
+void window_fix_columns(Window *window, int columns) {
+  window->fixed_size = (float)columns * (float)selected_frame->column_width +
+                       selected_frame->left_fringe_width +
+                       selected_frame->right_fringe_width;
+  wm_recalculate_layout();
+}
+
+/* SIZE lines and one for the mode line; half of the frame if SIZE is 0. */
+Window *split_root_window_below(int size) {
+  Window *window = split_frame(WINDOW_BELOW, current_buffer);
+  if (window && size) {
+    float height = (fabsf((float)size) + 1.0f) * selected_frame->line_height;
+    window->parent->split_ratio = part_ratio(height, window->parent->height);
+    wm_recalculate_layout();
+  }
+  return window;
 }
 
 void fit_window_to_buffer(Window *win) {
@@ -713,7 +776,8 @@ void fit_window_to_buffer(Window *win) {
 
   float desired_height =
       (line_count + (modeline_format_visible(win->buffer) ? 1 : 0)) *
-      selected_frame->line_height;
+          selected_frame->line_height +
+      win->header_height;
 
   Window *parent = win->parent;
   if (!parent || parent->split_type != SPLIT_HORIZONTAL)
@@ -919,64 +983,55 @@ Window *display_buffer(Buffer *buffer) {
   return target_window;
 }
 
-void delete_window() {
-  if (!selected_frame->wm.selected->parent ||
-      selected_frame->wm.window_count <= 1 ||
-      is_minibuffer_window(selected_frame->wm.selected)) {
-    message("Attempt to delete minibuffer or sole ordinary window");
+void remove_window(Window *window) {
+  WindowManager *wm = &selected_frame->wm;
+  Window *parent = window->parent;
+  if (!parent)
     return;
-  }
-
-  Window *parent = selected_frame->wm.selected->parent;
-  Window *sibling = (parent->left == selected_frame->wm.selected)
-                        ? parent->right
-                        : parent->left;
-
+  Window *sibling = parent->left == window ? parent->right : parent->left;
   if (!sibling)
     return;
+  bool selected = wm->selected == window;
+  if (wm->previous_window == window)
+    wm->previous_window = NULL;
 
-  Window *new_selected = is_leaf_window(sibling) ? sibling : NULL;
-  if (!new_selected) {
-    Window *leaves[MAX_LEAF_WINDOWS];
-    int count = collect_leaf_windows(sibling, leaves, MAX_LEAF_WINDOWS);
-    if (count > 0)
-      new_selected = leaves[0];
-  }
-
-  Window *deleted = selected_frame->wm.selected;
-  deleted->parent = NULL;
-  window_destroy(deleted);
-
+  window_destroy(window);
   sibling->parent = parent->parent;
-
-  if (parent->parent) {
-    if (parent->parent->left == parent) {
-      parent->parent->left = sibling;
-    } else {
-      parent->parent->right = sibling;
-    }
-  } else {
-    selected_frame->wm.root = sibling;
-  }
-
+  if (!parent->parent)
+    wm->root = sibling;
+  else if (parent->parent->left == parent)
+    parent->parent->left = sibling;
+  else
+    parent->parent->right = sibling;
   sibling->x = parent->x;
   sibling->y = parent->y;
   sibling->width = parent->width;
-  sibling->height = parent->height;
-
-  parent->left = NULL;
-  parent->right = NULL;
+  set_window_height(sibling, window_full_height(parent));
+  sibling->fixed_size = parent->fixed_size;
+  parent->left = parent->right = NULL;
   window_destroy(parent);
+  wm->window_count--;
 
-  if (new_selected) {
-    new_selected->is_selected = true;
-    selected_frame->wm.selected = new_selected;
-    set_buffer(new_selected->buffer);
-    current_buffer->pt = new_selected->point;
+  if (selected) {
+    Window *leaves[MAX_LEAF_WINDOWS];
+    if (collect_leaf_windows(sibling, leaves, MAX_LEAF_WINDOWS) > 0) {
+      leaves[0]->is_selected = true;
+      wm->selected = leaves[0];
+      set_buffer(leaves[0]->buffer);
+      current_buffer->pt = leaves[0]->point;
+    }
   }
-
-  selected_frame->wm.window_count--;
   wm_recalculate_layout();
+}
+
+void delete_window() {
+  Window *window = selected_frame->wm.selected;
+  if (!window->parent || selected_frame->wm.window_count <= 1 ||
+      is_minibuffer_window(window)) {
+    message("Attempt to delete minibuffer or sole ordinary window");
+    return;
+  }
+  remove_window(window);
 }
 
 void delete_other_windows() {
@@ -984,10 +1039,8 @@ void delete_other_windows() {
     message("Can’t expand minibuffer to full frame");
     return;
   }
-  if (selected_frame->wm.window_count <= 1) {
-    message("No other windows to delete");
+  if (selected_frame->wm.window_count <= 1)
     return;
-  }
 
   float x = selected_frame->wm.root->x;
   float y = selected_frame->wm.root->y;
@@ -1000,7 +1053,7 @@ void delete_other_windows() {
   selected_frame->wm.root->x = x;
   selected_frame->wm.root->y = y;
   selected_frame->wm.root->width = width;
-  selected_frame->wm.root->height = height;
+  set_window_height(selected_frame->wm.root, height);
   selected_frame->wm.root->is_selected = true;
 
   selected_frame->wm.selected = selected_frame->wm.root;
@@ -1008,10 +1061,24 @@ void delete_other_windows() {
   current_buffer = current_buffer;
 }
 
+static void set_second_child_ratio(Window *win, float share) {
+  share = clamp_split_ratio(share);
+  win->split_ratio = win->split_type == SPLIT_VERTICAL ? 1.0f - share : share;
+}
+
+/* How many windows are next to each other along the splits of KIND. */
+static int windows_along(const Window *win, SplitType kind) {
+  return is_leaf_window((Window *)win) || win->split_type != kind
+             ? 1
+             : windows_along(win->left, kind) + windows_along(win->right, kind);
+}
+
 static void balance_recursive(Window *win) {
   if (!win || is_leaf_window(win))
     return;
-  win->split_ratio = 0.5f;
+  int second = windows_along(win->right, win->split_type);
+  int all = second + windows_along(win->left, win->split_type);
+  set_second_child_ratio(win, (float)second / (float)all);
   balance_recursive(win->left);
   balance_recursive(win->right);
 }
@@ -1022,40 +1089,66 @@ void balance_windows() {
 }
 
 // TODO Doesn’t behave like emacs and we should support ARG
-void enlarge_window() {
-  if (is_minibuffer_window(selected_frame->wm.selected))
-    return;
-  if (!selected_frame->wm.selected->parent)
-    return;
+/* Make the selected window DELTA pixels larger along the splits of KIND,
+ * taking the room from its nearest sibling there. */
+static bool resize_selected_window(SplitType kind, float delta) {
+  Window *child = selected_frame->wm.selected;
+  if (is_minibuffer_window(child))
+    return false;
+  while (child->parent && child->parent->split_type != kind)
+    child = child->parent;
+  Window *parent = child->parent;
+  float total = !parent                   ? 0
+                : kind == SPLIT_VERTICAL ? parent->width
+                                          : parent->height;
+  if (total <= 0)
+    return false;
+  bool second = parent->right == child;
+  float share = second_child_ratio(parent) + (second ? delta : -delta) / total;
+  parent->left->fixed_size = parent->right->fixed_size = 0;
+  set_second_child_ratio(parent, share);
+  wm_recalculate_layout();
+  return true;
+}
 
-  Window *parent = selected_frame->wm.selected->parent;
-  float delta = 0.1f;
+bool window_resize_lines(int lines) {
+  return resize_selected_window(SPLIT_HORIZONTAL,
+                                (float)lines * selected_frame->line_height);
+}
 
-  if (parent->left == selected_frame->wm.selected) {
-    parent->split_ratio = clamp_split_ratio(parent->split_ratio + delta);
-  } else {
-    parent->split_ratio = clamp_split_ratio(parent->split_ratio - delta);
+bool window_resize_columns(int columns) {
+  return resize_selected_window(SPLIT_VERTICAL,
+                                (float)columns * selected_frame->column_width);
+}
+
+/* Lay the windows of the frame out the other way: side by side for one above
+ * the other (TRANSPOSE), or the parts of splits of KIND in the other order. */
+static void rearrange(Window *window, bool transpose, SplitType kind) {
+  if (!window || is_leaf_window(window))
+    return;
+  float share = second_child_ratio(window);
+  if (transpose) {
+    window->split_type =
+        window->split_type == SPLIT_VERTICAL ? SPLIT_HORIZONTAL : SPLIT_VERTICAL;
+    set_second_child_ratio(window, share);
+  } else if (window->split_type == kind) {
+    Window *left = window->left;
+    window->left = window->right;
+    window->right = left;
+    set_second_child_ratio(window, 1.0f - share);
   }
+  rearrange(window->left, transpose, kind);
+  rearrange(window->right, transpose, kind);
+}
 
+void window_layout_transpose(void) {
+  rearrange(selected_frame->wm.root, true, SPLIT_NONE);
   wm_recalculate_layout();
 }
 
-// TODO Doesn’t behave like emacs and we should support ARG
-void shrink_window() {
-  if (is_minibuffer_window(selected_frame->wm.selected))
-    return;
-  if (!selected_frame->wm.selected || !selected_frame->wm.selected->parent)
-    return;
-
-  Window *parent = selected_frame->wm.selected->parent;
-  float delta = 0.1f;
-
-  if (parent->left == selected_frame->wm.selected) {
-    parent->split_ratio = clamp_split_ratio(parent->split_ratio - delta);
-  } else {
-    parent->split_ratio = clamp_split_ratio(parent->split_ratio + delta);
-  }
-
+void window_layout_flip(bool horizontal) {
+  rearrange(selected_frame->wm.root, false,
+            horizontal ? SPLIT_VERTICAL : SPLIT_HORIZONTAL);
   wm_recalculate_layout();
 }
 
@@ -1222,10 +1315,40 @@ static void draw_modeline(Window *win) {
                       modeline_y, modeline_height);
 }
 
+static void draw_header_line(Window *win) {
+  if (win->header_height <= 0.0f)
+    return;
+  ModeLineText *line = window_header_line(win);
+  int id = face_id_from_name("header-line");
+  Face *face = id >= 0 ? get_face(id) : NULL;
+  if (!face)
+    face = get_face(id = FACE_MODE_LINE_INACTIVE);
+  float y = win->y + win->height;
+  quad2D((vec2){win->x, y}, (vec2){win->width, win->header_height}, face->bg);
+  float left = line->from_text ? window_text_left(win) : win->x;
+  Window text = {.x = left, .width = win->x + win->width - left};
+  draw_mode_line_text(&text, line, id, y, win->header_height);
+}
+
 static bool buffer_truncates_lines(Buffer *buffer) {
   static Lisp symbol = 0;
   return lisp_is_true(buffer_local_value(
       lisp_cached_symbol(&symbol, "truncate-lines"), buffer));
+}
+
+void wm_invalidate_scroll(void) { scroll_layout_generation++; }
+
+/* Don't leave the rows above the accessible portion on the screen. */
+static void keep_below_hidden_rows(Window *win, const Rows *rows) {
+  float top = row_top(rows, rows_first(rows));
+  if (win->scrolly < top)
+    win->scrolly = top;
+}
+
+/* Scroll WIN so that the row of POSITION is its first. */
+void wm_show_at_top(Window *win, size_t position) {
+  Rows rows = rows_of_buffer(win->buffer, window_text_width(win));
+  win->scrolly = row_top(&rows, row_at_position(&rows, position));
 }
 
 void update_window_scroll(Window *win) {
@@ -1234,8 +1357,12 @@ void update_window_scroll(Window *win) {
     return; // Don't scroll minibuffer
 
   Buffer *buffer = win->buffer;
-  float usable_width = win->width - (selected_frame->left_fringe_width +
-                                     selected_frame->right_fringe_width);
+  float usable_width = window_text_width(win);
+
+  if (buffer->narrow_start) {
+    Rows rows = rows_of_buffer(buffer, usable_width);
+    keep_below_hidden_rows(win, &rows);
+  }
 
   /* This is the overwhelmingly common typing case: the cached cursor is
    * still inside the viewport, so no font lookup, buffer-local lookup, or
@@ -1248,7 +1375,7 @@ void update_window_scroll(Window *win) {
       win->scroll_cursor_width == win->width &&
       win->scroll_cursor_height == win->height &&
       win->scroll_cursor_usable_width == usable_width) {
-    float cursor_top = win->scroll_cursor_line * win->scroll_cursor_line_height;
+    float cursor_top = win->scroll_cursor_top;
     float cursor_bottom = cursor_top + win->scroll_cursor_line_height;
     bool vertically_visible =
         cursor_top >= win->scrolly &&
@@ -1288,6 +1415,8 @@ void update_window_scroll(Window *win) {
                        win->scroll_cursor_height == win->height &&
                        win->scroll_cursor_max_x == max_x;
 
+  Rows rows = rows_of_lines(buffer, usable_width, truncate_lines);
+
   // Calculate cursor's line number and x position
   size_t cursor_line = 0;
   float cursor_x = 0;
@@ -1297,61 +1426,46 @@ void update_window_scroll(Window *win) {
     cursor_x = win->scroll_cursor_x;
     scroll_cache_fast_hit_count++;
   } else {
-    if (truncate_lines) {
-      cursor_line = (size_t)line_number_at_pos(buffer, win->point) - 1;
-    } else {
-      wrap_cache_ensure(buffer, max_x, max_x);
-      cursor_line = wrap_cache_visual_line_at(buffer, win->point);
-    }
-
-    size_t line_start = line_at_char(buffer, win->point);
-    float x = 0;
-    rope_iter_t iter;
-    rope_iter_init(&iter, buffer->rope, line_start);
-    uint32_t ch;
-    size_t i = line_start;
-    while (i < win->point && rope_iter_next_char(&iter, &ch)) {
-      Character *char_info = font_get_character(font, ch);
-      float cw = char_info ? char_info->ax : 0;
-      if (!truncate_lines && x + cw > max_x)
-        x = 0;
-      x += cw;
-      i++;
-    }
-    rope_iter_destroy(&iter);
-    cursor_x = x;
+    cursor_line = row_at_position(&rows, win->point);
+    cursor_x = row_x_of(&rows, win->point);
   }
 
   // Vertical scrolling
-  float cursor_top_y = cursor_line * line_height;
-  float cursor_bottom_y = cursor_top_y + line_height;
+  float cursor_top_y = row_top(&rows, cursor_line);
+  float cursor_bottom_y = cursor_top_y + row_height(&rows, cursor_line);
 
   float window_top_buffer = win->scrolly + usable_height;
   float window_bottom_buffer = win->scrolly;
 
-  // Check if cursor is above visible area (needs scroll up)
-  if (cursor_top_y < window_bottom_buffer) {
-    // Cursor is above the window - center it
-    float visible_lines = usable_height / line_height;
-    float half_window_lines = visible_lines / 2.0f;
-    win->scrolly = cursor_top_y - (half_window_lines * line_height);
-
-    // Don't scroll below 0
+  /* Point keeps this distance from the edges. */
+  float margin = (float)lisp_get_int("scroll-margin", 0) * line_height;
+  float largest = floorf(usable_height / line_height / 4) * line_height;
+  margin = win->is_minibuffer || margin < 0 ? 0
+           : margin > largest               ? largest
+                                            : margin;
+  /* At the start of the text there is nothing to scroll to. */
+  bool above = win->scrolly > 0 && cursor_top_y < window_bottom_buffer + margin;
+  bool below = cursor_bottom_y > window_top_buffer - margin;
+  if (above || below) {
+    float wanted = above ? cursor_top_y - margin
+                         : cursor_bottom_y + margin - usable_height;
+    float lines = fabsf(wanted - win->scrolly) / line_height;
+    int limit = lisp_get_int("scroll-conservatively", 0);
+    int step = lisp_get_int("scroll-step", 0);
+    if (limit > 100 || lines <= (float)(limit > step ? limit : step)) {
+      /* Just enough, or by `scroll-step' if that is more. */
+      if (limit <= 100 && step > 0 && lines < (float)step)
+        wanted = win->scrolly + (float)(above ? -step : step) * line_height;
+      size_t row = row_at_y(&rows, wanted);
+      if (!above && row_top(&rows, row) < wanted - 0.01f * line_height)
+        row++;
+      win->scrolly = row_top(&rows, row);
+    } else {
+      win->scrolly =
+          row_top(&rows, row_at_y(&rows, cursor_top_y - usable_height / 2.0f));
+    }
     if (win->scrolly < 0)
       win->scrolly = 0;
-
-    // Snap to line boundary for clean alignment
-    win->scrolly = floorf(win->scrolly / line_height) * line_height;
-  }
-  // Check if cursor is below visible area (needs scroll down)
-  else if (cursor_bottom_y > window_top_buffer) {
-    // Cursor is below the window - center it
-    float visible_lines = usable_height / line_height;
-    float half_window_lines = visible_lines / 2.0f;
-    win->scrolly = cursor_top_y - (half_window_lines * line_height);
-
-    // Snap to line boundary for clean alignment
-    win->scrolly = floorf(win->scrolly / line_height) * line_height;
   }
 
   // Horizontal scrolling (only when truncate-lines is true)
@@ -1380,6 +1494,9 @@ void update_window_scroll(Window *win) {
     win->scrollx = 0;
   }
 
+  if (buffer->narrow_start)
+    keep_below_hidden_rows(win, &rows);
+
   win->scroll_cursor_valid = true;
   win->scroll_cursor_point = win->point;
   win->scroll_cursor_line = cursor_line;
@@ -1389,7 +1506,8 @@ void update_window_scroll(Window *win) {
   win->scroll_cursor_height = win->height;
   win->scroll_cursor_usable_width = usable_width;
   win->scroll_cursor_usable_height = usable_height;
-  win->scroll_cursor_line_height = line_height;
+  win->scroll_cursor_top = cursor_top_y;
+  win->scroll_cursor_line_height = cursor_bottom_y - cursor_top_y;
   win->scroll_cursor_font = font;
   win->scroll_cursor_truncate_lines = truncate_lines;
   win->scroll_cursor_buffer = buffer;
@@ -1401,7 +1519,8 @@ void wm_note_point_change(Window *win, Buffer *buffer, size_t old_point,
                           size_t new_point) {
   if (!win || !buffer || !win->scroll_cursor_valid ||
       win->scroll_cursor_buffer != buffer ||
-      win->scroll_cursor_point != old_point || new_point != old_point + 1) {
+      win->scroll_cursor_point != old_point || new_point != old_point + 1 ||
+      !rows_are_plain(buffer)) {
     if (win)
       win->scroll_cursor_valid = false;
     return;
@@ -1417,7 +1536,7 @@ void wm_note_point_change(Window *win, Buffer *buffer, size_t old_point,
       buffer->last_edit_pos == old_point &&
       buffer->last_edit_insert_chars == 1 &&
       buffer->last_edit_delete_chars == 0;
-  if (ch == '\n' || !win->scroll_cursor_font ||
+  if (ch == '\n' || ch == '\t' || !win->scroll_cursor_font ||
       (!same_text && !one_char_insert)) {
     win->scroll_cursor_valid = false;
     return;
@@ -1446,11 +1565,15 @@ void wm_note_point_change(Window *win, Buffer *buffer, size_t old_point,
   } else {
     win->scroll_cursor_x += width;
   }
+  win->scroll_cursor_top =
+      (float)win->scroll_cursor_line * win->scroll_cursor_line_height;
   win->scroll_cursor_point = new_point;
   win->scroll_cursor_edit_serial = buffer->edit_serial;
 }
 
 void update_windows_scroll() {
+  fit_header_lines();
+  fontify_visible_text();
   Window *leaves[MAX_LEAF_WINDOWS];
   int count =
       collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
@@ -1491,12 +1614,14 @@ static void draw_window(Window *win) {
            face_cache->faces[FACE_FRINGE]->bg);
 
     if (win->buffer) {
-      draw_buffer(win->buffer, win, win->x + selected_frame->left_fringe_width,
+      draw_buffer(win->buffer, win, window_text_left(win),
                   win->y + win->height - font->ascent + font->descent);
     }
 
-    if (!win->is_minibuffer)
+    if (!win->is_minibuffer) {
       draw_modeline(win);
+      draw_header_line(win);
+    }
 
   } else {
     draw_window(win->left);
@@ -1543,6 +1668,79 @@ int minibuffer_fitting_lines(void) {
   return lines > 1 ? lines : 1;
 }
 
+/* What the height of the minibuffer follows from. */
+typedef struct {
+  Buffer *buffer;
+  const rope_t *rope; // Vertico changes its rows without counting an edit
+  size_t length;
+  uint64_t edit_serial, properties, faces;
+  Lisp remapping;
+  Font *font;
+  float width;
+  bool truncated;
+  size_t breaks;   // Newlines and wrapped lines
+  float box_extra; // The borders of boxed text
+} TextRows;
+
+/* This is asked for in every frame, so the last answer is kept. */
+static const TextRows *measure_minibuffer_text(Buffer *buffer, Font *plain,
+                                               float width) {
+  static TextRows last;
+  static Lisp symbol;
+  Lisp truncate = buffer_local_value(
+      lisp_cached_symbol(&symbol, "truncate-lines"), buffer);
+  size_t length = rope_char_length(buffer->rope);
+  TextRows rows = {.buffer = buffer,
+                   .rope = buffer->rope,
+                   .length = length,
+                   .edit_serial = buffer->edit_serial,
+                   .properties = textprop_generation(buffer),
+                   .faces = face_render_generation(),
+                   .remapping = textprop_face_remapping_value(buffer),
+                   .font = plain,
+                   .width = width,
+                   .truncated = lisp_is_true(truncate)};
+  lisp_drop(&truncate);
+  if (last.buffer == buffer && last.rope == rows.rope &&
+      last.length == length && last.edit_serial == rows.edit_serial &&
+      last.properties == rows.properties && last.faces == rows.faces &&
+      last.remapping == rows.remapping && last.font == plain &&
+      last.width == width && last.truncated == rows.truncated)
+    return &last;
+
+  size_t position = 0, run_end = 0;
+  Font *font = plain;
+  float plain_width = plain ? character_width(plain, ' ') : 0, x = 0;
+  rope_iter_t iter;
+  rope_iter_init(&iter, buffer->rope, 0);
+  for (uint32_t c; rope_iter_next_char(&iter, &c); position++) {
+    if (position >= run_end) {
+      size_t change = length;
+      Face *face = get_face(
+          get_face_id_and_next_change(buffer, position, length, &change));
+      run_end = change > position ? change : position + 1;
+      font = face ? get_buffer_face_font(buffer, face) : plain;
+      if (face && face->box)
+        rows.box_extra = 2.0f;
+    }
+    if (c == '\n') {
+      rows.breaks++;
+      x = 0;
+      continue;
+    }
+    Character *glyph = font ? font_get_character(font, c) : NULL;
+    float advance = glyph ? glyph->ax : plain_width;
+    if (!rows.truncated && x + advance > width) {
+      rows.breaks++;
+      x = 0;
+    }
+    x += advance;
+  }
+  rope_iter_destroy(&iter);
+  last = rows;
+  return &last;
+}
+
 float calculate_minibuffer_height() {
   float *grown_height = &selected_frame->wm.minibuffer_grown_height;
 
@@ -1581,8 +1779,7 @@ float calculate_minibuffer_height() {
 
   // Calculate usable width for text (excluding fringes)
   float usable_width =
-      selected_frame->wm.minibuffer_window->width -
-      (selected_frame->left_fringe_width + selected_frame->right_fringe_width);
+      window_text_width(selected_frame->wm.minibuffer_window);
 
   size_t text_len = rope_char_length(buf->rope);
 
@@ -1591,93 +1788,11 @@ float calculate_minibuffer_height() {
     return line_height; // Return to 1 line when empty
   }
 
-  static Lisp truncate_symbol;
-  bool truncate_lines = lisp_is_true(buffer_local_value(
-      lisp_cached_symbol(&truncate_symbol, "truncate-lines"), buf));
-
+  const TextRows *rows = measure_minibuffer_text(buf, default_font,
+                                                 usable_width);
   // Candidate rows each end in a newline; nothing follows the last one.
-  size_t visual_line_count = minibuffer_shows_candidates() ? 0 : 1;
-  float x = 0;
-
-  size_t buf_len = rope_char_length(buf->rope);
-  float box_extra = 0.0f; // extra pixels from box borders (top + bottom)
-  Character *space =
-      default_font ? font_get_character(default_font, ' ') : NULL;
-  float default_char_width = space ? space->ax : selected_frame->column_width;
-  size_t char_pos = 0;
-
-  // The face is constant over [char_pos, face_end), so only re-query it when
-  // leaving that range instead of once per character.
-  size_t face_end = 0;
-  Face *face = NULL;
-
-  rope_iter_t iter;
-  rope_iter_init(&iter, buf->rope, 0);
-
-  uint32_t ch;
-  while (rope_iter_next_char(&iter, &ch)) {
-    if (char_pos >= face_end) {
-      size_t next_change = buf_len;
-      int fid =
-          get_face_id_and_next_change(buf, char_pos, buf_len, &next_change);
-      face_end = next_change > char_pos ? next_change : char_pos + 1;
-      face = get_face(fid);
-      if (face && face->box) {
-        float thickness = 1.0f; // box_line_thickness
-        float candidate = thickness * 2.0f;
-        if (candidate > box_extra)
-          box_extra = candidate;
-      }
-    }
-
-    if (ch == '\n') {
-      visual_line_count++;
-      x = 0;
-    } else {
-      float char_width = default_char_width;
-      if (face) {
-        Font *font = get_buffer_face_font(buf, face);
-        if (font) {
-          Character *ci = font_get_character(font, ch);
-          if (ci)
-            char_width = ci->ax;
-        }
-      }
-      if (!truncate_lines && x + char_width > usable_width) {
-        visual_line_count++;
-        x = 0;
-      }
-      x += char_width;
-    }
-    char_pos++;
-  }
-
-  rope_iter_destroy(&iter);
-
-  // Calculate desired height based on content, adding box border space if
-  // needed
-  float desired_height = line_height * visual_line_count + box_extra * 2;
-
-  // TODO calculate actual height of lines
-  /* float desired_height = 0; */
-  /* size_t line_start = 0; */
-  /* size_t line_end_pos = 0; */
-  /* // measure each visual line's actual max font height */
-  /* // we need to re-walk; simplest: measure logical lines (visual wrap is rare
-   * in minibuffer) */
-  /* { */
-  /*     size_t pos = 0; */
-  /*     size_t blen = rope_char_length(buf->rope); */
-  /*     while (pos <= blen) { */
-  /*         size_t lend = next_line_at_char(buf, pos); */
-  /*         float lh = measure_line_max_font_height(buf, pos, lend,
-   * selected_frame->line_height); */
-  /*         desired_height += lh; */
-  /*         if (lend >= blen) break; */
-  /*         pos = lend; */
-  /*     } */
-  /* } */
-  /* desired_height += box_extra * 2; */
+  size_t row_count = rows->breaks + (minibuffer_shows_candidates() ? 0 : 1);
+  float desired_height = line_height * (float)row_count + rows->box_extra * 2;
 
   // Get max-mini-window-height constraint
   Lisp max_var = lisp_c_lookup("max-mini-window-height");
@@ -1741,13 +1856,15 @@ void wm_draw(WindowManager *wm) {
   float root_y = wm->minibuffer_window->y + minibuffer_height;
   float root_height = context.drawExtent.height - root_y;
   if (minibuffer_height != wm->minibuffer_window->height ||
-      root_y != wm->root->y || root_height != wm->root->height) {
+      root_y != wm->root->y || root_height != window_full_height(wm->root)) {
     wm->minibuffer_window->height = minibuffer_height;
     wm->root->y = root_y;
-    wm->root->height = root_height;
+    set_window_height(wm->root, root_height);
     wm_recalculate_layout();
   }
 
+  fit_header_lines();
+  fontify_visible_text();
   draw_window(wm->root);
   draw_window_dividers(wm);
   draw_window(wm->minibuffer_window);
@@ -1771,41 +1888,10 @@ void recenter() {
   float usable_height = selected_frame->wm.selected->height - modeline_height;
   float visible_lines = usable_height / line_height;
 
-  // Calculate cursor's line number
-  size_t cursor_line = 0;
-  rope_iter_t iter;
-  rope_iter_init(&iter, current_buffer->rope, 0);
-
-  uint32_t ch;
-  size_t i = 0;
-  float x = 0;
-  float max_x =
-      selected_frame->wm.selected->width -
-      (selected_frame->left_fringe_width + selected_frame->right_fringe_width);
-
-  while (i < selected_frame->wm.selected->point &&
-         rope_iter_next_char(&iter, &ch)) {
-    if (ch == '\n') {
-      cursor_line++;
-      x = 0;
-    } else {
-      float char_width = character_width(font, ch);
-      if (x + char_width > max_x) {
-        cursor_line++;
-        x = 0;
-      }
-
-      Character *char_info = font_get_character(font, ch);
-      if (char_info) {
-        x += char_info->ax;
-      }
-    }
-    i++;
-  }
-
-  rope_iter_destroy(&iter);
-
-  float cursor_y = cursor_line * line_height;
+  Rows rows = rows_of_buffer(current_buffer,
+                             window_text_width(selected_frame->wm.selected));
+  float cursor_y = row_top(
+      &rows, row_at_position(&rows, selected_frame->wm.selected->point));
   float target_line;
 
   int arg = get_prefix_arg();
@@ -1894,23 +1980,21 @@ static void scroll_window_lines(ptrdiff_t lines, bool explicit, Font *font,
   Window *window = selected_frame->wm.selected;
   Buffer *buffer = current_buffer;
   float line_height = font->ascent + font->descent;
-  bool truncate = buffer_truncates_lines(buffer);
-  if (!truncate) {
-    float width = window->width - (selected_frame->left_fringe_width +
-                                   selected_frame->right_fringe_width);
-    TRACE_SCOPE(TRACE_SCROLL_INDEX);
-    wrap_cache_ensure(buffer, width, width);
-  }
+  TRACE_SCOPE(TRACE_SCROLL_INDEX);
+  Rows rows = rows_of_buffer(buffer, window_text_width(window));
   size_t point = window->point;
-  size_t point_line = truncate ? line_index_at_pos(buffer, point)
-                               : wrap_cache_visual_line_at(buffer, point);
-  size_t last_line = buffer_line_count(buffer) - 1 +
-                     (truncate ? 0 : buffer->wrap_cache.count);
-  float furthest = last_line * line_height;
-  float scroll = window->scrolly + lines * line_height;
+  size_t point_line = row_at_position(&rows, point);
+  float topmost = row_top(&rows, rows_first(&rows));
+  float furthest = row_top(&rows, rows_last(&rows));
+  size_t first = row_at_y(&rows, window->scrolly);
+  float part = window->scrolly - row_top(&rows, first); // Off the screen
+  float scroll =
+      lines < 0 && first < (size_t)-lines
+          ? -1.0f
+          : row_top(&rows, first + (size_t)lines) + part;
 
-  if (lines > 0 ? scroll > furthest : window->scrolly <= 0.0f) {
-    size_t end = lines > 0 ? rope_char_length(buffer->rope) : 0;
+  if (lines > 0 ? scroll > furthest : window->scrolly <= topmost) {
+    size_t end = lines > 0 ? buffer_end(buffer) : buffer_begin(buffer);
     if (point != end && lisp_get_bool("scroll-error-top-bottom", false))
       set_point(explicit ? position_lines_away(buffer, point, lines) : end);
     else
@@ -1918,18 +2002,17 @@ static void scroll_window_lines(ptrdiff_t lines, bool explicit, Font *font,
     return;
   }
 
-  scroll = fmaxf(0.0f, scroll);
+  scroll = fmaxf(topmost, scroll);
   window->scrolly = scroll;
-  float point_y = point_line * line_height - scroll;
+  float point_y = row_top(&rows, point_line) - scroll;
   size_t line;
   if (lines > 0 && point_y < 0.0f)
-    line = (size_t)(scroll / line_height);
+    line = row_at_y(&rows, scroll);
   else if (lines < 0 && point_y >= usable_height)
-    line = (size_t)((scroll + usable_height - line_height) / line_height);
+    line = row_at_y(&rows, scroll + usable_height - line_height);
   else
     return;
-  set_point(truncate ? line_start_for_line(buffer, line)
-                     : wrap_cache_line_start_at(buffer, line));
+  set_point(row_start(&rows, line));
 }
 
 /* DIRECTION is 1 to go down the buffer and -1 to go up. */
@@ -2047,56 +2130,11 @@ void move_to_window_line() {
   // line_height)
   float target_y = selected_frame->wm.selected->scrolly +
                    (target_line_float * line_height) + 1;
-  size_t target_visual_line = (size_t)(target_y / line_height);
-
-  // Now find the character at the START of that visual line
-  rope_iter_t iter;
-  rope_iter_init(&iter, current_buffer->rope, 0);
-
-  uint32_t ch;
-  size_t current_visual_line = 0;
-  size_t line_start_pos = 0;
-  float x = 0;
-  float max_x =
-      selected_frame->wm.selected->width -
-      (selected_frame->left_fringe_width + selected_frame->right_fringe_width);
-
-  // Iterate through buffer, tracking visual line starts
-  while (rope_iter_next_char(&iter, &ch)) {
-    // Check if we've reached the target visual line
-    if (current_visual_line == target_visual_line) {
-      set_point(line_start_pos);
-      rope_iter_destroy(&iter);
-      return;
-    }
-
-    if (ch == '\n') {
-      current_visual_line++;
-      x = 0;
-      line_start_pos = iter.char_pos; // Next line starts after newline
-    } else {
-      float char_width = character_width(font, ch);
-      if (x + char_width > max_x) {
-        // Line wrap
-        current_visual_line++;
-        x = 0;
-        // The current character starts the new wrapped line
-        line_start_pos = iter.char_pos - 1;
-      }
-
-      Character *char_info = font_get_character(font, ch);
-      if (char_info) {
-        x += char_info->ax;
-      }
-    }
-  }
-
-  rope_iter_destroy(&iter);
-
-  // If we didn't find the target line (beyond end of buffer),
-  // go to end of buffer
-  size_t buffer_len = rope_char_length(current_buffer->rope);
-  set_point(buffer_len);
+  Rows rows = rows_of_buffer(current_buffer,
+                             window_text_width(selected_frame->wm.selected));
+  size_t row = row_at_y(&rows, target_y);
+  set_point(row > rows_last(&rows) ? buffer_end(current_buffer)
+                                   : row_start(&rows, row));
 }
 
 void move_to_window_line_top_bottom() {
@@ -2179,272 +2217,20 @@ Window *window_at_pos(float x, float y) {
 
 size_t point_at_window_pos(Window *win, float click_x, float click_y) {
   Buffer *buffer = win->buffer;
-  size_t buf_len = rope_char_length(buffer->rope);
-  static Lisp s_display = 0;
-  Lisp display_sym = lisp_cached_symbol(&s_display, "display");
-
-  // Get default face font
-  Face *default_face = get_face(FACE_DEFAULT);
-  Font *default_font =
-      default_face ? get_buffer_face_font(buffer, default_face) : NULL;
-  if (!default_font)
-    return 0;
-
-  float line_height = default_font->ascent + default_font->descent;
-  float max_x = win->width - (selected_frame->left_fringe_width +
-                              selected_frame->right_fringe_width);
-
-  // Get truncate-lines setting
-  static Lisp s_truncate_lines = 0;
-  Lisp truncate_lines_val = buffer_local_value(
-      lisp_cached_symbol(&s_truncate_lines, "truncate-lines"), buffer);
-  bool truncate_lines = lisp_is_true(truncate_lines_val);
-
-  // Get tab width from Scheme
-  static Lisp s_tab_width = 0;
-  Lisp tab_width_val =
-      buffer_local_value(lisp_cached_symbol(&s_tab_width, "tab-width"), buffer);
-  int tab_width = lisp_to_int(tab_width_val);
-  Character *space = font_get_character(default_font, ' ');
-  float column_width = space ? space->ax : selected_frame->column_width;
-  if (column_width <= 0.0f)
-    column_width = selected_frame->column_width;
-  float tab_pixel_width = tab_width * column_width;
-
-  // Calculate starting position (same as draw_buffer)
-  float scroll_offset_y = 0;
-  size_t start_pos = 0;
+  bool truncate = buffer_truncates_lines(buffer);
+  Rows rows = rows_of_lines(buffer, window_text_width(win), truncate);
+  float y = win->y + win->height - click_y;
+  float x = click_x - window_text_left(win);
   if (!win->is_minibuffer) {
-    start_pos = find_start_position(buffer, win, &scroll_offset_y);
+    y += win->scrolly;
+    if (truncate)
+      x += win->scrollx;
   }
-
-  // Apply horizontal scroll offset for truncate-lines
-  float scroll_offset_x =
-      (!win->is_minibuffer && truncate_lines) ? win->scrollx : 0;
-
-  // Calculate buffer coordinates (matching draw_buffer exactly)
-  float start_x = win->x + selected_frame->left_fringe_width;
-  float start_y =
-      win->y + win->height - default_font->ascent + default_font->descent;
-
-  float line_start_x = start_x - scroll_offset_x;
-  float x = line_start_x;
-  float y =
-      start_y + (!win->is_minibuffer ? win->scrolly : 0) - scroll_offset_y;
-
-  Font *modeline_font = get_face_font(default_face);
-  float modeline_height = window_modeline_height(
-      win,
-      modeline_font ? modeline_font->ascent + modeline_font->descent : 0.0f);
-  float window_bottom = win->y + modeline_height;
-
-  rope_iter_t iter;
-  rope_iter_init(&iter, buffer->rope, start_pos);
-
-  uint32_t ch;
-  size_t i = start_pos;
-  size_t best_pos = start_pos;
-  float current_line_height = line_height;
-  bool on_target_line = false;
-  size_t current_line_end = start_pos;
-  size_t last_visible_pos = start_pos;
-  int memo_face_id = -1;
-  Font *memo_font = NULL;
-
-  while (rope_iter_next_char(&iter, &ch)) {
-    // Get face and font for this character
-    int face_id = get_text_property_face(buffer, i);
-    Face *face = face_for_id(face_id, default_face);
-
-    // Memoise the last (face_id -> font) resolution: face runs are long, so
-    // this turns a font-registry walk per character into one per run.
-    if (face_id != memo_face_id) {
-      memo_face_id = face_id;
-      memo_font = get_buffer_face_font(buffer, face);
-      if (!memo_font)
-        memo_font = default_font;
-    }
-    Font *char_font = memo_font;
-
-    // Track maximum line height
-    float font_height = char_font->ascent + char_font->descent;
-    if (font_height > current_line_height) {
-      current_line_height = font_height;
-    }
-
-    // Stop if we've scrolled past the visible area
-    if (y < window_bottom - current_line_height) {
-      break;
-    }
-
-    last_visible_pos = i;
-
-    if (ch == '\n') {
-      // Calculate line bounds
-      float line_top = y - (char_font->descent * 2) +
-                       (char_font->ascent + char_font->descent);
-      float line_bottom = y - (char_font->descent * 2);
-
-      // Check if click is on this line (past end of line content)
-      if (click_y >= line_bottom && click_y <= line_top) {
-        rope_iter_destroy(&iter);
-        // Return the position BEFORE the newline if we're on target line
-        return on_target_line ? current_line_end : i;
-      }
-
-      // Move to next line
-      x = line_start_x;
-      y -= current_line_height;
-      current_line_height = line_height;
-      best_pos = i + 1;
-      on_target_line = false;
-      current_line_end = i + 1;
-
-    } else {
-      // Calculate the actual character width we'll use for advancement
-      // This MUST match what draw_buffer does
-      float char_advance;
-      if (ch == '\t') {
-        // Check for display property override (space :align-to N)
-        Lisp display_prop = get_text_property(buffer, i, display_sym);
-        if (lisp_is_pair(display_prop) &&
-            lisp_is_symbol(lisp_car(display_prop))) {
-          char *head_str = lisp_to_locale_string(
-              lisp_symbol_to_string(lisp_car(display_prop)));
-          bool is_space_spec = strcmp(head_str, "space") == 0;
-          free(head_str);
-
-          if (is_space_spec) {
-            Lisp plist = lisp_cdr(display_prop);
-            char_advance = tab_pixel_width; // fallback
-            while (lisp_is_pair(plist) && lisp_is_pair(lisp_cdr(plist))) {
-              Lisp key = lisp_car(plist);
-              Lisp val = lisp_cadr(plist);
-              if (lisp_is_symbol(key)) {
-                char *key_str =
-                    lisp_to_locale_string(lisp_symbol_to_string(key));
-                if (strcmp(key_str, ":align-to") == 0 && lisp_is_number(val)) {
-                  float target_x = start_x + (float)lisp_to_double(val);
-                  char_advance = target_x - x;
-                  if (char_advance < 0)
-                    char_advance = 0;
-                } else if (strcmp(key_str, ":width") == 0 &&
-                           lisp_is_number(val)) {
-                  char_advance = (float)lisp_to_double(val) * column_width;
-                }
-                free(key_str);
-              }
-              plist = lisp_cddr(plist);
-            }
-          } else {
-            char_advance = tab_pixel_width;
-          }
-        } else {
-          char_advance = tab_pixel_width;
-        }
-      } else {
-        // Regular characters use their actual advance from the font
-        Character *char_info = font_get_character(char_font, ch);
-        char_advance =
-            char_info ? char_info->ax : character_width(char_font, ch);
-      }
-
-      // Handle truncation mode
-      if (truncate_lines) {
-        // Skip rest of line if we're past the right edge
-        if (x > start_x + max_x) {
-          while (rope_iter_next_char(&iter, &ch) && ch != '\n') {
-            i++;
-            last_visible_pos = i;
-          }
-          if (ch == '\n') {
-            x = line_start_x;
-            y -= current_line_height;
-            current_line_height = line_height;
-            best_pos = i + 1;
-            current_line_end = i + 1;
-          }
-          i++;
-          continue;
-        }
-
-        // Skip characters off the left edge
-        if (x + char_advance < start_x) {
-          x += char_advance;
-          i++;
-          continue;
-        }
-      } else {
-        // Handle line wrapping
-        if (x + char_advance > start_x + max_x) {
-          // Calculate line bounds before wrapping
-          float line_top = y - (char_font->descent * 2) +
-                           (char_font->ascent + char_font->descent);
-          float line_bottom = y - (char_font->descent * 2);
-
-          // If click was on the line we just finished
-          if (on_target_line && click_y >= line_bottom && click_y <= line_top) {
-            rope_iter_destroy(&iter);
-            return current_line_end;
-          }
-
-          // Wrap to next line
-          x = start_x;
-          y -= current_line_height;
-          current_line_height = line_height;
-          on_target_line = false;
-          current_line_end = i;
-
-          // Stop if wrapped past visible area
-          if (y < window_bottom - current_line_height) {
-            break;
-          }
-        }
-      }
-
-      // Calculate character bounds
-      float char_top = y - (char_font->descent * 2) +
-                       (char_font->ascent + char_font->descent);
-      float char_bottom = y - (char_font->descent * 2);
-
-      // Check if click Y is on this line
-      if (click_y >= char_bottom && click_y <= char_top) {
-        on_target_line = true;
-        current_line_end = i + 1;
-
-        // Character region is from x (left edge) to x + char_advance (right
-        // edge)
-        float char_left = x;
-        float char_right = x + char_advance;
-
-        // If click is within this character's bounds, return position i
-        if (click_x >= char_left && click_x < char_right) {
-          rope_iter_destroy(&iter);
-          return i;
-        }
-      }
-
-      // Advance X position by the actual character advance
-      x += char_advance;
-    }
-
-    i++;
-  }
-
-  rope_iter_destroy(&iter);
-
-  // If we've seen the end of the buffer, clicking below goes to its end.
-  if (buf_len == 0 || last_visible_pos >= buf_len - 1 || i >= buf_len) {
-    // We've seen the end of the buffer, so clicking below should go to the end
-    return buf_len;
-  }
-
-  // Otherwise, clamp best position to buffer length
-  if (best_pos > buf_len) {
-    best_pos = buf_len;
-  }
-
-  return best_pos;
+  size_t row = row_at_y(&rows, y), last = rows_last(&rows);
+  if (row > last) // Below the text
+    return buffer_end(buffer);
+  size_t first = rows_first(&rows);
+  return row_position_at(&rows, row > first ? row : first, x, false);
 }
 
 // TODO It shoul handle control characters like  being 2 columns visually.

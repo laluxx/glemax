@@ -8,10 +8,20 @@ local static archive.
 
 ## Rendering boundary
 
-`main.c` owns the event loop but not frame-rate policy. `render_scheduler.c`
-contains the presentation cadence. The default is uncapped because Obsidian is
-configured for immediate present; `GLEMAX_MAX_FPS=N` is an explicit opt-in cap.
-This prevents a scheduler policy from masquerading as renderer throughput.
+`event_loop.c` is the only event loop: `main.c` runs it for the editor and
+`minibuf.c` for every recursive edit. It draws when something changed and sleeps
+otherwise. Window events (counted by the engine, `obs_event_count`) and timers that
+ran are noticed there; code that draws something depending on the time, such as a
+blinking cursor, an animated shader or a message that expires, says with
+`redraw_at` when that changes next. **Drawing something new that moves therefore
+needs a call of `redraw_at` or `redraw_soon`.** The Lisp timer handler tells when it
+is due next, so it is not polled either. Other threads call `event_loop_wake`.
+
+A change is shown at once; further ones wait for the display's next frame, so a held
+key never queues more frames than can be seen. The `%F` of the mode line is how many
+frames could be drawn in a second. To measure throughput, frames follow each other
+without a pause with `GLEMAX_CONTINUOUS_REDRAW=1` or `GLEMAX_BENCH_SECONDS`;
+`GLEMAX_MAX_FPS=N` draws all the time at that rate.
 
 Redisplay now has a first prepared-data boundary:
 
@@ -115,3 +125,15 @@ they cannot grow. EOB cursor rendering falls back to the default font if a face
 font cannot be resolved, and rendering normalizes invalid/non-positive
 `tab-width` before computing tab geometry. Structural tests protect these
 contracts.
+
+## Fontifying, folding and overlays
+
+`fontify.c` is `jit-lock`: before a window is laid out, the registered functions see the
+lines that are about to be shown and have not been seen since they changed. They run
+inside redisplay, so what they do for one changed line is paid with every key.
+
+`overlay.c` keeps overlays in the order of their starts. `rows.c` answers what is hidden
+(`invisible`, from text or overlays) and where rows are; drawing, scrolling and motion all
+ask it. **A search for the next change of a property must have a limit**
+(`char_property_next_change`, `next_hidden`): without one it goes through the rest of the
+file when nothing is there, for each run of each line.

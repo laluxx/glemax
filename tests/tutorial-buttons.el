@@ -1,0 +1,23 @@
+;; Each button of the tutorial shows its page, and text that is read-only can
+;; be removed with `inhibit-read-only', as saving the tutorial does.
+(defun check (what ok) (unless ok (error "tutorial: %s" what)))
+(defun page () (with-current-buffer "*Help*" (buffer-string)))
+(global-set-key (kbd "C-v") 'forward-char)
+(help-with-tutorial nil t)
+(goto-char (point-min))
+(forward-button 1)
+(check "no button at point" (equal (button-label (button-at (point))) "More"))
+(check "its keymap does not count" (eq (key-binding (kbd "RET")) 'push-button))
+(keychord-process-key "RET")
+(check "no list of keys" (string-match-p "scroll-up-command +<next>" (page)))
+(set-buffer "*Help*")
+(goto-char (point-min))
+(forward-button 2)
+(push-button (point))
+(check "nothing about the key"
+       (string-match-p "default Emacs binding for the key C-v" (page)))
+(set-buffer "TUTORIAL")
+(let ((inhibit-read-only t)) (tutorial--remove-remarks))
+(goto-char (point-min))
+(check "the notice is still there" (not (search-forward "NOTICE: The main" nil t)))
+(princ "ok: buttons of the tutorial\n")

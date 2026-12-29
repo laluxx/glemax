@@ -1,0 +1,54 @@
+;;; text-mode.mon --- Modes for text, configuration and scripts -*- mode: monad -*-
+
+;; Those without a grammar have no colors, but comments, indentation and
+;; motion work as in the modes of Emacs with these names.
+
+(define text-mode-map (make-sparse-keymap))
+(define text-mode-hook '() "Hook run when entering Text mode.")
+
+(define-derived-mode text-mode fundamental-mode "Text"
+  "Major mode for editing text written for humans to read."
+  (use-local-map text-mode-map)
+  (setq require-final-newline mode-require-final-newline)
+  (setq comment-start ""))
+
+(define conf-mode-map (make-sparse-keymap))
+(define conf-mode-hook '() "Hook run when entering Conf mode.")
+
+(define-derived-mode conf-mode fundamental-mode "Conf[Space]"
+  "Major mode for configuration files whose comments start with `#'."
+  (use-local-map conf-mode-map)
+  (setq require-final-newline mode-require-final-newline)
+  (setq comment-start "# ")
+  (setq comment-end ""))
+
+(define sh-mode-map (make-sparse-keymap))
+(define sh-mode-hook '() "Hook run when entering Shell-script mode.")
+
+(define-derived-mode sh-mode prog-mode "Shell-script"
+  "Major mode for editing shell scripts."
+  (use-local-map sh-mode-map)
+  (setq comment-start "# ")
+  (setq comment-end ""))
+
+(define makefile-mode-map (make-sparse-keymap))
+(define makefile-mode-hook '() "Hook run when entering Makefile mode.")
+
+(define-derived-mode makefile-mode prog-mode "Makefile"
+  "Major mode for editing standard Makefiles.  TAB inserts a tab."
+  (use-local-map makefile-mode-map)
+  (setq comment-start "# ")
+  (setq comment-end "")
+  (setq indent-tabs-mode t))
+(define-key makefile-mode-map "TAB" self-insert-command)
+
+(define emacs-lisp-mode-map (make-sparse-keymap))
+(define emacs-lisp-mode-hook '() "Hook run when entering Emacs-Lisp mode.")
+
+(define-derived-mode emacs-lisp-mode prog-mode "ELisp"
+  "Major mode for editing Lisp code to run in Emacs."
+  (use-local-map emacs-lisp-mode-map)
+  (setq tab-width 8)
+  (setq comment-start ";")
+  (setq comment-end "")
+  (funcall 'monad-mode-setup-treesitter))

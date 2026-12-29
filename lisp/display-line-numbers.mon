@@ -1,0 +1,18 @@
+;;; display-line-numbers.mon --- interface for `display-line-numbers'
+
+(define-minor-mode display-line-numbers-mode
+  "Toggle display of line numbers in the buffer.
+To change the type of the numbers, customize `display-line-numbers-type',
+which can be t or `relative'."
+  :lighter nil
+  (setq display-line-numbers
+        (if display-line-numbers-mode display-line-numbers-type nil)))
+
+(defun display-line-numbers--turn-on ()
+  "Turn on `display-line-numbers-mode' except where it is of no use."
+  (unless (string-match "^ " (buffer-name)) (display-line-numbers-mode 1)))
+
+(define-globalized-minor-mode global-display-line-numbers-mode
+  display-line-numbers-mode display-line-numbers--turn-on)
+
+(global-set-key "C-x x l" 'display-line-numbers-mode)

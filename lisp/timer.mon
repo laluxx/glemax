@@ -34,11 +34,12 @@ REPEAT? determines if the timer should repeat."
   (set! timer-next-id (+ timer-next-id 1))
   (let ([timer (list function
                      interval
-                     (+ (timer-current-time) (+ 0.0 interval))
+                     (if idle? 0.0 (+ (timer-current-time) (+ 0.0 interval)))
                      repeat?
                      idle?
                      timer-next-id)])
     (hash-set! timer-deadlines timer-next-id (caddr timer))
+    (timers-scheduled nil 0.0)
     timer))
 
 (define (timer-id timer)
@@ -141,10 +142,13 @@ If REPEAT is non-nil, repeat each time Glemax is idle for SECS seconds."
       timer-list
       (let ([timer (car timers)])
         (if (and (timer-active? timer)
-                 (>= now (timer-next-run timer))
-                 (or (not (timer-idle? timer))
-                     (>= now (+ (timer-last-activity-time)
-                                (timer-interval timer)))))
+                 (if (timer-idle? timer)
+                     ;; Once each time the user pauses, as in Emacs: the
+                     ;; deadline holds the activity it last ran after.
+                     (and (> (timer-last-activity-time) (timer-next-run timer))
+                          (>= now (+ (timer-last-activity-time)
+                                     (timer-interval timer))))
+                     (>= now (timer-next-run timer))))
             (begin
               ;; Change scheduling state before invoking user code.  A
               ;; callback may enter the event loop again; it must not see
@@ -152,18 +156,38 @@ If REPEAT is non-nil, repeat each time Glemax is idle for SECS seconds."
               ;; already be absent from the live list.
               (if (timer-repeat? timer)
                   (timer-set-next-run! timer
-                                       (+ now (timer-interval timer)))
+                                       (if (timer-idle? timer)
+                                           (timer-last-activity-time)
+                                           (+ now (timer-interval timer))))
                   (timer-remove timer))
+              (timers-scheduled t nil)
               (let ([callback (timer-function timer)])
                 (funcall callback))
               (timer-event-loop (cdr timers) now))
             (timer-event-loop (cdr timers) now)))))
 
+(define timer--never 1.0e300)
+
+(define (timer--next-due [timers : List] [soonest : Float] -> Float)
+  "Return when the first of TIMERS is due, or SOONEST if that is earlier."
+  (if (nil? timers)
+      soonest
+      (let* ([timer (car timers)]
+             [due (if (timer-idle? timer)
+                      (if (> (timer-last-activity-time) (timer-next-run timer))
+                          (+ (timer-last-activity-time) (timer-interval timer))
+                          timer--never)
+                      (timer-next-run timer))])
+        (timer--next-due (cdr timers) (if (< due soonest) (+ 0.0 due) soonest)))))
+
 (define (timer-event-handler)
-  "Process pending timers. Called periodically by the C event loop.
-Timers use fractional seconds, so callers should invoke this once per editor
-tick when subsecond timers are needed."
-  (timer-event-loop timer-list (timer-current-time)))
+  "Run the timers that are due, and tell the event loop when the next one is.
+The loop also calls this after each event, as that is what idle timers count
+from."
+  (timer-event-loop timer-list (timer-current-time))
+  (let ([next (timer--next-due timer-list timer--never)])
+    (when (< next timer--never)
+      (timers-scheduled nil (- next (timer-current-time))))))
 
 (define (list-timers)
   "Return a list of all active timers."
@@ -184,3 +208,53 @@ Stops the timer if FUNCTION returns f."
   "Run FUNCTION after SECS+DELAY seconds, then repeat every REPEAT seconds.
 Useful for scheduling a timer that starts later."
   (run-at-time (+ secs delay) repeat function))
+
+;;; Lengths of time
+
+(defvar seconds-to-string-readable
+  '(("Y" "year" "years" 31556952.0) ("M" "month" "months" 2629746.0)
+    ("w" "week" "weeks" 604800.0) ("d" "day" "days" 86400.0)
+    ("h" "hour" "hours" 3600.0) ("m" "minute" "minutes" 60.0)
+    ("s" "second" "seconds" 1.0))
+  "The units that `seconds-to-string' uses to write readable times.")
+
+(defun seconds--count (count unit abbrev)
+  "Return the number COUNT of UNIT, such as \"3 days\" or \"3d\" with ABBREV."
+  (let ((digits (format "%.0f" count)))
+    (cond (abbrev (concat digits (car unit)))
+          ((member digits '("0" "1")) (concat digits " " (cadr unit)))
+          (t (concat digits " " (nth 2 unit))))))
+
+(define (seconds--plain [delay : Float])
+  (let ((units '((1.0 "ms" 0.001) (100.0 "s" 1.0) (6000.0 "m" 60.0)
+                 (108000.0 "h" 3600.0) (34560000.0 "d" 86400.0)
+                 (nil "y" 31557600.0))))
+    (while (and (car (car units)) (<= (car (car units)) delay))
+      (setq units (cdr units)))
+    (concat (format "%.2f" (/ delay (nth 2 (car units)))) (cadr (car units)))))
+
+(define (seconds--readable [delay : Float] two abbrev)
+  "Return DELAY in the largest unit that fits, and when TWO in the next one."
+  (let ((units seconds-to-string-readable))
+    (while (and (cdr units) (< delay (nth 3 (car units))))
+      (setq units (cdr units)))
+    (let* ((unit (car units)) (size (nth 3 unit))
+           (smaller (and two (cdr units) (cadr units)))
+           (whole (floor (/ delay size)))
+           (rest (if smaller (round (/ (- delay (* whole size)) (nth 3 smaller)))
+                   0)))
+      (cond ((> rest 0) (concat (seconds--count whole unit abbrev) " "
+                                (seconds--count rest smaller abbrev)))
+            (smaller (seconds--count whole unit abbrev))
+            (t (seconds--count (round (/ delay size)) unit abbrev))))))
+
+(defun seconds-to-string (interval &optional readable abbrev)
+  "Convert the time INTERVAL in seconds to a string.
+With READABLE, write it in words; when that is `expanded', use two units if
+appropriate.  With ABBREV, abbreviate the units."
+  (let ((delay (abs (float interval))))
+    (concat (if (< (float interval) 0.0) "-" "")
+            (cond ((and readable (< delay 0.5)) (if abbrev "0s" "0 seconds"))
+                  (readable (seconds--readable delay (eq readable 'expanded) abbrev))
+                  ((= delay 0.0) "0s")
+                  (t (seconds--plain delay))))))

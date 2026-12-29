@@ -1,0 +1,245 @@
+;;; ewm.mon --- Window management with a few keys
+
+;; A port of ewm.el, with the workspaces that it takes from eyebrowse.
+;;
+;;             1 2 3 4 5 6 7 8 9 (workspaces)
+;;                        ^ UP
+;;                  (split/previous)
+;;              (quit) q  k  TAB (last workspace)
+;;                      \ ^ /
+;;   < LEFT (s/res) h  <- M -> l  (split/resize) > RIGHT
+;;                        v \
+;;                        j  SPC (monocle)
+;;                  (split/next)
+;;                        v DOWN
+;;
+;; What a key does depends on the number of windows.  M-J and M-K swap windows.
+;; To turn it on: (global-ewm-mode 1)
+
+(defun ewm-show-scratch ()
+  "Show the *scratch* buffer in the selected window."
+  (interactive)
+  (switch-to-buffer "*scratch*"))
+
+(defun ewm-visit-init-file ()
+  "Visit the init file."
+  (find-file (or (symbol-value (quote user-init-file))
+                 (user-error "There is no init file"))))
+
+(defcustom ewm-rotate-stack-prev-fn 'ewm-show-scratch
+  "Command to call when swapping backward with a single window.")
+(defcustom ewm-rotate-stack-next-fn 'dired-jump
+  "Command to call when swapping forward with a single window.
+In Emacs this is `term'; there is no terminal here yet.")
+(defcustom ewm-split-from-special-fn 'ewm-visit-init-file
+  "Function to call after splitting from a buffer whose name starts with *.")
+(defcustom ewm-resize-step 5
+  "Number of lines or columns by which \\[ewm-left] and \\[ewm-right] resize.")
+
+(defun ewm--single-p () (null (cdr (window-list))))
+
+(defun ewm--open-header ()
+  "Visit the header of the current buffer if that is a C source file."
+  (let ((file (buffer-file-name)))
+    (when (and (stringp file) (string-match "\\.c\\'" file))
+      (let ((header (concat (substring file 0 (- (length file) 1)) "h")))
+        (when (file-exists-p header) (find-file header))))))
+
+(defun ewm--fill-new-window ()
+  "Show something that goes with the buffer the selected window was split from."
+  (if (string-prefix-p "*" (buffer-name (current-buffer)))
+      (funcall ewm-split-from-special-fn)
+    (ewm--open-header)))
+
+;;; Monocle
+
+(defvar ewm--monocle nil
+  "The layout before monocle mode and the buffers it showed, or nil.")
+
+(defun ewm-monocle ()
+  "Toggle between all windows and only the selected one (monocle mode).
+While a single window is shown, \\[ewm-down] and \\[ewm-up] go through the
+buffers of the others."
+  (interactive)
+  (cond ((not (ewm--single-p))
+         (setq ewm--monocle (cons (current-window-configuration)
+                                  (mapcar 'window-buffer (window-list))))
+         (delete-other-windows))
+        (ewm--monocle
+         (let ((layout (car ewm--monocle)))
+           (setq ewm--monocle nil)
+           (set-window-configuration layout)))))
+
+(defun ewm--after (buffer buffers)
+  "Return the one of BUFFERS that follows BUFFER, the first after the last."
+  (let ((rest (memq buffer buffers)))
+    (or (and rest (cadr rest)) (car buffers))))
+
+(defun ewm--monocle-show (buffers)
+  "Show the buffer that is after the current one in BUFFERS."
+  (let ((live (filter 'buffer-live-p buffers)))
+    (when live (switch-to-buffer (ewm--after (current-buffer) live)))))
+
+;;; Moving, splitting and resizing
+
+(defun ewm-down ()
+  "Go to the next window; split a single one.
+In monocle mode show the next buffer."
+  (interactive)
+  (cond ((not (ewm--single-p)) (other-window 1))
+        (ewm--monocle (ewm--monocle-show (cdr ewm--monocle)))
+        (t (split-window-below)
+           (ewm--fill-new-window)
+           (other-window 1))))
+
+(defun ewm-up ()
+  "Go to the previous window; split a single one.
+In monocle mode show the previous buffer."
+  (interactive)
+  (cond ((not (ewm--single-p)) (other-window -1))
+        (ewm--monocle (ewm--monocle-show (reverse (cdr ewm--monocle))))
+        (t (split-window-below)
+           (ewm--fill-new-window))))
+
+(defun ewm--last-p (position)
+  "Whether no window is further along than the selected one, by POSITION."
+  (let ((mine (funcall position (selected-window))) (last t))
+    (dolist (window (window-list))
+      (when (> (funcall position window) mine) (setq last nil)))
+    last))
+
+(defun ewm--resize (toward-start)
+  "Move the edge between the windows, toward the left or top if TOWARD-START."
+  (let* ((stacked (= (window-pixel-left (selected-window))
+                     (window-pixel-left (next-window))))
+         (last (ewm--last-p (if stacked 'window-pixel-top 'window-pixel-left)))
+         (grow (if last toward-start (not toward-start))))
+    (enlarge-window (if grow ewm-resize-step (- ewm-resize-step))
+                    (not stacked))))
+
+(defun ewm-left ()
+  "Split a single window; otherwise move the edge of this one left or up."
+  (interactive)
+  (if (ewm--single-p)
+      (progn (split-window-right) (ewm--fill-new-window))
+    (ewm--resize t)))
+
+(defun ewm-right ()
+  "Split a single window and go right; otherwise move its edge right or down."
+  (interactive)
+  (if (ewm--single-p)
+      (progn (split-window-right) (other-window 1) (ewm--fill-new-window))
+    (ewm--resize nil)))
+
+(defun ewm-delete-window ()
+  "Delete the selected window, or kill its buffer if it is the only one."
+  (interactive)
+  (if (ewm--single-p) (kill-buffer (current-buffer)) (delete-window)))
+
+;;; Swapping
+
+(defun ewm--swap (other command)
+  "Exchange what the selected window and OTHER show, and go there.
+Split a single window and call COMMAND in the new one."
+  (if (ewm--single-p)
+      (progn (split-window-below) (other-window 1) (call-interactively command))
+    (let* ((this (selected-window))
+           (buffer (window-buffer this)) (other-buffer (window-buffer other))
+           (point (window-point this)) (other-point (window-point other))
+           (start (window-start this)) (other-start (window-start other)))
+      (set-window-buffer this other-buffer)
+      (set-window-buffer other buffer)
+      (set-window-start this other-start)
+      (set-window-start other start)
+      (set-window-point this other-point)
+      (set-window-point other point)
+      (select-window other))))
+
+(defun ewm-swap-with-next-window ()
+  "Swap the selected window with the next one."
+  (interactive)
+  (ewm--swap (next-window) ewm-rotate-stack-next-fn))
+
+(defun ewm-swap-with-prev-window ()
+  "Swap the selected window with the previous one."
+  (interactive)
+  (ewm--swap (previous-window) ewm-rotate-stack-prev-fn))
+
+;;; Workspaces
+
+(defvar ewm--workspaces nil "An alist of workspaces and (LAYOUT . MONOCLE).")
+(defvar ewm--workspace 1 "The current workspace.")
+(defvar ewm--last-workspace nil "The workspace before the current one.")
+
+(defun ewm--keep-workspace ()
+  (setq ewm--workspaces
+        (cons (cons ewm--workspace
+                    (cons (current-window-configuration) ewm--monocle))
+              (filter (lambda (entry) (not (= (car entry) ewm--workspace)))
+                      ewm--workspaces))))
+
+(defun ewm--describe-workspaces ()
+  "Return the numbers of the workspaces in use, the current one in brackets."
+  (let ((text "") (number 1))
+    (while (<= number 9)
+      (when (assoc number ewm--workspaces)
+        (setq text (concat text (if (= number ewm--workspace)
+                                    (format " [%d]" number)
+                                  (format " %d" number)))))
+      (setq number (+ number 1)))
+    text))
+
+(defun ewm-switch-to-workspace (number)
+  "Show the windows of workspace NUMBER; a new one starts with those shown now."
+  (interactive "p")
+  (unless (= number ewm--workspace)
+    (ewm--keep-workspace)
+    (setq ewm--last-workspace ewm--workspace)
+    (setq ewm--workspace number)
+    (let ((kept (assoc number ewm--workspaces)))
+      (if kept
+          (progn (setq ewm--monocle (cdr (cdr kept)))
+                 (set-window-configuration (cadr kept)))
+        (ewm--keep-workspace))))
+  (message "Workspace%s" (ewm--describe-workspaces)))
+
+(defun ewm-last-workspace ()
+  "Go back to the previous workspace."
+  (interactive)
+  (if ewm--last-workspace (ewm-switch-to-workspace ewm--last-workspace)
+    (message "No other workspace")))
+
+(defun ewm-workspace-1 () "Go to workspace 1." (interactive) (ewm-switch-to-workspace 1))
+(defun ewm-workspace-2 () "Go to workspace 2." (interactive) (ewm-switch-to-workspace 2))
+(defun ewm-workspace-3 () "Go to workspace 3." (interactive) (ewm-switch-to-workspace 3))
+(defun ewm-workspace-4 () "Go to workspace 4." (interactive) (ewm-switch-to-workspace 4))
+(defun ewm-workspace-5 () "Go to workspace 5." (interactive) (ewm-switch-to-workspace 5))
+(defun ewm-workspace-6 () "Go to workspace 6." (interactive) (ewm-switch-to-workspace 6))
+(defun ewm-workspace-7 () "Go to workspace 7." (interactive) (ewm-switch-to-workspace 7))
+(defun ewm-workspace-8 () "Go to workspace 8." (interactive) (ewm-switch-to-workspace 8))
+(defun ewm-workspace-9 () "Go to workspace 9." (interactive) (ewm-switch-to-workspace 9))
+
+;;; The mode
+
+(defvar ewm-mode-map (make-sparse-keymap) "Keymap for `global-ewm-mode'.")
+(dolist (binding '(("M-j" . ewm-down) ("M-k" . ewm-up)
+                   ("M-h" . ewm-left) ("M-l" . ewm-right)
+                   ("M-J" . ewm-swap-with-next-window)
+                   ("M-K" . ewm-swap-with-prev-window)
+                   ("M-q" . ewm-delete-window) ("M-SPC" . ewm-monocle)
+                   ("M-TAB" . ewm-last-workspace)
+                   ("M-1" . ewm-workspace-1) ("M-2" . ewm-workspace-2)
+                   ("M-3" . ewm-workspace-3) ("M-4" . ewm-workspace-4)
+                   ("M-5" . ewm-workspace-5) ("M-6" . ewm-workspace-6)
+                   ("M-7" . ewm-workspace-7) ("M-8" . ewm-workspace-8)
+                   ("M-9" . ewm-workspace-9)))
+  (define-key ewm-mode-map (car binding) (cdr binding)))
+
+(define-minor-mode global-ewm-mode
+  "Manage windows and workspaces with keys like those of a tiling window manager.
+\\{ewm-mode-map}"
+  :global t
+  :lighter " EWM"
+  :keymap ewm-mode-map)
+
+(provide 'ewm)

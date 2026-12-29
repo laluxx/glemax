@@ -23,6 +23,10 @@ typedef struct {
 
 typedef enum { REGEXP_FAIL, REGEXP_FOUND, REGEXP_TOO_COMPLEX } RegexpResult;
 
+/* Use TABLE, the designator of the syntax of each ASCII character, for what
+ * is compiled and matched from now on. */
+void regexp_set_syntax(const char table[128]);
+
 /* PATTERN compiled, or NULL and why in *ERROR.  A LITERAL one has no special
  * characters.  Recently used ones are kept, so nobody frees the result. */
 const Regexp *regexp_compile(const char *pattern, size_t length, bool fold,

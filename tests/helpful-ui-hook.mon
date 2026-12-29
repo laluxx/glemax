@@ -8,7 +8,7 @@
        [output (open-output-file "build/test/helpful-ui-pass")])
   (unless (and (string-contains report "(define (which-key--update)")
                (string-contains report
-                                "(which-key-show-prefix (car prefix-state))"))
+                                "(which-key--update-popup)"))
     (error "Help report omitted the current Monad source form"))
   (unless (equal? (get-text-property (point) 'face)
                   (face-id-from-name "helpful-heading"))

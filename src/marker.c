@@ -48,6 +48,20 @@ static bool marker_live_object_p(Lisp obj) {
   return foreign_lifetime_is_live(marker, generation);
 }
 
+Marker *marker_of(Lisp object) {
+  return marker_live_object_p(object) ? lisp_foreign_object_ref(object, 0)
+                                      : NULL;
+}
+
+int64_t integer_or_marker(const char *who, int argument, Lisp value) {
+  if (lisp_is_int(value))
+    return lisp_c_int(value);
+  Marker *marker = marker_of(value);
+  if (!marker)
+    lisp_wrong_type_arg(who, argument, value);
+  return (int64_t)marker->position;
+}
+
 static Lisp marker_p(Lisp obj) {
   return lisp_from_bool(LISP_IS_A_P(obj, marker_type));
 }
@@ -182,6 +196,16 @@ void marker_adjust_insert(Buffer *buffer, size_t pos, size_t count) {
   for (Marker *m = buffer->markers; m; m = m->next) {
     if (m->position > pos || (m->position == pos && m->insertion_type))
       m->position += count;
+  }
+}
+
+void marker_adjust_replace(Buffer *buffer, size_t start, size_t end,
+                           size_t count) {
+  for (Marker *m = buffer->markers; m; m = m->next) {
+    if (m->position >= end)
+      m->position = m->position - (end - start) + count;
+    else if (m->position > start)
+      m->position = start;
   }
 }
 

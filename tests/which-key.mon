@@ -1,7 +1,7 @@
 (primitive-load "init.mon")
 (unless (commandp which-key-mode)
   (error "which-key-mode is not an interactive command"))
-(unless (and which-key--enabled which-key--timer)
+(unless (and which-key-mode--enabled which-key--timer)
   (error "init.mon did not enable which-key or install its idle timer"))
 (when which-key-show-doc-key
   (error "which-key documentation key display should default off"))
@@ -24,40 +24,37 @@
 (keymap-global-set "C-c w b" which-key-test-b)
 (which-key-mode -1)
 (define which-key-test-source-window (selected-window))
-(which-key-show-prefix "C-c w")
+(which-key--create-buffer-and-show "C-c w")
 (define which-key-test-popup (get-buffer " *which-key*"))
 (unless which-key-test-popup (error "which-key did not create its popup buffer"))
-(unless (eq? (window-buffer (next-window which-key-test-source-window))
-             which-key-test-popup)
-  (error "which-key popup was not placed in the window below its source"))
+(unless (eq? (window-buffer (which-key--popup-window)) which-key-test-popup)
+  (error "which-key popup is not in a window"))
+(unless (eq? (selected-window) which-key-test-source-window)
+  (error "which-key popup took the selection"))
+(which-key--hide-popup)
+(unless (= (length (window-list)) 1)
+  (error "hiding the which-key popup left its window"))
+(which-key--create-buffer-and-show "C-c w")
 (define which-key-test-saved-buffer (current-buffer))
 (set-buffer which-key-test-popup)
 (define which-key-test-text (buffer-substring 0 (buffer-size)))
 (define which-key-test-a-pos (string-index which-key-test-text (Char 97)))
+(unless (equal? which-key-test-text "a : which-key-test-a b : which-key-test-b")
+  (error "which-key did not lay out keys and command names in columns"))
 (define which-key-test-a-start
-  (string-position which-key-test-text "which-key test a"))
+  (string-position which-key-test-text "which-key-test-a"))
 (define which-key-test-a-end
-  (+ which-key-test-a-start (string-length "which-key test a")))
+  (+ which-key-test-a-start (string-length "which-key-test-a")))
 (define which-key-test-b-start
-  (string-position which-key-test-text "b : which-key test b"))
+  (string-position which-key-test-text "b : which-key-test-b"))
 (define which-key-test-command-start
-  (string-position which-key-test-text "which-key test a"))
+  (string-position which-key-test-text "which-key-test-a"))
 (unless (>= which-key-test-command-start 0)
   (error "which-key test could not locate the command description"))
 (unless (eq? (get-text-property which-key-test-a-pos 'face)
              'which-key-key-face)
   (error "which-key did not apply the key face to a binding"))
 (set-buffer which-key-test-saved-buffer)
-(unless (and (string-contains which-key-test-text "a")
-             (string-contains which-key-test-text "which-key test a")
-             (string-contains which-key-test-text "b")
-             (string-contains which-key-test-text "which-key test b"))
-  (error "which-key popup omitted a binding or description"))
-(unless (and which-key-test-a-start which-key-test-b-start
-             (not (string-contains
-                   (substring which-key-test-text which-key-test-a-end
-                              which-key-test-b-start) "\n")))
-  (error "which-key did not render sibling bindings on one grid row"))
 (unless (not (buffer-local-value 'mode-line-format which-key-test-popup))
   (error "which-key popup still has a modeline"))
 (unless (buffer-local-value 'truncate-lines which-key-test-popup)
@@ -66,29 +63,28 @@
 (goto-char which-key-test-command-start)
 (unless (which-key-call-command-at-point)
   (error "which-key could not dispatch the command under point"))
+(when (which-key--popup-window)
+  (error "running a command from the which-key popup left it there"))
 (set-buffer which-key-test-saved-buffer)
 (unless (= which-key-test-a-count 1)
   (error "which-key popup action did not invoke its bound command exactly once"))
 (unless (eq? which-key-test-a-buffer which-key-test-saved-buffer)
   (error "which-key popup action did not restore the source buffer"))
 
-(define which-key-test-long-doc-command
-  (lambda () (interactive) (message "long-doc command ran")))
-(set-procedure-property! which-key-test-long-doc-command
-                         'interactive-spec "")
-(set-procedure-property! which-key-test-long-doc-command
-                         'documentation
-                         "Short popup summary.\n\nFull reference details belong in Help.")
-(keymap-global-set "C-c w l" which-key-test-long-doc-command)
-(which-key-show-prefix "C-c w")
+(setq which-key-show-docstrings t)
+(setq which-key-max-description-length nil)
+(set-procedure-property! which-key-test-b 'documentation
+                         "Short summary.\n\nFull details belong in Help.")
+(which-key--create-buffer-and-show "C-c w")
 (set-buffer which-key-test-popup)
-(define which-key-test-summary-text
-  (buffer-substring 0 (buffer-size)))
+(unless (string-contains (buffer-string) "b : which-key-test-b Short summary.")
+  (error "which-key omitted the first line of the documentation"))
+(when (string-contains (buffer-string) "Full details")
+  (error "which-key displayed the full documentation"))
 (set-buffer which-key-test-saved-buffer)
-(unless (string-contains which-key-test-summary-text "Short popup summary.")
-  (error "which-key omitted the first-line command summary"))
-(when (string-contains which-key-test-summary-text "Full reference details")
-  (error "which-key displayed the full command documentation in its popup"))
+(which-key--hide-popup)
+(setq which-key-show-docstrings nil)
+(setq which-key-max-description-length 27)
 
 (define which-key-doc-command-count 0)
 (define which-key-doc-command
@@ -106,7 +102,7 @@
 (keychord-process-key "d")
 (unless (= which-key-doc-command-count 1)
   (error "which-key documentation dispatch did not invoke the command"))
-(when which-key--enabled
+(when which-key-mode--enabled
   (error "which-key documentation unexpectedly enabled the popup mode"))
 (set-buffer (get-buffer "*Messages*"))
 (goto-char (buffer-size))

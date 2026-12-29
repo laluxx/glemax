@@ -1,0 +1,220 @@
+;;; abbrev.mon --- expansion of abbreviations and completion of words  -*- mode: monad -*-
+
+(define global-abbrev-table nil "Alist of the abbrevs for every mode.")
+(define abbrev-mode-tables nil "Alist from a major mode to an alist of its abbrevs.")
+(define last-abbrev-text nil "The last abbrev expanded, as it was typed.")
+(define last-abbrev-location 0 "Where the last abbrev expanded starts.")
+
+(defun abbrev--without (name table)
+  (filter (lambda (entry) (not (equal (car entry) name))) table))
+
+(defun define-global-abbrev (abbrev expansion)
+  "Define ABBREV as a global abbreviation for EXPANSION."
+  (interactive "sDefine global abbrev: \nsExpansion for %s: ")
+  (setq global-abbrev-table
+        (cons (cons (downcase abbrev) expansion)
+              (abbrev--without (downcase abbrev) global-abbrev-table))))
+
+(defun define-mode-abbrev (abbrev expansion)
+  "Define ABBREV as a mode-specific abbreviation for EXPANSION."
+  (interactive "sDefine mode abbrev: \nsExpansion for %s: ")
+  (let ((table (cdr (assoc major-mode abbrev-mode-tables))))
+    (setq abbrev-mode-tables
+          (cons (cons major-mode
+                      (cons (cons (downcase abbrev) expansion)
+                            (abbrev--without (downcase abbrev) table)))
+                (filter (lambda (entry) (not (eq (car entry) major-mode)))
+                        abbrev-mode-tables)))))
+
+(defun abbrev-expansion (abbrev)
+  "Return the string that ABBREV expands into in the current buffer."
+  (let ((name (downcase abbrev)))
+    (cdr (or (assoc name (cdr (assoc major-mode abbrev-mode-tables)))
+             (assoc name global-abbrev-table)))))
+
+(defun abbrev--word-start ()
+  (save-excursion (backward-word 1) (point)))
+
+(defun expand-abbrev ()
+  "Expand the abbrev before point, if there is an abbrev there.
+Returns the abbrev, if expansion took place."
+  (interactive)
+  (let ((end (point)))
+    (if (or (bobp) (not (eq (char-syntax (preceding-char)) ?w))) nil
+      (let* ((start (abbrev--word-start))
+             (word (buffer-substring start end))
+             (expansion (abbrev-expansion word)))
+        (if (null expansion) nil
+          (setq last-abbrev-text word)
+          (setq last-abbrev-location start)
+          (delete-region start end)
+          (goto-char start)
+          (insert (cond ((equal word (downcase word)) expansion)
+                        ((and (> (length word) 1) (equal word (upcase word)))
+                         (upcase expansion))
+                        (t (concat (upcase (substring expansion 0 1))
+                                   (substring expansion 1)))))
+          word)))))
+
+(defun unexpand-abbrev ()
+  "Undo the expansion of the last abbrev that expanded."
+  (interactive)
+  (when last-abbrev-text
+    (let ((expansion (abbrev-expansion last-abbrev-text))
+          (at last-abbrev-location))
+      (delete-region at (+ at (length expansion)))
+      (save-excursion (goto-char at) (insert last-abbrev-text))
+      (setq last-abbrev-text nil))))
+
+(defun abbrev--add (arg kind define-function)
+  "Define an abbrev for the last ARG words before point, or the region."
+  (let* ((text (if (use-region-p)
+                   (buffer-substring (region-beginning) (region-end))
+                 (buffer-substring
+                  (save-excursion (backward-word (or arg 1)) (point)) (point))))
+         (name (read-string (format "%s abbrev that expands into \"%s\": "
+                                    kind text))))
+    (unless (equal name "") (funcall define-function name text))))
+
+(defun add-global-abbrev (arg)
+  "Define global (all modes) abbrev for last word(s) before point."
+  (interactive "p")
+  (abbrev--add arg "Global" 'define-global-abbrev))
+
+(defun add-mode-abbrev (arg)
+  "Define a mode-specific abbrev whose expansion is the last word before point."
+  (interactive "p")
+  (abbrev--add arg "Mode" 'define-mode-abbrev))
+
+(defun abbrev--inverse-add (kind define-function)
+  (let* ((end (point)) (start (abbrev--word-start))
+         (word (buffer-substring start end))
+         (expansion (read-string (format "%s expansion for abbrev \"%s\": "
+                                         kind word))))
+    (unless (equal expansion "")
+      (funcall define-function word expansion)
+      (expand-abbrev))))
+
+(defun inverse-add-global-abbrev (n)
+  "Define the word before point as a global (mode-independent) abbreviation."
+  (interactive "p")
+  (abbrev--inverse-add "Global" 'define-global-abbrev))
+
+(defun inverse-add-mode-abbrev (n)
+  "Define the word before point as a mode-specific abbreviation."
+  (interactive "p")
+  (abbrev--inverse-add "Mode" 'define-mode-abbrev))
+
+(defun abbrev-prefix-mark (&optional arg)
+  "Mark point as the beginning of an abbreviation."
+  (interactive "P")
+  (expand-abbrev)
+  (setq last-abbrev-location (point))
+  (insert "-"))
+
+(defun kill-all-abbrevs ()
+  "Undefine all defined abbrevs."
+  (interactive)
+  (setq global-abbrev-table nil)
+  (setq abbrev-mode-tables nil))
+
+(defun list-abbrevs ()
+  "Display a list of the defined abbrevs."
+  (interactive)
+  (let ((text "(global-abbrev-table)\n\n"))
+    (dolist (entry global-abbrev-table)
+      (setq text (concat text (format "%-15s \"%s\"\n" (car entry) (cdr entry)))))
+    (dolist (table abbrev-mode-tables)
+      (setq text (concat text (format "\n(%s-abbrev-table)\n\n" (car table))))
+      (dolist (entry (cdr table))
+        (setq text (concat text (format "%-15s \"%s\"\n" (car entry) (cdr entry))))))
+    (with-help-window--fill "*Abbrevs*" text)))
+
+(define abbrev-mode-map (make-sparse-keymap))
+(define abbrev-mode
+  (lambda (&rest args)
+    "Toggle Abbrev mode in the current buffer.
+In Abbrev mode, inserting an abbreviation causes it to expand and be
+replaced by its expansion."
+    (add-hook 'pre-command-hook 'abbrev--pre-command)
+    (minor-mode-toggle (minor-mode-symbol "abbrev-mode") (if (null args) 'toggle (car args)) nil)))
+(set-procedure-property! abbrev-mode 'interactive-spec "")
+(register-minor-mode (minor-mode-symbol "abbrev-mode")
+                     (make-minor-mode-info " Abbrev" abbrev-mode-map nil nil nil))
+
+(defun abbrev--pre-command ()
+  "Expand the abbrev before point if a character after a word is typed."
+  (when (and (buffer-local-value 'abbrev-mode (current-buffer))
+             (or global-abbrev-table abbrev-mode-tables)
+             (member (procedure-name this-command)
+                     '("self-insert-command" "newline")))
+    (let ((event (format "%s" this-command-event)))
+      (unless (string-match "^[A-Za-z0-9]$" event) (expand-abbrev)))))
+
+;;; Completion of the text before point
+
+(defun dabbrev--words (prefix)
+  "Return the words of all buffers that start with PREFIX, but not itself."
+  (let ((words nil) (here (current-buffer))
+        (regexp (concat "\\_<" (regexp-quote prefix) "\\(?:\\sw\\|\\s_\\)+")))
+    (dolist (buffer (cons here (filter (lambda (b) (not (eq b here)))
+                                       (buffer-list))))
+      (unless (string-prefix-p " " (buffer-name buffer))
+        (with-current-buffer buffer
+          (save-excursion
+            (goto-char (point-min))
+            (while (re-search-forward regexp nil t)
+              (let ((word (match-string 0)))
+                (unless (member word words) (setq words (cons word words)))))))))
+    (reverse words)))
+
+(defun completion--in-region (start end candidates)
+  "Complete the text from START to END to one of CANDIDATES."
+  (let* ((text (buffer-substring start end))
+         (matches (all-completions text candidates)))
+    (cond
+     ((null matches) (message "No match"))
+     ((and (null (cdr matches)) (equal (car matches) text))
+      (message "Sole completion"))
+     (t (let* ((common (try-completion text candidates))
+               (choice (if (and (stringp common)
+                                (> (length common) (length text)))
+                           common
+                         (completing-read "Complete: " matches nil nil text))))
+          (delete-region start end)
+          (goto-char start)
+          (insert choice))))))
+
+(defun completion--symbol-start ()
+  (save-excursion
+    (while (and (not (bobp))
+                (memq (char-syntax (preceding-char)) '(?w ?_)))
+      (backward-char 1))
+    (point)))
+
+(defun dabbrev-completion (&optional arg)
+  "Completion on current word, from the words of the buffers."
+  (interactive "P")
+  (let ((start (completion--symbol-start)) (end (point)))
+    (if (= start end) (user-error "No possible abbreviation preceding point")
+      (completion--in-region start end
+                             (dabbrev--words (buffer-substring start end))))))
+
+(defun completion-at-point ()
+  "Perform completion on the text around point.
+In Lisp the candidates are the functions and the variables, in other
+modes the words of the buffers."
+  (interactive)
+  (let ((start (completion--symbol-start)) (end (point)))
+    (cond
+     ((= start end) (message "Nothing to complete"))
+     ((memq major-mode '(monad-mode emacs-lisp-mode lisp-interaction-mode))
+      (completion--in-region
+       start end
+       (append (mapcar (lambda (c) (format "%s" c))
+                       (%find-function-completion-candidates))
+               (mapcar (lambda (c) (format "%s" c))
+                       (%find-variable-completion-candidates)))))
+     (t (completion--in-region
+         start end (dabbrev--words (buffer-substring start end)))))))
+(define complete-symbol completion-at-point)

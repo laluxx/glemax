@@ -2,6 +2,8 @@
 #include "buffer.h"
 #include "lisp_internal.h"
 #include "marker.h"
+#include "minibuf.h"
+#include "narrow.h"
 #include "monad_image.h"
 #include "search.h"
 
@@ -102,7 +104,13 @@ static bool condition_is(const char *symbol, const char *clause) {
   return false;
 }
 
+/* The symbol of a `throw' on its way to its `catch'; not an error that a
+ * handler may take. */
+static const char throwing[] = " throw";
+
 static bool clause_matches(Lisp clause, const char *symbol) {
+  if (strcmp(symbol, throwing) == 0)
+    return false;
   if (lisp_is_symbol(clause))
     return condition_is(symbol, lisp_symbol_name(clause));
   if (!lisp_is_cons(clause))
@@ -185,21 +193,108 @@ static Condition take_condition(void) {
   return condition;
 }
 
+bool condition_last(Lisp *symbol, Lisp *data) {
+  if (!last_error.symbol)
+    return false;
+  *symbol = lisp_symbol(last_error.symbol);
+  *data = lisp_own(last_error.data);
+  return true;
+}
+
+bool condition_from_message(const char *message, Lisp *symbol, Lisp *data) {
+  char *text = plain_message(message);
+  bool found = false;
+  if (strcmp(text, "division by zero") == 0) { /* From compiled code */
+    *symbol = lisp_symbol("arith-error");
+    *data = lisp_own(LISP_NIL);
+    found = true;
+  }
+  for (size_t i = 0; !found && i < sizeof(standard_types) / sizeof(*standard_types); i++) {
+    const char *title = standard_types[i].message;
+    size_t length = strlen(title);
+    if (strncmp(standard_types[i].name, "void-", 5) != 0 ||
+        strncmp(text, title, length) != 0 || strncmp(text + length, ": ", 2))
+      continue;
+    Lisp name = lisp_symbol(text + length + 2);
+    *symbol = lisp_symbol(standard_types[i].name);
+    *data = lisp_cons(name, LISP_NIL);
+    lisp_drop(&name);
+    found = true;
+  }
+  free(text);
+  return found;
+}
+
 /* Signal CONDITION, which is released. */
-static void signal_condition(Condition *condition) {
+static void signal_condition_with(
+    void (*signal)(const char *, Lisp, char *), Condition *condition) {
   static char symbol[128];
   snprintf(symbol, sizeof(symbol), "%s", condition->symbol);
   Lisp data = lisp_own(condition->data);
   char *message = strdup(condition->message);
   condition_clear(condition);
-  lisp_throw_with_message(symbol, data, message);
+  signal(symbol, data, message);
+}
+
+/* The same for one that was signaled before. */
+static void signal_condition(Condition *condition) {
+  signal_condition_with(lisp_throw_again, condition);
+}
+
+void condition_signal_message(const char *message) {
+  Condition condition = {0};
+  if (last_error.symbol && last_error.message &&
+      strstr(message, last_error.message)) {
+    condition = last_error;
+    last_error = (Condition){0};
+  } else {
+    condition.message = plain_message(message);
+    if (strcmp(condition.message, "division by zero") == 0) {
+      free(condition.message);
+      condition.message = strdup("Arithmetic error");
+      condition.symbol = strdup("arith-error");
+      condition.data = lisp_own(LISP_NIL);
+    } else {
+      condition.symbol = strdup("error");
+      condition.data = message_data(condition.message);
+    }
+  }
+  signal_condition(&condition);
 }
 
 /// Control structures
 
+/* The same for PROCEDURE, of the host. */
+static bool run_procedure(Lisp procedure, int argc, RuntimeValue **argv,
+                          RuntimeValue **result, Condition *condition) {
+  Lisp arguments[2];
+  for (int i = 0; i < argc; i++)
+    arguments[i] = image_value_to_lisp(argv[i]);
+  Lisp volatile value = NULL;
+  char *volatile failure = NULL;
+  LISP_PROTECT(
+      frame, { value = lisp_call(procedure, (size_t)argc, arguments); },
+      { failure = condition_take_host_error(); });
+  for (int i = 0; i < argc; i++)
+    lisp_drop(&arguments[i]);
+  if (failure) {
+    free(failure);
+    *condition = last_error;
+    last_error = (Condition){0};
+    return false;
+  }
+  Lisp owned = value;
+  *result = image_value_from_lisp(owned);
+  lisp_drop(&owned);
+  return true;
+}
+
 /* Call CLOSURE.  On an error, false and *CONDITION. */
 static bool run(RuntimeValue *closure, int argc, RuntimeValue **argv,
                 RuntimeValue **result, Condition *condition) {
+  Lisp procedure = image_value_procedure(closure);
+  if (procedure)
+    return run_procedure(procedure, argc, argv, result, condition);
   GlemaxMonadPrimitiveArityError arity;
   glemax_monad_image_take_primitive_arity_error(&arity);
   buffer_locals_enter();
@@ -259,6 +354,51 @@ static RuntimeValue *condition_case_call(int argc, RuntimeValue **argv) {
   if (!run(argv[2], 2, arguments, &result, &condition))
     signal_condition(&condition);
   return result;
+}
+
+typedef struct Catch {
+  Lisp tag;
+  struct Catch *outer;
+} Catch;
+
+static Catch *catches;
+
+/* (catch-call TAG BODY) */
+static RuntimeValue *catch_call(int argc, RuntimeValue **argv) {
+  (void)argc;
+  Catch here = {image_value_to_lisp(argv[0]), catches};
+  Condition condition = {0};
+  RuntimeValue *result = NULL;
+  catches = &here;
+  bool success = run(argv[1], 0, NULL, &result, &condition);
+  catches = here.outer;
+  if (!success) {
+    bool mine = strcmp(condition.symbol, throwing) == 0 &&
+                lisp_equal(lisp_car_borrowed(condition.data), here.tag);
+    lisp_drop(&here.tag);
+    if (!mine)
+      signal_condition(&condition);
+    Lisp value = lisp_car_borrowed(lisp_cdr_borrowed(condition.data));
+    result = image_value_from_lisp(value);
+    condition_clear(&condition);
+    return result;
+  }
+  lisp_drop(&here.tag);
+  return result;
+}
+
+static Lisp lisp_throw_to_catch(Lisp tag, Lisp value) {
+  Condition condition = {.symbol = strdup("no-catch"),
+                         .data = lisp_list2(tag, value),
+                         .message = strdup("No catch for tag")};
+  for (Catch *at = catches; at; at = at->outer)
+    if (lisp_equal(at->tag, tag)) {
+      free(condition.symbol);
+      condition.symbol = strdup(throwing);
+      break;
+    }
+  signal_condition_with(lisp_throw_with_message, &condition);
+  return LISP_NIL;
 }
 
 /* (unwind-protect-call BODY CLEANUP) */
@@ -351,6 +491,19 @@ static RuntimeValue *with_temp_buffer_call(int argc, RuntimeValue **argv) {
   return result;
 }
 
+/* (save-restriction-call BODY) */
+static RuntimeValue *save_restriction_call(int argc, RuntimeValue **argv) {
+  (void)argc;
+  Condition condition = {0};
+  RuntimeValue *result = NULL;
+  SavedRestriction *saved = restriction_save(current_buffer);
+  bool success = run(argv[0], 0, NULL, &result, &condition);
+  restriction_restore(saved);
+  if (!success)
+    signal_condition(&condition);
+  return result;
+}
+
 /* (save-match-data-call BODY) */
 static RuntimeValue *save_match_data_call(int argc, RuntimeValue **argv) {
   (void)argc;
@@ -364,17 +517,87 @@ static RuntimeValue *save_match_data_call(int argc, RuntimeValue **argv) {
   return result;
 }
 
+/* A global variable bound by `let', to be restored. */
+typedef struct DynamicBinding {
+  Lisp symbol, value; /* NULL if it was unbound */
+  Buffer *buffer;     /* Where VALUE is local */
+  uint64_t generation;
+} DynamicBinding;
+
+static void bind_dynamically(DynamicBinding *binding, Lisp symbol,
+                             Lisp value) {
+  bool found = false;
+  bool local = current_buffer && local_variable_p(symbol, current_buffer);
+  Lisp old = local ? buffer_local_value(symbol, current_buffer)
+             : is_automatically_buffer_local(symbol)
+                 ? (found = true, default_value(symbol))
+                 : lisp_lookup(lisp_symbol_name(symbol), &found);
+  *binding = (DynamicBinding){.symbol = lisp_own(symbol)};
+  if (local || found)
+    binding->value = lisp_own(old);
+  if (local) {
+    binding->buffer = current_buffer;
+    binding->generation = current_buffer->foreign_generation;
+    buffer_set(symbol, value, current_buffer);
+  } else if (is_automatically_buffer_local(symbol)) {
+    set_default(symbol, value);
+  } else {
+    lisp_setq_impl(symbol, value);
+  }
+}
+
+static void unbind_dynamically(DynamicBinding *binding) {
+  Lisp value = binding->value ? binding->value : LISP_NIL;
+  if (!binding->buffer) {
+    set_default(binding->symbol, value);
+  } else if (foreign_lifetime_is_live(binding->buffer, binding->generation) &&
+             local_variable_p(binding->symbol, binding->buffer)) {
+    buffer_set(binding->symbol, value, binding->buffer);
+  }
+  lisp_drop(&binding->symbol);
+  if (binding->value)
+    lisp_drop(&binding->value);
+}
+
+/* (dynamic-let-call VARIABLES VALUES BODY) */
+static RuntimeValue *dynamic_let_call(int argc, RuntimeValue **argv) {
+  (void)argc;
+  enum { MOST = 32 };
+  DynamicBinding bindings[MOST];
+  int count = 0;
+  Lisp names = image_value_to_lisp(argv[0]);
+  Lisp values = image_value_to_lisp(argv[1]);
+  for (Lisp name = names, value = values;
+       lisp_is_cons(name) && lisp_is_cons(value) && count < MOST;
+       name = lisp_cdr_borrowed(name), value = lisp_cdr_borrowed(value))
+    bind_dynamically(&bindings[count++], lisp_car_borrowed(name),
+                     lisp_car_borrowed(value));
+  lisp_drop(&names);
+  lisp_drop(&values);
+  Condition condition = {0};
+  RuntimeValue *result = NULL;
+  bool success = run(argv[2], 0, NULL, &result, &condition);
+  while (count)
+    unbind_dynamically(&bindings[--count]);
+  if (!success)
+    signal_condition(&condition);
+  return result;
+}
+
 ImagePrimitive condition_primitive(const char *name) {
   static const struct {
     const char *name;
     ImagePrimitive function;
   } primitives[] = {
       {"condition-case-call", condition_case_call},
+      {"catch-call", catch_call},
       {"unwind-protect-call", unwind_protect_call},
       {"with-current-buffer-call", with_current_buffer_call},
       {"save-excursion-call", save_excursion_call},
       {"with-temp-buffer-call", with_temp_buffer_call},
       {"save-match-data-call", save_match_data_call},
+      {"save-restriction-call", save_restriction_call},
+      {"dynamic-let-call", dynamic_let_call},
   };
   for (size_t i = 0; i < sizeof(primitives) / sizeof(*primitives); i++)
     if (strcmp(primitives[i].name, name) == 0)
@@ -415,6 +638,86 @@ static char *error_message(const char *symbol, Lisp data) {
   return titled_data(type ? type->message : "peculiar error", data, false);
 }
 
+/* Is the last error one that doesn't deserve the debugger? */
+static bool debugger_ignores(void) {
+  Lisp debug = lisp_lookup("debug-on-error", NULL);
+  bool enabled = lisp_is_true(debug);
+  bool ignored = !enabled || (lisp_is_cons(debug) &&
+                              !clause_matches(debug, last_error.symbol));
+  lisp_drop(&debug);
+  Lisp errors = lisp_lookup("debug-ignored-errors", NULL);
+  if (!ignored && lisp_is_cons(errors))
+    ignored = clause_matches(errors, last_error.symbol);
+  lisp_drop(&errors);
+  return ignored;
+}
+
+bool condition_message(void) {
+  if (!last_error.symbol || !debugger_ignores())
+    return false;
+  char *text = strcmp(last_error.symbol, "quit") == 0
+                   ? strdup("Quit")
+                   : error_message(last_error.symbol, last_error.data);
+  message("%s", text);
+  free(text);
+  return true;
+}
+
+/* What Emacs calls the type that argument number ARGUMENT of PRIMITIVE has. */
+static const char *expected_type(const char *primitive, int argument) {
+  static const char *const types[][2] = {
+      {"listp", "car cdr elisp--car elisp--cdr nth reverse apply cadr cddr "
+                "caar cdar last butlast assq assoc member memq delq mapc"},
+      {"consp", "setcar setcdr"},
+      {"number-or-marker-p", "+ - * / % < > <= >= = max min mod abs 1+ 1-"},
+      {"integer-or-marker-p",
+       "goto-char char-after char-before set-mark forward-char backward-char "
+       "narrow-to-region get-text-property text-properties-at "
+       "next-single-property-change buffer-substring delete-region"},
+      {"char-or-string-p", "insert string-upcase string-downcase capitalize"},
+      {"sequencep", "length concat mapcar mapconcat elt copy-sequence "
+                    "elisp--concat elisp--length seq-length"},
+      {"arrayp", "aref aset"},
+      {"symbolp", "symbol->string symbol-value symbol-function symbol-name "
+                  "signal set boundp fboundp fset get put set-default "
+                  "make-local-variable make-variable-buffer-local "
+                  "kill-local-variable local-variable-p"},
+      {"numberp", "number-to-string"},
+      {"hash-table-p", "gethash puthash remhash maphash hash-table-count"},
+      {"wholenump", "make-string make-vector make-list"},
+      {"window-live-p", "set-window-point set-window-buffer select-window "
+                        "window-buffer window-point"},
+      {"stringp",
+       "string-match string-match-p string-to-number string->number intern "
+       "string->symbol expand-file-name string-lessp string-equal looking-at "
+       "looking-at-p re-search-forward re-search-backward search-forward "
+       "search-backward set-buffer get-buffer load kill-new kill-append "
+       "split-string regexp-quote replace-regexp-in-string replace-match "
+       "substring string-trim file-exists-p find-file file-name-directory "
+       "file-name-nondirectory insert-file-contents string-width "
+       "string-prefix-p string-suffix-p format message string-ref "
+       "string-length string-split string-join write-region"},
+  };
+  size_t length = strlen(primitive);
+  if (strcmp(primitive, "nthcdr") == 0)
+    return argument == 2 ? "listp" : "integerp";
+  for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++)
+    for (const char *at = types[i][1]; (at = strstr(at, primitive));
+         at += length)
+      if ((at == types[i][1] || at[-1] == ' ') &&
+          (at[length] == ' ' || !at[length]))
+        return types[i][0];
+  return primitive;
+}
+
+void lisp_wrong_type_arg(const char *subr, int argno, Lisp value) {
+  Lisp symbol = lisp_symbol(expected_type(subr ? subr : "argument", argno));
+  Lisp data = lisp_list2(symbol, value);
+  lisp_drop(&symbol);
+  lisp_throw_with_message("wrong-type-argument", data,
+                          error_message("wrong-type-argument", data));
+}
+
 static Lisp lisp_signal(Lisp symbol, Lisp data) {
   if (!lisp_is_symbol(symbol))
     lisp_wrong_type_arg("signal", 1, symbol);
@@ -431,7 +734,7 @@ static Lisp lisp_signal(Lisp symbol, Lisp data) {
     lisp_drop(&text);
   }
   condition.message = error_message(condition.symbol, condition.data);
-  signal_condition(&condition);
+  signal_condition_with(lisp_throw_with_message, &condition);
   return LISP_NIL;
 }
 
@@ -479,9 +782,13 @@ void init_condition_bindings(void) {
   lisp_c_define_gsubr("error-message-string", 1, 0, 0,
                       lisp_error_message_string);
   lisp_c_define_gsubr("condition-case-call", 3, 0, 0, only_from_lisp);
+  lisp_c_define_gsubr("throw", 2, 0, 0, lisp_throw_to_catch);
+  lisp_c_define_gsubr("catch-call", 2, 0, 0, only_from_lisp);
   lisp_c_define_gsubr("unwind-protect-call", 2, 0, 0, only_from_lisp);
   lisp_c_define_gsubr("with-current-buffer-call", 2, 0, 0, only_from_lisp);
   lisp_c_define_gsubr("save-excursion-call", 1, 0, 0, only_from_lisp);
   lisp_c_define_gsubr("with-temp-buffer-call", 1, 0, 0, only_from_lisp);
   lisp_c_define_gsubr("save-match-data-call", 1, 0, 0, only_from_lisp);
+  lisp_c_define_gsubr("save-restriction-call", 1, 0, 0, only_from_lisp);
+  lisp_c_define_gsubr("dynamic-let-call", 3, 0, 0, only_from_lisp);
 }

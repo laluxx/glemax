@@ -9,6 +9,7 @@
 #include "frame.h"
 #include "interpret.h"
 #include "lisp.h"
+#include "string_props.h"
 #include "textprop.h"
 #include <ctype.h>
 #include <stdint.h>
@@ -120,29 +121,23 @@ static int emit(Ctx *ctx, const char *text, size_t length, int field_width,
 
 /// Frame rate
 
-static double fps_last_time;
-static uint32_t fps_sample_frames;
+static double fps_seconds;
+static uint32_t fps_frames;
 static float fps_display_value;
 
-void modeline_frame_tick(void) {
+/* Frames are only drawn when something changes, so this is how many could be
+ * drawn in a second. */
+void modeline_note_frame(double seconds) {
+  static double shown_at;
+  fps_seconds += seconds;
+  fps_frames++;
   double now = getTime();
-  if (fps_last_time == 0.0) {
-    fps_last_time = now;
+  if (now - shown_at < 0.25 || fps_seconds <= 0.0)
     return;
-  }
-
-  fps_sample_frames++;
-  double elapsed = now - fps_last_time;
-  if (elapsed < 0.25)
-    return;
-
-  float sample = (float)((double)fps_sample_frames / elapsed);
-  fps_display_value =
-      fps_display_value == 0.0f
-          ? sample
-          : fps_display_value + (sample - fps_display_value) * 0.35f;
-  fps_sample_frames = 0;
-  fps_last_time = now;
+  fps_display_value = (float)((double)fps_frames / fps_seconds);
+  fps_seconds = 0.0;
+  fps_frames = 0;
+  shown_at = now;
 }
 
 float modeline_fps_value(void) { return fps_display_value; }
@@ -272,7 +267,10 @@ static const char *window_position(Ctx *ctx, char spec, char *text,
                                    size_t capacity) {
   size_t top = 0, bottom = 0;
   window_visible_range(ctx->window, ctx->buffer, &top, &bottom);
-  size_t size = rope_char_length(ctx->buffer->rope);
+  size_t begin = buffer_begin(ctx->buffer);
+  size_t size = buffer_end(ctx->buffer) - begin;
+  top -= begin;
+  bottom -= begin;
   bool at_top = top == 0, at_bottom = bottom >= size;
   if (at_top && at_bottom)
     return spec == 'q' ? "All   " : "All";
@@ -341,7 +339,7 @@ static const char *decode_spec(Ctx *ctx, char spec, int width, char *text,
     return text;
   case 'l':
     snprintf(text, capacity, "%*zu", width,
-             (size_t)line_number_at_pos(buffer, ctx->point));
+             (size_t)count_lines(buffer, buffer_begin(buffer), ctx->point) + 1);
     return text;
   case 'c':
   case 'C':
@@ -349,10 +347,10 @@ static const char *decode_spec(Ctx *ctx, char spec, int width, char *text,
              current_column_of(ctx) + (spec == 'C'));
     return text;
   case 'i':
-    snprintf(text, capacity, "%*zu", width, rope_char_length(buffer->rope));
+    snprintf(text, capacity, "%*zu", width, (buffer_end(buffer) - buffer_begin(buffer)));
     return text;
   case 'I':
-    human_readable(text, capacity, width, rope_char_length(buffer->rope));
+    human_readable(text, capacity, width, (buffer_end(buffer) - buffer_begin(buffer)));
     return text;
   case 'o':
   case 'p':
@@ -387,7 +385,9 @@ static const char *decode_spec(Ctx *ctx, char spec, int width, char *text,
     text[columns] = '\0';
     return text;
   }
-  default: // Among them %n, %[ and %]: no narrowing or recursive editing
+  case 'n':
+    return buffer_narrowed(buffer) ? " Narrow" : "";
+  default: // Among them %[ and %]: no recursive editing
     return "";
   }
 }
@@ -486,6 +486,68 @@ static Properties propertize(const Properties *outer, Lisp plist,
   return properties;
 }
 
+static int element(Ctx *ctx, int depth, int field_width, int precision,
+                   Lisp construct, const Properties *properties);
+
+/* (space :align-to COLUMN) */
+static bool align_to(Ctx *ctx, Lisp display) {
+  if (!lisp_is_pair(display) || !named(lisp_car_borrowed(display), "space"))
+    return false;
+  Lisp rest = lisp_cdr_borrowed(display);
+  if (!lisp_is_pair(rest) || !named(lisp_car_borrowed(rest), ":align-to") ||
+      !lisp_is_pair(lisp_cdr_borrowed(rest)))
+    return false;
+  Lisp column = lisp_car_borrowed(lisp_cdr_borrowed(rest));
+  int target = lisp_is_number(column) ? (int)lisp_to_double(column) : 0;
+  int used = ctx->out->text ? (int)lisp_string_characters(ctx->out->text,
+                                                          ctx->out->length)
+                            : 0;
+  if (!used)
+    ctx->out->from_text = true;
+  if (target > used)
+    emit(ctx, "", 0, target - used, 0, &no_properties);
+  return true;
+}
+
+/* A string whose parts have text properties. */
+static int expand_propertied(Ctx *ctx, int depth, int field_width,
+                             int precision, Lisp string, bool literal,
+                             const Properties *properties) {
+  static Lisp display_name;
+  lisp_cached_symbol(&display_name, "display");
+  const char *text = lisp_c_string(string);
+  size_t bytes = strlen(text), length = lisp_string_characters(text, bytes);
+  int n = 0;
+  for (size_t at = 0, next; at < length && (precision <= 0 || n < precision);
+       at = next) {
+    Buffer *opened = string_props_open(string, false);
+    Lisp list = textprop_list_at(opened, at);
+    Lisp display = lisp_own(textprop_get(opened, at, display_name));
+    next = textprop_next_change(opened, at);
+    string_props_close();
+    if (next <= at)
+      next = length;
+    int ignored = 0;
+    Properties inner = propertize(properties, list, &ignored);
+    size_t from = lisp_string_byte_offset(text, bytes, at);
+    size_t to = lisp_string_byte_offset(text, bytes, next);
+    int remaining = precision <= 0 ? 0 : precision - n;
+    if (lisp_is_string(display)) {
+      const char *shown = lisp_c_string(display);
+      n += emit(ctx, shown, strlen(shown), 0, remaining, &inner);
+    } else if (!align_to(ctx, display)) {
+      char *part = strndup(text + from, to - from);
+      n += literal ? emit(ctx, part, to - from, 0, remaining, &inner)
+                   : expand_string(ctx, depth, 0, remaining, part, &inner);
+      free(part);
+    }
+    lisp_drop(&display);
+    lisp_drop(&list);
+  }
+  (void)field_width;
+  return n;
+}
+
 /* Text after this point is aligned to the right edge. */
 static void align_right(Ctx *ctx) {
   ctx->out->align_right_at = ctx->out->length;
@@ -559,6 +621,9 @@ static int element(Ctx *ctx, int depth, int field_width, int precision,
   int n = 0;
   if (++depth > MAX_DEPTH)
     n = emit(ctx, "*too-deep*", 10, 0, precision, properties);
+  else if (lisp_is_string(construct) && string_props_any(construct))
+    n = expand_propertied(ctx, depth, field_width, precision, construct, false,
+                          properties);
   else if (lisp_is_string(construct))
     n = expand_string(ctx, depth, field_width, precision,
                       lisp_c_string(construct), properties);
@@ -571,7 +636,10 @@ static int element(Ctx *ctx, int depth, int field_width, int precision,
     /* A string that is a variable's value is shown literally. */
     if (value && lisp_is_string(value)) {
       const char *text = lisp_c_string(value);
-      n = emit(ctx, text, strlen(text), 0, precision, properties);
+      n = string_props_any(value)
+              ? expand_propertied(ctx, depth, field_width, precision, value,
+                                  true, properties)
+              : emit(ctx, text, strlen(text), 0, precision, properties);
     } else if (value && !lisp_is_symbol(value) && !lisp_is_procedure(value))
       n = element(ctx, depth, field_width, precision, value, properties);
     lisp_drop(&value);
@@ -604,6 +672,23 @@ bool modeline_format_visible(Buffer *buffer) {
     return false;
   Lisp format = mode_line_format_value(buffer);
   bool visible = !lisp_is_false(format);
+  lisp_drop(&format);
+  return visible;
+}
+
+static Lisp header_line_format_value(Buffer *buffer) {
+  static Lisp name;
+  Lisp value =
+      buffer_local_value(lisp_cached_symbol(&name, "header-line-format"),
+                         buffer);
+  return value && !LISP_UNBOUND_P(value) ? value : lisp_own(LISP_NIL);
+}
+
+bool header_line_format_visible(Buffer *buffer) {
+  if (!buffer)
+    return false;
+  Lisp format = header_line_format_value(buffer);
+  bool visible = !lisp_is_false(format) && !lisp_nil_p(format);
   lisp_drop(&format);
   return visible;
 }
@@ -643,15 +728,20 @@ static ModeLineText expand(Window *window, Buffer *buffer, Lisp format,
   return out;
 }
 
-ModeLineText format_mode_line(Window *window) {
+static ModeLineText format_line(Window *window, bool header) {
   if (!window || !window->buffer)
     return (ModeLineText){0};
-  Lisp format = mode_line_format_value(window->buffer);
+  Lisp format = header ? header_line_format_value(window->buffer)
+                       : mode_line_format_value(window->buffer);
   ModeLineText line = {0};
   if (!lisp_is_false(format))
     line = expand(window, window->buffer, format, false);
   lisp_drop(&format);
   return line;
+}
+
+ModeLineText format_mode_line(Window *window) {
+  return format_line(window, false);
 }
 
 void free_mode_line_text(ModeLineText *line) {
@@ -678,7 +768,7 @@ typedef struct State {
   double shown_at;
   float width, height, scrolly;
   unsigned frames;
-  bool selected, modified, read_only;
+  bool selected, modified, read_only, header;
 } State;
 
 typedef struct Expansion {
@@ -696,7 +786,7 @@ static const double maximum_age = 0.5;
 
 void force_mode_line_update(void) { update_tick++; }
 
-ModeLineText *window_mode_line(Window *window) {
+static ModeLineText *window_line(Window *window, bool header) {
   Buffer *buffer = window->buffer;
   double now = getTime();
   State state;
@@ -714,10 +804,12 @@ ModeLineText *window_mode_line(Window *window) {
   state.selected = window->is_selected;
   state.modified = buffer->modified;
   state.read_only = buffer->read_only;
+  state.header = header;
 
   Expansion *entry = NULL, *oldest = &expansions[0];
   for (size_t i = 0; i < EXPANSIONS && !entry; i++) {
-    if (expansions[i].state.window == window)
+    if (expansions[i].state.window == window &&
+        expansions[i].state.header == header)
       entry = &expansions[i];
     else if (expansions[i].state.shown_at < oldest->state.shown_at)
       oldest = &expansions[i];
@@ -733,8 +825,16 @@ ModeLineText *window_mode_line(Window *window) {
   state.shown_at = now;
   entry->state = state;
   entry->fps = modeline_fps_value();
-  entry->line = format_mode_line(window);
+  entry->line = format_line(window, header);
   return &entry->line;
+}
+
+ModeLineText *window_mode_line(Window *window) {
+  return window_line(window, false);
+}
+
+ModeLineText *window_header_line(Window *window) {
+  return window_line(window, true);
 }
 
 ModeLineSpan *mode_line_span_at(Window *window, float x) {
@@ -769,6 +869,14 @@ static Lisp lisp_format_mode_line(Lisp format, Lisp face, Lisp window,
   Lisp result = lisp_from_utf8_string(line.text ? line.text : "");
   free_mode_line_text(&line);
   return result;
+}
+
+char *mode_line_string(Window *window, Lisp format) {
+  ModeLineText line = expand(window, window->buffer, format, true);
+  char *text = line.text;
+  line.text = NULL;
+  free_mode_line_text(&line);
+  return text;
 }
 
 static Lisp lisp_force_mode_line_update(Lisp all) {

@@ -1,3 +1,4 @@
+#include "event_loop.h"
 #include "paren.h"
 
 #include "buffer.h"
@@ -39,7 +40,7 @@ typedef struct {
 } ParenMatch;
 
 static uint32_t paren_at(Buffer *buf, size_t pos) {
-    return pos < rope_char_length(buf->rope) ? rope_char_at(buf->rope, pos) : 0;
+    return pos < buffer_end(buf) ? rope_char_at(buf->rope, pos) : 0;
 }
 
 static bool opening(uint32_t c) {
@@ -76,7 +77,7 @@ static bool escaped(Buffer *buf, size_t pos) {
  * three comment forms understood by the editor's list scanner, so a quoted
  * or commented delimiter cannot steal a match from real code. */
 static size_t skip_forward(Buffer *buf, size_t pos, bool *in_string) {
-    size_t len = rope_char_length(buf->rope);
+    size_t len = buffer_end(buf);
     while (pos < len) {
         uint32_t c = paren_at(buf, pos);
         if (*in_string) {
@@ -116,7 +117,7 @@ static size_t skip_forward(Buffer *buf, size_t pos, bool *in_string) {
 }
 
 static bool in_string_or_comment(Buffer *buf, size_t target) {
-    size_t len = rope_char_length(buf->rope);
+    size_t len = buffer_end(buf);
     bool in_string = false;
     for (size_t p = 0; p < target && p < len;) {
         uint32_t c = paren_at(buf, p);
@@ -152,7 +153,7 @@ static bool in_string_or_comment(Buffer *buf, size_t target) {
 
 static bool locate_near(Buffer *buf, size_t *pos, bool *is_open) {
     size_t point = buf->pt;
-    size_t len = rope_char_length(buf->rope);
+    size_t len = buffer_end(buf);
     if (point > 0) {
         uint32_t before = paren_at(buf, point - 1);
         if (closing(before) && !escaped(buf, point - 1)) {
@@ -213,7 +214,7 @@ static bool locate_near(Buffer *buf, size_t *pos, bool *is_open) {
 
 static ParenMatch find_match(Buffer *buf, size_t paren, bool is_open) {
     ParenMatch result = {paren, paren + 1, 0, 0, false, false};
-    size_t len = rope_char_length(buf->rope);
+    size_t len = buffer_end(buf);
     if (is_open) {
         uint32_t stack[1024];
         size_t depth = 0;
@@ -281,7 +282,7 @@ static ParenMatch find_match(Buffer *buf, size_t paren, bool is_open) {
 bool paren_delimiter_near_point(Buffer *buf, size_t point,
                                 size_t *delimiter_pos) {
     if (!buf || !delimiter_pos) return false;
-    size_t len = rope_char_length(buf->rope);
+    size_t len = buffer_end(buf);
     size_t candidates[2] = {point, point > 0 ? point - 1 : SIZE_MAX};
     for (size_t i = 0; i < 2; i++) {
         size_t pos = candidates[i];
@@ -302,7 +303,7 @@ bool paren_select_matching_delimiter(Buffer *buf, size_t point) {
     ParenMatch match = find_match(buf, pos, opening(paren_at(buf, pos)));
     if (!match.found) return false;
     size_t mate = match.there_beg;
-    if (mate >= rope_char_length(buf->rope)) return false;
+    if (mate >= buffer_end(buf)) return false;
     buf->region.mark = (ssize_t)pos;
     buf->region.active = true;
     buf->pt = mate;
@@ -354,7 +355,7 @@ static Lisp paren_variable(const char *name, Lisp fallback) {
 
 static void clear_paren_faces(Buffer *buf) {
     if (!buf) return;
-    size_t end = rope_char_length(buf->rope);
+    size_t end = buffer_end(buf);
     textprop_remove_face(buf, 0, end,
                          lisp_from_utf8_symbol("show-paren-match"));
     textprop_remove_face(buf, 0, end,
@@ -421,44 +422,6 @@ static Lisp lisp_show_paren_clear(void) {
     return LISP_UNSPECIFIED;
 }
 
-static void stop_show_paren_idle_timer(void) {
-    bool found = false;
-    Lisp stop = lisp_lookup("show-paren--stop-timer", &found);
-    if (found && lisp_is_procedure(stop)) {
-        /* Keep the host mode command and Monad module in sync: the module
-         * owns timer identity, list removal, and clearing its reflected cell.
-         * This only runs on a mode transition, never on the command hot path. */
-        Lisp result = lisp_call_0(stop);
-        lisp_drop(&result);
-    }
-    lisp_drop(&stop);
-    show_paren_timer_scheduled = false;
-}
-
-static Lisp lisp_show_paren_mode(Lisp arg) {
-    bool enable = !lisp_is_int(arg) || lisp_c_int(arg) != -1;
-    show_paren_enabled = enable;
-    Lisp mode = lisp_from_utf8_symbol("show-paren-mode");
-    if (enable) {
-        enable_minor_mode(mode, current_buffer);
-        /* Mode transitions invalidate the fast-path state even when point
-         * and buffer text did not move. */
-        show_paren_last_buffer = NULL;
-        show_paren_force_update = true;
-        /* Honor `show-paren-delay': zero paints on this transition, while a
-         * positive delay schedules the image-owned idle timer. */
-        update_show_paren_native();
-    } else {
-        disable_minor_mode(mode, current_buffer);
-        show_paren_last_buffer = NULL;
-        show_paren_force_update = false;
-        stop_show_paren_idle_timer();
-        lisp_show_paren_clear();
-    }
-    lisp_drop(&mode);
-    return lisp_from_bool(enable);
-}
-
 void run_show_paren_native(void) {
     (void)lisp_show_paren_function();
 }
@@ -488,7 +451,7 @@ void update_show_paren_native(void) {
      * text-property rewrite entirely. */
     bool near_delimiter = false;
     size_t point = current_buffer->pt;
-    size_t length = rope_char_length(current_buffer->rope);
+    size_t length = buffer_end(current_buffer);
     if (point > 0) {
         uint32_t c = rope_char_at(current_buffer->rope, point - 1);
         near_delimiter = opening(c) || closing(c);
@@ -537,9 +500,12 @@ void update_show_paren_native(void) {
 }
 
 void show_paren_native_tick(void) {
-    if (!show_paren_timer_scheduled || !show_paren_enabled ||
-        getTime() < show_paren_due_time)
+    if (!show_paren_timer_scheduled || !show_paren_enabled)
         return;
+    if (getTime() < show_paren_due_time) {
+        redraw_at(show_paren_due_time);
+        return;
+    }
     show_paren_timer_scheduled = false;
     run_show_paren_native();
     if (current_buffer) {
@@ -569,24 +535,6 @@ void init_paren_bindings(void) {
                        lisp_show_paren_function);
     lisp_c_define_gsubr("show-paren-native-tick", 0, 0, 0,
                        lisp_show_paren_native_tick);
-    lisp_c_define_gsubr("show-paren-mode", 1, 0, 0,
-                       lisp_show_paren_mode);
-    lisp_c_define_gsubr("show-paren-local-mode", 1, 0, 0,
-                       lisp_show_paren_mode);
-    for (const char *name = "show-paren-mode"; name;
-         name = strcmp(name, "show-paren-mode") == 0
-                  ? "show-paren-local-mode" : NULL) {
-        bool found = false;
-        Lisp proc = lisp_lookup(name, &found);
-        if (found && lisp_is_procedure(proc)) {
-            Lisp key = lisp_from_utf8_symbol("interactive-spec");
-            Lisp spec = lisp_from_utf8_string("");
-            lisp_set_procedure_property_x(proc, key, spec);
-            lisp_drop(&key);
-            lisp_drop(&spec);
-        }
-        lisp_drop(&proc);
-    }
     lisp_c_define_gsubr("show-paren-clear", 0, 0, 0,
                        lisp_show_paren_clear);
 }

@@ -1,50 +1,173 @@
-;; which-key is a thin image-owned mode.  The host keymap already exposes
-;; live bindings; this surface keeps the mode and popup command available
-;; without a second evaluator or mutable alist implementation.
-(define which-key-idle-delay 1.0)
-(define which-key-buffer-name " *which-key*")
-(define which-key-separator " : ")
-(define which-key--enabled f)
-(define which-key--timer f)
-(define which-key--timer-handle f)
-(define which-key--buffer f)
-(define which-key--window f)
-(define which-key--source-buffer f)
-(define which-key-show-doc f
+;; Shows the keys that can follow an unfinished key sequence, like the package
+;; of the same name in Emacs.  The options and commands are here; src/which_key.c
+;; collects the bindings, lays them out and shows them.
+
+(define which-key-idle-delay 1.0
+  "Delay (in seconds) for which-key buffer to popup.")
+(define which-key-idle-secondary-delay nil
+  "Once the which-key buffer shows once for a key sequence reduce
+the idle delay to this amount (in seconds).")
+(define which-key-echo-keystrokes 0.25
+  "Value to use for `echo-keystrokes'.
+This only applies if `which-key-popup-type' is minibuffer or
+`which-key-show-prefix' is echo.  It needs to be less than
+`which-key-idle-delay' or else the keystroke echo will erase the
+which-key popup.")
+(define which-key-max-description-length 27
+  "Truncate the description of keys to this length.
+Either nil (no truncation), an integer (truncate after that many
+characters) or a float (use that fraction of the available width).")
+(define which-key-min-column-description-width 0
+  "Every column should at least have this width.")
+(define which-key-add-column-padding 0
+  "Additional spaces to add to the left of each key column.")
+(define which-key-unicode-correction 3
+  "Correction for wide unicode characters.")
+(define which-key-separator " : "
+  "Separator to use between key and description.")
+(define which-key-ellipsis ".."
+  "Ellipsis to use when truncating.")
+(define which-key-prefix-prefix "+"
+  "Prefix string to indicate a key bound to a keymap.")
+(define which-key-replacement-alist
+  '((("<\\([[:alnum:]-]+\\)>") . ("\\1")))
+  "ALIST for manipulating display of binding descriptions.
+Each element of the list has the format (MATCH . REPLACEMENT), and
+each of these the format (KEY REGEXP . BINDING REGEXP).")
+(define which-key-allow-multiple-replacements nil
+  "Allow a key binding to be modified by multiple elements.")
+(define which-key-show-docstrings nil
+  "If non-nil, show each command's docstring in the which-key popup.
+If you set this variable to the symbol docstring-only, then the
+command's name will be omitted.")
+(define which-key-highlighted-command-list nil
+  "Regexps, or conses of a regexp and a face, for commands to highlight.")
+(define which-key-special-keys nil
+  "These keys will automatically be truncated to one character.")
+(define which-key-buffer-name " *which-key*"
+  "Name of which-key buffer.")
+(define which-key-init-buffer-hook '()
+  "Hook run when which-key buffer is initialized.")
+(define which-key-show-prefix 'echo
+  "Whether to and where to display the current prefix sequence.
+Possible choices are echo for echo area (the default), left, top,
+bottom, mode-line and nil.  nil turns the feature off.")
+(define which-key-min-display-lines 1
+  "Minimum number of horizontal lines to display in the which-key buffer.")
+(define which-key-max-display-columns nil
+  "Maximum number of columns to display in the which-key buffer.")
+(define which-key-side-window-location 'bottom
+  "Location of which-key popup: top, bottom, left or right.")
+(define which-key-side-window-max-width 0.333
+  "Maximum width of which-key popup on the left or right.
+A whole number, or a fraction of the frame's width.")
+(define which-key-side-window-max-height 0.25
+  "Maximum height of which-key popup at the top or bottom.
+A whole number, or a fraction of the frame's height.")
+(define which-key-sort-order 'which-key-key-order
+  "Order in which the key bindings are sorted.
+One of which-key-key-order, which-key-key-order-alpha,
+which-key-description-order, which-key-prefix-then-key-order,
+which-key-prefix-then-key-order-reverse,
+which-key-local-then-key-order and nil.")
+(define which-key-sort-uppercase-first t
+  "If non-nil, uppercase comes before lowercase in sorting.")
+(define which-key-use-C-h-commands t
+  "Use C-h for paging if non-nil.")
+(define which-key-show-early-on-C-h nil
+  "Allow C-h to trigger which-key popup before timer.")
+(define which-key-allow-regexps nil
+  "If non-nil, only key sequences that match one of these show a popup.")
+(define which-key-inhibit-regexps nil
+  "Key sequences that match one of these don't show a popup.")
+(define which-key-inhibit nil
+  "Prevent which-key from popping up momentarily by setting this to a non-nil
+value.")
+(define which-key-lighter " WK"
+  "Minor mode lighter to use in the mode-line.")
+(define which-key-show-doc nil
   "When non-nil, display the invoked command's documentation in the echo area.")
-(define which-key-show-doc-key f
+(define which-key-show-doc-key nil
   "When non-nil, include the invoking key before echo-area documentation.")
 
+(define which-key--prefix-title-alist '()
+  "Titles of key sequences: see `which-key-add-key-based-replacements'.")
+(define which-key--keymap-names
+  '(("C-x" . "Control-X-prefix")
+    ("C-h" . "help-command")
+    ("C-x 4" . "ctl-x-4-prefix")
+    ("C-x 5" . "ctl-x-5-prefix")
+    ("C-x 6" . "2C-command")
+    ("C-x v" . "vc-prefix-map")
+    ("C-x C-k" . "kmacro-keymap"))
+  "What the prefix keys that have a name in Emacs are called.")
+(define which-key-mode--enabled nil)
+(define which-key--timer nil)
+(define which-key--secondary-timer-active nil)
+(define which-key--echo-keystrokes-backup nil)
+
 (defface 'which-key-key-face
-  '((t (:foreground "#f5c791" :weight bold)))
-  "Face used for keys in the which-key popup.")
-
+  '((t (:inherit font-lock-constant-face)))
+  "Face for which-key keys.")
+(defface 'which-key-separator-face
+  '((t (:inherit font-lock-comment-face)))
+  "Face for the separator (default separator is an arrow).")
+(defface 'which-key-note-face
+  '((t (:inherit which-key-separator-face)))
+  "Face for notes or hints occasionally provided.")
 (defface 'which-key-command-description-face
-  '((t (:foreground "#cea1ca")))
-  "Face used for command descriptions in the which-key popup.")
+  '((t (:inherit font-lock-function-name-face)))
+  "Face for the key description when it is a command.")
+(defface 'which-key-local-map-description-face
+  '((t (:inherit which-key-command-description-face)))
+  "Face for the key description when it is found in `current-local-map'.")
+(defface 'which-key-highlighted-command-face
+  '((t (:inherit which-key-command-description-face :underline t)))
+  "Default face for highlighted command descriptions.")
+(defface 'which-key-group-description-face
+  '((t (:inherit font-lock-keyword-face)))
+  "Face for the key description when it is a group or prefix.")
+(defface 'which-key-special-key-face
+  '((t (:inherit which-key-key-face :inverse-video t :weight bold)))
+  "Face for special keys (SPC, TAB, RET).")
+(defface 'which-key-docstring-face
+  '((t (:inherit which-key-note-face)))
+  "Face for docstrings.")
 
-(define (which-key--restore-source-windows windows)
-  (unless (nil? windows)
-    (let ([window (car windows)])
-      (when (and which-key--source-buffer
-                 (window-live-p window)
-                 (eq? (window-buffer window) which-key--buffer))
-        (set-window-buffer window which-key--source-buffer))
-      (which-key--restore-source-windows (cdr windows)))))
+(define (which-key--update)
+  "Show the popup for the key sequence typed so far; run by the idle timer."
+  (which-key--update-popup)
+  nil)
 
-(define (which-key--display-below-selected buffer)
-  "Display BUFFER in a window below the selected source window."
-  (let ([existing (get-buffer-window buffer)])
-    (if existing
-        existing
-        (let* ([source (selected-window)]
-               [old-count (length (window-list))])
-          (split-window-below)
-          (if (> (length (window-list)) old-count)
-              (let ([target (next-window source)])
-                (set-window-buffer target buffer)
-                target)
-              (display-buffer buffer))))))
+(define which-key--stop-timer
+  (lambda ()
+    "Deactivate idle timer for `which-key--update'."
+    (when which-key--timer (cancel-timer which-key--timer))
+    (setq which-key--timer nil)))
+
+(define which-key--start-timer
+  (lambda (. arguments)
+    "Activate idle timer to trigger `which-key--update'."
+    (which-key--stop-timer)
+    (setq which-key--secondary-timer-active
+          (if (nil? arguments) nil (cadr arguments)))
+    (setq which-key--timer
+          (run-with-idle-timer
+           (if (nil? arguments) which-key-idle-delay (car arguments))
+           t which-key--update))))
+
+(define (which-key-add-key-based-replacements key replacement)
+  "Replace the description of KEY using REPLACEMENT.
+KEY is a string as for `kbd'.  REPLACEMENT is a string, or a cons of
+that and a title to show when KEY is the prefix."
+  (let ([text (if (pair? replacement) (car replacement) replacement)])
+    (when (pair? replacement)
+      (setq which-key--prefix-title-alist
+            (cons (cons key (cdr replacement)) which-key--prefix-title-alist)))
+    (setq which-key-replacement-alist
+          (cons (cons (cons (concat "\\`" (regexp-quote key) "\\'") nil)
+                      (cons nil text))
+                which-key-replacement-alist))))
 
 (define (which-key--show-command-documentation documentation)
   "Show only the current command's documentation when the option is enabled."
@@ -64,83 +187,40 @@
                                     'face 'font-lock-doc-face))))
   f)
 
-(define (which-key--hide-popup)
-  (let ([windows (window-list)])
-    (when (and which-key--window
-               (window-live-p which-key--window))
-      (when (> (length windows) 1)
-        (let ([selected (selected-window)])
-          (select-window which-key--window)
-          (delete-window)
-          (when (window-live-p selected)
-            (select-window selected)))))
-    (which-key--restore-source-windows (window-list)))
-  (setq which-key--window f)
-  (setq which-key--source-buffer f)
-  f)
-
-(define (which-key-show-prefix prefix)
-  "Display the current key prefix in the popup buffer."
-  (interactive "sPrefix: ")
-  (let ([old-buffer (current-buffer)])
-    (unless which-key--window
-      (setq which-key--source-buffer
-            (window-buffer (selected-window))))
-    (setq which-key--buffer
-          (which-key-render-prefix prefix which-key-separator))
-    ;; The native renderer owns popup text and binding metadata.  Keep the
-    ;; editor's selected buffer stable while annotating the ephemeral view.
-    (set-buffer which-key--buffer)
-    (setq truncate-lines t)
-    (setq which-key--window
-          (which-key--display-below-selected which-key--buffer))
-    (when which-key--window
-      (fit-window-to-buffer which-key--window))
-    (set-buffer old-buffer)
-    which-key--buffer))
-
-(define (which-key--update)
-  "Refresh the popup for the prefix currently held by the key dispatcher."
-  (when which-key--enabled
-    (let ([prefix-state (keychord-current-prefix-bindings)])
-      (if (nil? prefix-state)
-          (which-key--hide-popup)
-          (which-key-show-prefix (car prefix-state)))))
-  f)
-
 (define which-key-mode
   (lambda (. mode-argument)
-    "Toggle the which-key keybinding helper.
-With MODE-ARG, enable for a positive value and disable otherwise."
+    "Toggle `which-key-mode'.
+`which-key' is a minor mode that displays the key bindings following
+your currently entered incomplete command (a prefix) in a popup.
+
+For example, after enabling the minor mode, if you enter C-x and
+wait for one second (by default), the popup will show all available
+key bindings that follow C-x (or as many as space allows given your
+settings)."
     (let* ([arg (if (or (nil? mode-argument)
                         (nil? (car mode-argument)))
                     'toggle
                     (car mode-argument))]
            [enabled (if (eq? arg 'toggle)
-                        (not which-key--enabled)
+                        (not which-key-mode--enabled)
                         (if (Number? arg) (> arg 0) arg))])
-      (setq which-key--enabled enabled)
-      (if (not which-key--enabled)
+      (when (and enabled (not which-key-mode--enabled))
+        (setq which-key--echo-keystrokes-backup echo-keystrokes)
+        (when (and (eq? which-key-show-prefix 'echo) echo-keystrokes)
+          (setq echo-keystrokes which-key-echo-keystrokes)))
+      (when (and (not enabled) which-key-mode--enabled)
+        (setq echo-keystrokes which-key--echo-keystrokes-backup))
+      (setq which-key-mode--enabled enabled)
+      (if enabled
+          (which-key--start-timer)
           (begin
-            (when which-key--timer-handle
-              (cancel-timer which-key--timer-handle))
-            (setq which-key--timer-handle f)
-            (setq which-key--timer f)
-            (which-key--hide-popup))
-        (unless which-key--timer-handle
-          (setq which-key--timer-handle
-                (run-with-idle-timer which-key-idle-delay t
-                                     which-key--update))
-          (setq which-key--timer which-key--timer-handle)))
-      which-key--enabled)))
+            (which-key--stop-timer)
+            (which-key--hide-popup)))
+      which-key-mode--enabled)))
 (set-procedure-property! which-key-mode 'interactive-spec "")
 (set-procedure-property! which-key-mode 'interactive-arguments-as-list t)
+(register-minor-mode (minor-mode-symbol "which-key-mode")
+                     (make-minor-mode-info which-key-lighter f f f t))
 
-(define (which-key-hide-popup )
-  "Hide the which-key popup immediately."
-  (interactive)
-  (which-key--hide-popup))
-
-(add-hook 'pre-command-hook which-key-hide-popup)
 (add-hook 'post-key-command-hook which-key--show-command-documentation)
 (provide 'which-key)

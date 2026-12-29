@@ -1,0 +1,487 @@
+;;; misc.mon --- commands about frames, the display and files  -*- mode: monad -*-
+
+;;; Frames and windows
+
+(defun toggle-frame-fullscreen (&optional frame)
+  "Toggle fullscreen state of the selected frame."
+  (interactive)
+  (frame--set-state (if (eq (frame--state) 'fullscreen) nil 'fullscreen)))
+
+(defun toggle-frame-maximized (&optional frame)
+  "Toggle maximization state of the selected frame."
+  (interactive)
+  (frame--set-state (if (eq (frame--state) 'maximized) nil 'maximized)))
+
+(defun iconify-or-deiconify-frame ()
+  "Iconify the selected frame."
+  (interactive)
+  (frame--set-state 'iconified))
+(defun suspend-frame ()
+  "Do whatever is right to suspend the current frame: iconify it."
+  (interactive)
+  (iconify-or-deiconify-frame))
+
+(defun shrink-window (delta &optional horizontal)
+  "Make the selected window DELTA lines smaller."
+  (interactive "p")
+  (enlarge-window (- 0 delta) horizontal))
+
+(defun enlarge-window-horizontally (delta)
+  "Make selected window DELTA columns wider."
+  (interactive "p")
+  (enlarge-window delta t))
+
+(defun shrink-window-horizontally (delta)
+  "Make selected window DELTA columns narrower."
+  (interactive "p")
+  (enlarge-window (- 0 delta) t))
+
+(defun window--next-command-elsewhere (prepare name &optional prefix)
+  "Run PREPARE, then read the keys of a command, after PREFIX, and run it there."
+  (let* ((key (concat (or prefix "")
+                      (read-key-sequence (format "[%s] %s" name (or prefix "")))))
+         (command (key-binding key)))
+    (unless command (user-error "%s is undefined" key))
+    (funcall prepare)
+    (call-interactively command)))
+
+(defun other-window-prefix ()
+  "Display the buffer of the next command in a new window."
+  (interactive)
+  (window--next-command-elsewhere
+   (lambda ()
+     (when (null (cdr (window-list))) (split-window-sensibly))
+     (other-window 1))
+   "other-window"))
+
+(defun same-window-prefix ()
+  "Display the buffer of the next command in the same window."
+  (interactive)
+  (let* ((key (read-key-sequence "[same-window] "))
+         (command (key-binding key)) (window (selected-window))
+         (configuration (current-window-configuration)))
+    (unless command (user-error "%s is undefined" key))
+    (call-interactively command)
+    (let ((buffer (window-buffer (selected-window))))
+      (set-window-configuration configuration)
+      (select-window window)
+      (switch-to-buffer buffer))))
+
+(defun other-frame-prefix ()
+  "Display the buffer of the next command in a new frame."
+  (interactive)
+  (window--next-command-elsewhere (lambda () (make-frame-command)) "other-frame"))
+
+(defun clone-frame ()
+  "Make a new frame with the buffer of this one."
+  (interactive)
+  (let ((buffer (current-buffer)))
+    (make-frame-command)
+    (switch-to-buffer buffer)))
+
+(defun display-buffer-other-window (buffer)
+  "Display BUFFER in another window, without selecting it."
+  (interactive (list (read-buffer "Display buffer: ")))
+  (display-buffer (get-buffer-create buffer)))
+
+(defun xref-find-definitions-other-frame (identifier)
+  "Like `xref-find-definitions' but switch to the other frame."
+  (interactive (list (funcall 'xref--identifier "Find definitions of")))
+  (let ((buffer (current-buffer)) (at (point)))
+    (make-frame-command)
+    (switch-to-buffer buffer)
+    (goto-char at)
+    (xref-find-definitions identifier)))
+
+;;; Size of the text
+
+(define text-scale-adjust--map (make-sparse-keymap))
+
+(defun text-scale-adjust (inc)
+  "Adjust the font size in the current buffer by INC steps.
+The key that ends the sequence selects: + or = increases, - decreases, 0
+resets.  Then the same keys, without the prefix, do it again."
+  (interactive "p")
+  (let* ((event (format "%s" last-command-event))
+         (key (substring event (- (length event) 1))))
+    (cond ((equal key "-") (funcall 'text-scale-decrease inc))
+          ((equal key "0") (funcall 'text-scale-set 0))
+          (t (funcall 'text-scale-increase inc)))
+    (message "Use +,-,0 for further adjustment")
+    (set-transient-map text-scale-adjust--map)))
+
+(define-key text-scale-adjust--map "+" text-scale-adjust)
+(define-key text-scale-adjust--map "=" text-scale-adjust)
+(define-key text-scale-adjust--map "-" text-scale-adjust)
+(define-key text-scale-adjust--map "0" text-scale-adjust)
+
+;;; Files and buffers
+
+(defun revert-buffer-quick (&optional auto-save)
+  "Like `revert-buffer', but asks for less confirmation."
+  (interactive "P")
+  (if (not (buffer-modified-p))
+      (progn (revert-buffer t t) (message "Reverted buffer"))
+    (when (y-or-n-p "Revert buffer with unsaved changes? ")
+      (revert-buffer t t))))
+
+(defun font-lock-update (&optional arg)
+  "Updates the syntax highlighting in this buffer."
+  (interactive "P")
+  (let ((mode major-mode))
+    (when (fboundp mode) (funcall mode))))
+
+(defun load-file (file)
+  "Load the Lisp file named FILE."
+  (interactive "fLoad file: ")
+  (load (expand-file-name file)))
+
+(defun view-file (file)
+  "View FILE: visit it read-only; q goes back to the previous buffer."
+  (interactive "fView file: ")
+  (find-file-read-only file))
+
+(defun view-order-manuals ()
+  "Display information on where the manuals are."
+  (interactive)
+  (info))
+(define info-emacs-manual view-order-manuals)
+
+(defun repeat-complex-command (&optional arg)
+  "Edit and re-evaluate the last command that read arguments."
+  (interactive "p")
+  (let ((text (read-from-minibuffer
+               "Redo: " (or (and (boundp 'extended-command-history)
+                            (car (symbol-value 'extended-command-history)))
+                       ""))))
+    (call-interactively (intern text))))
+
+(defun execute-extended-command-for-buffer ()
+  "Query usefully for a command relevant for the current mode, and run it."
+  (interactive)
+  (execute-extended-command))
+
+(defun ignore (&rest arguments)
+  "Do nothing and return nil."
+  (interactive)
+  nil)
+
+(defun insert-char (character &optional count)
+  "Insert COUNT copies of CHARACTER, read as a hexadecimal code point."
+  (interactive
+   (list (let* ((text (read-string "Insert character (Unicode hex, #o octal or a character): "))
+                (hex (if (string-match "^[uU]\\+" text) (substring text 2) text)))
+           (cond ((= (length text) 1) (string-to-char text))
+                 ((string-match "^[0-9a-fA-F]+$" hex) (string-to-number hex 16))
+                 ((string-match "^#o[0-7]+$" text)
+                  (string-to-number (substring text 2) 8))
+                 ((string-match "^#x[0-9a-fA-F]+$" text)
+                  (string-to-number (substring text 2) 16))
+                 (t (user-error "Invalid character"))))
+         (prefix-numeric-value current-prefix-arg)))
+  (dotimes (i (or count 1)) (insert (char-to-string character))))
+
+(defun untabify (start end &optional arg)
+  "Convert all tabs in region to multiple spaces, preserving columns."
+  (interactive "r")
+  (save-excursion
+    (let ((limit (copy-marker end)))
+      (goto-char start)
+      (while (search-forward "\t" (marker-position limit) t)
+        (let ((column (current-column)))
+          (delete-region (- (point) 1) (point))
+          (insert (make-string (- column (current-column)) ?\s)))))))
+
+(defun tabify (start end &optional arg)
+  "Convert multiple spaces in region to tabs when possible."
+  (interactive "r")
+  (save-excursion
+    (let ((limit (copy-marker end)))
+      (goto-char start)
+      (while (re-search-forward " [ \t]+" (marker-position limit) t)
+        (let* ((last (current-column)) (from (match-beginning 0)) (to (point))
+               (first (progn (goto-char from) (current-column)))
+               (tabs (- (/ last tab-width) (/ first tab-width))))
+          (if (> tabs 0)
+              (progn
+                (delete-region from to)
+                (insert (make-string tabs ?\t)
+                        (make-string (- last (* tab-width (/ last tab-width)))
+                                     ?\s)))
+            (goto-char to)))))))
+
+(defun comment-set-column (&optional arg)
+  "Set the comment column based on point."
+  (interactive "P")
+  (setq comment-column (current-column))
+  (message "Comment column set to %d" comment-column))
+
+(defun add-change-log-entry-other-window ()
+  "Find the change log file in the other window and add an entry for today."
+  (interactive)
+  (let ((file (concat (or (locate-dominating-file default-directory "ChangeLog")
+                          (funcall 'project-root) default-directory)
+                      "ChangeLog"))
+        (name (and (buffer-file-name)
+                   (file-name-nondirectory (buffer-file-name)))))
+    (find-file-other-window file)
+    (goto-char (point-min))
+    (insert (format "%s  %s\n\n\t* %s: \n\n"
+                    (substring (shell-command-to-string "date +%F") 0 10)
+                    (substring (shell-command-to-string "id -un") 0 -1)
+                    (or name "")))
+    (goto-char (- (point) 2))))
+
+(defun ispell-word (&optional following quietly continue region)
+  "Check spelling of word under or before the cursor, with aspell or hunspell."
+  (interactive "P")
+  (let* ((program (or (executable-find "aspell") (executable-find "hunspell")
+                      (user-error "No spell checker: install aspell or hunspell")))
+         (end (save-excursion (unless (eobp) (forward-char 1)) (backward-word 1)
+                              (forward-word 1) (point)))
+         (start (save-excursion (goto-char end) (backward-word 1) (point)))
+         (word (buffer-substring start end))
+         (answer (shell-command-to-string
+                  (concat "echo " (shell-quote-argument word) " | "
+                          (shell-quote-argument program) " -a"))))
+    (cond ((string-match "\n[*+-]" answer) (message "%s is correct" word))
+          ((string-match "\n& [^:\n]*: \\(.*\\)" answer)
+           (let ((choice (completing-read
+                          (format "Replace %s with: " word)
+                          (split-string (match-string 1 answer) ", " t))))
+             (unless (equal choice "")
+               (save-excursion
+                 (delete-region start end) (goto-char start) (insert choice)))))
+          (t (message "%s is misspelled; no suggestions" word)))))
+
+;;; Projects
+
+(defun project-list-buffers (&optional arg)
+  "Display a list of the buffers of the project."
+  (interactive "P")
+  (list-buffers arg))
+
+(defun project-query-replace-regexp (from to)
+  "Query-replace REGEXP in all the files of the project."
+  (interactive (list (read-regexp "Query replace regexp in project")
+                     (read-string "Replace with: ")))
+  (let* ((root (funcall 'project--current))
+         (files (split-string
+                 (cdr (shell-command--run
+                       (concat "git grep -lIE --untracked -e "
+                               (shell-quote-argument from))
+                       nil root))
+                 "\n" t)))
+    (dolist (file files)
+      (find-file (concat root file))
+      (goto-char (point-min))
+      (query-replace-regexp from to))))
+
+(defun project-save-some-buffers (&optional arg)
+  "Save some modified file-visiting buffers."
+  (interactive "P")
+  (save-some-buffers arg))
+
+(defun project-vc-dir ()
+  "Run VC-Dir in the current project's root."
+  (interactive)
+  (vc-dir))
+
+(defun project-execute-extended-command ()
+  "Execute an extended command in project root."
+  (interactive)
+  (funcall 'project--with-root (lambda () (execute-extended-command))))
+
+(defun project-any-command (&optional key)
+  "Run the next command in the current project."
+  (interactive)
+  (let* ((keys (or key (read-key-sequence "[execute in project] ")))
+         (command (key-binding keys)))
+    (unless command (user-error "%s is undefined" keys))
+    (funcall 'project--with-root (lambda () (call-interactively command)))))
+
+;;; More of version control
+
+(defun vc-push (&optional arg)
+  "Push the current branch, showing what Git says."
+  (interactive "P")
+  (when (y-or-n-p "Push the current branch? ")
+    (async-shell-command
+     (format "git -C %s push" (shell-quote-argument (funcall 'vc--root))))))
+
+(defun vc-update (&optional arg)
+  "Update the current branch: `git pull', showing what Git says."
+  (interactive "P")
+  (async-shell-command
+   (format "git -C %s pull --ff-only"
+           (shell-quote-argument (funcall 'vc--root)))))
+(define vc-pull vc-update)
+
+(defun vc-root-log-incoming (&optional remote)
+  "Show the changes that a pull would bring."
+  (interactive)
+  (or (funcall 'vc--show "*vc-incoming*" "log --oneline HEAD..@{upstream}"
+               'vc-log-mode)
+      (message "No incoming changes")))
+
+(defun vc-root-log-outgoing (&optional remote)
+  "Show the changes that a push would send."
+  (interactive)
+  (or (funcall 'vc--show "*vc-outgoing*" "log --oneline @{upstream}..HEAD"
+               'vc-log-mode)
+      (message "No outgoing changes")))
+
+(defun vc-create-branch (name)
+  "Make a branch called NAME and switch to it."
+  (interactive "sNew branch name: ")
+  (funcall 'vc--run (concat "switch -c " (shell-quote-argument name)))
+  (message "Switched to new branch %s" name))
+
+(defun vc--branches ()
+  (split-string (funcall 'vc--run "branch --format=%\\(refname:short\\)") "\n" t))
+
+(defun vc-switch-branch (name)
+  "Switch to the branch NAME."
+  (interactive
+   (list (completing-read
+          "Switch to branch: "
+          (vc--branches))))
+  (funcall 'vc--run (concat "switch " (shell-quote-argument name)))
+  (message "Switched to branch %s" name))
+(define vc-retrieve-tag vc-switch-branch)
+
+(defun vc-create-tag (name)
+  "Make a tag called NAME at the last commit."
+  (interactive "sNew tag name: ")
+  (funcall 'vc--run (concat "tag " (shell-quote-argument name)))
+  (message "Tagged %s" name))
+
+(defun vc-ignore (file)
+  "Ignore FILE: add it to .gitignore."
+  (interactive "sFile or wildcard to ignore: ")
+  (let ((path (concat (funcall 'vc--root) ".gitignore")))
+    (with-current-buffer (find-file-noselect path)
+      (goto-char (point-max))
+      (unless (or (bobp) (bolp)) (insert "\n"))
+      (insert file "\n")
+      (save-buffer))))
+
+(defun vc-revision-other-window (revision)
+  "Visit revision REVISION of the current file in another window."
+  (interactive "sRevision to visit (default is HEAD): ")
+  (let* ((file (or (buffer-file-name)
+                   (user-error "Buffer is not visiting a file")))
+         (root (funcall 'vc--root))
+         (rev (if (equal revision "") "HEAD" revision))
+         (text (funcall 'vc--run
+                        (concat "show "
+                                (shell-quote-argument
+                                 (concat rev ":" (file-relative-name file root))))))
+         (mode major-mode)
+         (buffer (get-buffer-create
+                  (format "%s.~%s~" (file-name-nondirectory file) rev))))
+    (switch-to-buffer-other-window buffer)
+    (%buffer-set-read-only nil)
+    (erase-buffer)
+    (insert text)
+    (goto-char (point-min))
+    (when (fboundp mode) (funcall mode))
+    (set-buffer-modified-p nil)
+    (%buffer-set-read-only t)))
+
+(defun vc-rename-file (old new)
+  "Rename file OLD to NEW both in the working tree and in Git."
+  (interactive "fVC rename file: \nFRename to: ")
+  (funcall 'vc--run (concat "mv -- " (shell-quote-argument (expand-file-name old))
+                            " " (shell-quote-argument (expand-file-name new))))
+  (message "Renamed %s to %s" old new))
+
+(defun vc-delete-file (file)
+  "Delete FILE and mark it as such in Git."
+  (interactive "fVC delete file: ")
+  (when (y-or-n-p (format "Really want to delete %s? "
+                          (file-name-nondirectory file)))
+    (funcall 'vc--run (concat "rm -q -- "
+                              (shell-quote-argument (expand-file-name file))))
+    (message "Deleted %s" file)))
+
+(defun project-other-window-command ()
+  "Run project command, displaying resultant buffer in another window."
+  (interactive)
+  (window--next-command-elsewhere
+   (lambda ()
+     (when (null (cdr (window-list))) (split-window-sensibly))
+     (other-window 1))
+   "project, other-window" "C-x p "))
+
+(defun project-other-frame-command ()
+  "Run project command, displaying resultant buffer in another frame."
+  (interactive)
+  (window--next-command-elsewhere (lambda () (make-frame-command))
+                                  "project, other-frame" "C-x p "))
+
+(defun dired-jump-other-window ()
+  "Like \\[dired-jump] (`dired-jump') but in other window."
+  (interactive)
+  (let ((buffer (current-buffer)) (window (selected-window)))
+    (funcall 'dired-jump)
+    (let ((listing (current-buffer)))
+      (switch-to-buffer buffer)
+      (switch-to-buffer-other-window listing))))
+
+(defun hi-lock-write-interactive-patterns ()
+  "Write interactively added patterns, if any, into buffer at point."
+  (interactive)
+  (when (null hi-lock-interactive-patterns) (user-error "There are no interactive patterns"))
+  (let ((start (point)))
+    (dolist (pattern (reverse hi-lock-interactive-patterns))
+      (insert (format "Hi-lock: ((%S (0 '%s t)))\n" (car pattern) (cdr pattern))))
+    (comment-region start (point))))
+
+(defun hi-lock-find-patterns ()
+  "Add patterns from the current buffer to the list of hi-lock patterns."
+  (interactive)
+  (let ((count 0))
+    (save-excursion
+      (goto-char (point-min))
+      (while (re-search-forward
+              "Hi-lock: (+\\(\"\\(?:[^\"\\\n]\\|\\\\.\\)*\"\\) (0 '\\([-a-z]+\\)" nil t)
+        (let ((regexp (read (match-string 1))) (face (intern (match-string 2))))
+          (highlight-regexp regexp face)
+          (setq count (+ count 1)))))
+    (message "Hi-lock added %d patterns" count)))
+
+(defun vc--mergebase (branch)
+  (format "$(git merge-base %s HEAD)" (shell-quote-argument branch)))
+
+(defun vc--read-branch (prompt)
+  (completing-read prompt (vc--branches) nil t))
+
+(defun vc-diff-mergebase (from &optional to)
+  "Report diffs between the merge base of FROM and the current branch, and it."
+  (interactive (list (vc--read-branch "Diff from merge base with: ")))
+  (or (vc--show "*vc-diff*" (concat "diff " (vc--mergebase from) " HEAD") 'diff-mode)
+      (message "No changes since the merge base")))
+
+(defun vc-log-mergebase (from &optional to)
+  "Show a log of changes since the merge base of FROM and the current branch."
+  (interactive (list (vc--read-branch "Log since merge base with: ")))
+  (or (vc--show "*vc-change-log*" (concat "log " (vc--mergebase from) "..HEAD")
+                'vc-log-mode)
+      (message "No changes since the merge base")))
+
+(defun vc-print-root-branch-log (branch)
+  "Show root log for BRANCH in another window."
+  (interactive (list (vc--read-branch "Branch to log: ")))
+  (vc--show "*vc-change-log*"
+            (concat "log -n 2000 --date=short --pretty=format:'%h  %ad  %an  %s' "
+                    (shell-quote-argument branch))
+            'vc-log-mode))
+
+(defun vc-print-fileset-branch-log (branch)
+  "Show log of the current file for BRANCH in another window."
+  (interactive (list (vc--read-branch "Branch to log: ")))
+  (or (vc--show "*vc-change-log*"
+                (concat "log -n 2000 " (shell-quote-argument branch) " -- " (vc--file))
+                'vc-log-mode)
+      (user-error "This file has no history")))

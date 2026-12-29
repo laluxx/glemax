@@ -9,6 +9,7 @@
 (unless (= (point) 2) (error "down-list did not enter the nested list"))
 (goto-char 8)
 (down-list -1)
-(unless (= (point) 1)
-  (error "negative down-list did not enter the enclosing list"))
+;; As Emacs: backward into the list that ends before point.
+(unless (= (point) 7)
+  (error "negative down-list did not enter the previous list from its end"))
 (display "ok: down-list moves into nested and enclosing lists\n")

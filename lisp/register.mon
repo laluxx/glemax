@@ -1,0 +1,253 @@
+;;; register.mon --- register commands, after register.el  -*- mode: monad -*-
+;;
+;; A register holds a string, a number, a rectangle (a list of strings) or one
+;; of (marker MARKER), (file NAME), (buffer NAME), (kmacro KEYS) and
+;; (windows CONFIGURATION).
+
+(define register-alist nil
+  "Alist of elements (NAME . CONTENTS), one for each register.
+NAME is a character (a number).")
+(define register-separator nil
+  "Register containing the text to put between collected texts, or nil if none.")
+
+(defun get-register (register)
+  "Return contents of register named REGISTER, or nil if none."
+  (cdr (assq register register-alist)))
+
+(defun set-register (register value)
+  "Set contents of register named REGISTER to VALUE, and return VALUE."
+  (setq register-alist
+        (cons (cons register value)
+              (filter (lambda (entry) (not (eq (car entry) register)))
+                      register-alist)))
+  value)
+
+(defun register-read-with-preview (prompt)
+  "Read and return a register name.
+Prompt with the string PROMPT."
+  (let ((key (read-key prompt)))
+    (message nil)
+    (cond ((member key '("C-g" "ESC")) (signal 'quit nil))
+          ((equal key "SPC") 32)
+          ((= (length key) 1) (string-to-char key))
+          ((string-match "^C-\\([a-z]\\)$" key)
+           (- (string-to-char (match-string 1 key)) 96))
+          (t (user-error "Non-character input-event")))))
+
+(defun register--describe-key (register)
+  (cond ((< register 27) (concat "C-" (char-to-string (+ register 96))))
+        ((= register 32) "SPC")
+        (t (char-to-string register))))
+
+(defun point-to-register (register &optional arg)
+  "Store current location of point in REGISTER.
+With prefix argument ARG, store current window configuration.
+Use \\[jump-to-register] to go to that location or restore that configuration.
+Argument is a character, the name of the register."
+  (interactive (list (register-read-with-preview "Point to register: ")
+                     current-prefix-arg))
+  (set-register register
+                (if arg
+                    (list 'windows (current-window-configuration))
+                  (list 'marker (copy-marker (point))))))
+
+(defun window-configuration-to-register (register &optional arg)
+  "Store the window configuration of the selected frame in REGISTER.
+Use \\[jump-to-register] to restore the configuration.
+Argument is a character, the name of the register."
+  (interactive (list (register-read-with-preview
+                      "Window configuration to register: ")
+                     current-prefix-arg))
+  (set-register register (list 'windows (current-window-configuration))))
+
+(defun buffer-to-register (register)
+  "Insert this buffer in REGISTER.
+To visit the buffer, use \\[jump-to-register]."
+  (interactive (list (register-read-with-preview "Buffer to register: ")))
+  (set-register register (list 'buffer (buffer-name))))
+
+(defun file-to-register (file-name register)
+  "Insert FILE-NAME into REGISTER.
+To visit the file, use \\[jump-to-register]."
+  (interactive (list (or (buffer-file-name) (user-error "Not visiting a file"))
+                     (register-read-with-preview "File to register: ")))
+  (set-register register (list 'file file-name)))
+
+(defun kmacro-to-register (register)
+  "Store the last keyboard macro in register REGISTER."
+  (interactive (list (register-read-with-preview "Save to register: ")))
+  (set-register register (list 'kmacro last-kbd-macro)))
+
+(defun jump-to-register (register &optional delete)
+  "Go to location stored in REGISTER, or restore configuration stored there.
+Push the mark if going to the location moves point.
+If the register contains a file name, find that file.
+If the register references a buffer, switch to that buffer.
+If the register contains a window configuration, restore it.
+First argument REGISTER is a character, the name of the register."
+  (interactive (list (register-read-with-preview "Jump to register: ")
+                     current-prefix-arg))
+  (let* ((value (get-register register))
+         (kind (and (consp value) (car value))))
+    (cond ((eq kind 'marker)
+           (let ((marker (cadr value)))
+             (unless (buffer-live-p (marker-buffer marker))
+               (user-error "That register's buffer no longer exists"))
+             (unless (and (eq (marker-buffer marker) (current-buffer))
+                          (= (marker-position marker) (point)))
+               (push-mark))
+             (switch-to-buffer (marker-buffer marker))
+             (goto-char (marker-position marker))))
+          ((eq kind 'windows) (set-window-configuration (cadr value)))
+          ((eq kind 'file) (find-file (cadr value)))
+          ((eq kind 'buffer) (switch-to-buffer (cadr value)))
+          ((eq kind 'kmacro) (execute-kbd-macro (cadr value) 1))
+          ((null value) (user-error "Register is empty"))
+          (t (user-error "Register doesn't contain a buffer position or configuration")))))
+(define register-to-point jump-to-register)
+
+(defun number-to-register (number register)
+  "Store NUMBER in REGISTER.
+REGISTER is a character, the name of the register.
+If NUMBER is nil, a decimal number is read from the buffer
+at point, and point moves to the end of that number.
+Interactively, NUMBER is the prefix arg (none means nil)."
+  (interactive (list current-prefix-arg
+                     (register-read-with-preview "Number to register: ")))
+  (set-register register
+                (cond (number (prefix-numeric-value number))
+                      ((looking-at "[ \t\n]*-?[0-9]+")
+                       (goto-char (match-end 0))
+                       (string-to-number (match-string 0)))
+                      (t 0))))
+
+(defun register--separator ()
+  (let ((text (and register-separator (get-register register-separator))))
+    (if (stringp text) text "")))
+
+(defun append-to-register (register start end &optional delete-flag)
+  "Append region of text between START and END to REGISTER.
+If DELETE-FLAG is non-nil (interactively, prefix arg), delete the region
+after appending."
+  (interactive (list (register-read-with-preview "Append to register: ")
+                     (region-beginning) (region-end) current-prefix-arg))
+  (let ((old (get-register register)) (text (buffer-substring start end)))
+    (set-register register
+                  (cond ((null old) text)
+                        ((stringp old) (concat old (register--separator) text))
+                        (t (user-error "Register does not contain text")))))
+  (if delete-flag (delete-region start end) (deactivate-mark)))
+
+(defun prepend-to-register (register start end &optional delete-flag)
+  "Prepend region of text between START and END to REGISTER.
+If DELETE-FLAG is non-nil (interactively, prefix arg), delete the region
+after prepending."
+  (interactive (list (register-read-with-preview "Prepend to register: ")
+                     (region-beginning) (region-end) current-prefix-arg))
+  (let ((old (get-register register)) (text (buffer-substring start end)))
+    (set-register register
+                  (cond ((null old) text)
+                        ((stringp old) (concat text (register--separator) old))
+                        (t (user-error "Register does not contain text")))))
+  (if delete-flag (delete-region start end) (deactivate-mark)))
+
+(defun increment-register (prefix register)
+  "Augment contents of REGISTER using PREFIX.
+Interactively, PREFIX is the raw prefix argument.
+
+If REGISTER contains a number, add `prefix-numeric-value' of
+PREFIX to it.
+
+If REGISTER is empty or if it contains text, call
+`append-to-register' with `delete-flag' set to PREFIX."
+  (interactive (list current-prefix-arg
+                     (register-read-with-preview "Increment register: ")))
+  (let ((value (get-register register)))
+    (cond ((numberp value)
+           (set-register register (+ value (prefix-numeric-value prefix))))
+          ((or (null value) (stringp value))
+           (append-to-register register (region-beginning) (region-end) prefix))
+          (t (user-error "Register does not contain a number or text")))))
+
+(defun copy-to-register (register start end &optional delete-flag)
+  "Copy region of text between START and END into REGISTER.
+If DELETE-FLAG is non-nil (interactively, prefix arg), delete the region
+after copying."
+  (interactive (list (register-read-with-preview "Copy to register: ")
+                     (region-beginning) (region-end) current-prefix-arg))
+  (set-register register (buffer-substring start end))
+  (if delete-flag (delete-region start end) (deactivate-mark)))
+
+(defun copy-rectangle-to-register (register start end &optional delete-flag)
+  "Copy rectangular region of text between START and END into REGISTER.
+If DELETE-FLAG is non-nil (interactively, prefix arg), delete the region
+after copying.
+To insert this register into a buffer, use \\[insert-register]."
+  (interactive (list (register-read-with-preview "Copy rectangle to register: ")
+                     (region-beginning) (region-end) current-prefix-arg))
+  (set-register register (if delete-flag
+                             (delete-extract-rectangle start end)
+                           (extract-rectangle start end)))
+  (deactivate-mark))
+
+(defun insert-register (register &optional arg)
+  "Insert contents of REGISTER at point.
+REGISTER is a character, the name of the register.
+Normally puts point before and mark after the inserted text, but
+if optional second argument ARG is non-nil, puts mark before and
+point after.  Interactively, ARG is nil if prefix arg is supplied,
+and t otherwise."
+  (interactive (list (register-read-with-preview "Insert register: ")
+                     (not current-prefix-arg)))
+  (push-mark)
+  (let ((value (get-register register)))
+    (cond ((stringp value) (insert value))
+          ((numberp value) (insert (number-to-string value)))
+          ((and (consp value) (stringp (car value))) (insert-rectangle value))
+          ((and (consp value) (eq (car value) 'marker))
+           (insert (number-to-string (marker-position (cadr value)))))
+          (t (user-error "Register does not contain text"))))
+  (unless arg (exchange-point-and-mark)))
+
+(defun register--describe (register value)
+  (let ((kind (and (consp value) (car value))))
+    (concat
+     "Register " (register--describe-key register) " contains "
+     (cond ((numberp value) (number-to-string value))
+           ((stringp value) (concat "the text:\n" value))
+           ((stringp kind)
+            (concat "the rectangle:\n" (mapconcat 'identity value "\n")))
+           ((eq kind 'marker)
+            (if (buffer-live-p (marker-buffer (cadr value)))
+                (format "a buffer position:\n    buffer %s, position %d"
+                        (buffer-name (marker-buffer (cadr value)))
+                        (marker-position (cadr value)))
+              "a marker in no buffer"))
+           ((eq kind 'windows) "a window configuration.")
+           ((eq kind 'file) (format "the file \"%s\"." (cadr value)))
+           ((eq kind 'buffer) (format "the buffer \"%s\"." (cadr value)))
+           ((eq kind 'kmacro) (concat "a keyboard macro:\n   " (cadr value)))
+           (t "nothing")))))
+
+(defun view-register (register)
+  "Display what is contained in register named REGISTER.
+The Lisp value REGISTER is a character."
+  (interactive (list (register-read-with-preview "View register: ")))
+  (if (null (get-register register))
+      (message "Register %s is empty" (register--describe-key register))
+    (let ((buffer (get-buffer-create "*Output*"))
+          (text (register--describe register (get-register register))))
+      (with-current-buffer buffer (erase-buffer) (insert text))
+      (display-buffer buffer))))
+
+(defun list-registers ()
+  "Display a list of nonempty registers saying briefly what they contain."
+  (interactive)
+  (let ((buffer (get-buffer-create "*Output*"))
+        (entries (sort (filter cdr register-alist)
+                       (lambda (a b) (< (car a) (car b))))))
+    (with-current-buffer buffer
+      (erase-buffer)
+      (dolist (entry entries)
+        (insert (register--describe (car entry) (cdr entry)) "\n")))
+    (display-buffer buffer)))

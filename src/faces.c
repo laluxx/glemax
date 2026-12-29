@@ -1597,7 +1597,7 @@ static Lisp lisp_face_foreground(Lisp name) {
   return lisp_from_locale_string(buf);
 }
 
-static const char *face_name_from_id(int id) {
+const char *face_name_from_id(int id) {
   for (size_t i = 0; face_names[i].name; i++)
     if (face_names[i].id == id)
       return face_names[i].name;
@@ -1616,6 +1616,19 @@ static Lisp lisp_face_background(Lisp name) {
   char buf[22];
   color_to_srgb_string(face->bg, buf);
   return lisp_from_locale_string(buf);
+}
+
+/* For Lisp: there is one frame, and a face has all it inherits. */
+static Lisp face_foreground(Lisp name, Lisp frame, Lisp inherit) {
+  (void)frame;
+  (void)inherit;
+  return lisp_face_foreground(name);
+}
+
+static Lisp face_background(Lisp name, Lisp frame, Lisp inherit) {
+  (void)frame;
+  (void)inherit;
+  return lisp_face_background(name);
 }
 
 static Lisp lisp_face_id_from_name(Lisp name) {
@@ -1822,8 +1835,10 @@ static char *extract_key(Lisp key) {
   return NULL;
 }
 
-static Lisp lisp_face_attribute(Lisp name, Lisp attribute, Lisp rest) {
-  (void)rest;
+static Lisp lisp_face_attribute(Lisp name, Lisp attribute, Lisp frame,
+                                Lisp inherit) {
+  (void)frame;
+  (void)inherit;
   char *face_name = lisp_to_c_string(name);
   char *key = extract_key(attribute);
   Face *face = face_name ? get_named_face(face_name) : NULL;
@@ -2047,6 +2062,50 @@ static Lisp lisp_set_face_attribute(Lisp name, Lisp frame, Lisp rest) {
   return LISP_UNSPECIFIED;
 }
 
+int anonymous_face(Lisp attributes) {
+  /* Lists do not change, so the same one always means the same face. */
+  static struct {
+    Lisp attributes;
+    int id;
+  } known[128];
+  size_t slot = ((uintptr_t)attributes >> 4) % (sizeof(known) / sizeof(*known));
+  if (known[slot].attributes == attributes)
+    return known[slot].id;
+  char *name = lisp_write_to_string(attributes);
+  int id = face_id_from_name(name);
+  if (id < 0) {
+    Lisp symbol = lisp_symbol(name);
+    /* What it inherits comes first: a height can be relative to it. */
+    for (int pass = 0; pass < 2; pass++)
+      for (Lisp at = attributes;
+           lisp_is_pair(at) && lisp_is_pair(lisp_cdr_borrowed(at));
+           at = lisp_cdr_borrowed(lisp_cdr_borrowed(at))) {
+        char *key = extract_key(lisp_car_borrowed(at));
+        bool inherits = key && strcmp(key, "inherit") == 0;
+        free(key);
+        if (inherits != (pass == 0))
+          continue;
+        Lisp value = lisp_car_borrowed(lisp_cdr_borrowed(at));
+        if (inherits && lisp_is_pair(value))
+          value = lisp_car_borrowed(value);
+        Lisp pair = lisp_list2(lisp_car_borrowed(at), value);
+        Lisp done = lisp_set_face_attribute(symbol, LISP_NIL, pair);
+        lisp_drop(&done);
+        lisp_drop(&pair);
+      }
+    lisp_drop(&symbol);
+    id = face_id_from_name(name);
+    if (id < 0)
+      id = FACE_DEFAULT;
+  }
+  free(name);
+  if (known[slot].attributes)
+    lisp_drop(&known[slot].attributes);
+  known[slot].attributes = lisp_own(attributes);
+  known[slot].id = id;
+  return id;
+}
+
 /// defface
 
 static Lisp defface_spec_to_plist(Lisp spec) {
@@ -2210,8 +2269,8 @@ void init_face_bindings(void) {
                       lisp_set_face_foreground);
   lisp_c_define_gsubr("set-face-background!", 2, 0, 0,
                       lisp_set_face_background);
-  lisp_c_define_gsubr("face-foreground", 1, 0, 0, lisp_face_foreground);
-  lisp_c_define_gsubr("face-background", 1, 0, 0, lisp_face_background);
+  lisp_c_define_gsubr("face-foreground", 1, 2, 0, face_foreground);
+  lisp_c_define_gsubr("face-background", 1, 2, 0, face_background);
   lisp_c_define_gsubr("face-id-from-name", 1, 0, 0, lisp_face_id_from_name);
   lisp_c_define_gsubr("face-names", 0, 0, 0, lisp_face_names);
   lisp_c_define_gsubr("face-shader-id", 1, 0, 0, lisp_face_shader_id);
@@ -2222,7 +2281,7 @@ void init_face_bindings(void) {
                       lisp_face_shader_on_delete);
   lisp_c_define_gsubr("face-shader-target", 1, 0, 0, lisp_face_shader_target);
   lisp_c_define_gsubr("face-shader-params", 1, 0, 0, lisp_face_shader_params);
-  lisp_c_define_gsubr("face-attribute", 2, 1, 0, lisp_face_attribute);
+  lisp_c_define_gsubr("face-attribute", 2, 2, 0, lisp_face_attribute);
   lisp_c_define_gsubr("%defface", 2, 1, 0, lisp_defface_impl);
   /* Migrated Scheme libraries use the public spelling directly. */
   lisp_c_define_gsubr("defface", 2, 1, 0, lisp_defface_impl);

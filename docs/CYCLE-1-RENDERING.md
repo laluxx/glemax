@@ -24,7 +24,8 @@ and then remove avoidable work from `draw_buffer()` before doing wider cleanup.
 
 ## Changes
 
-- Rendering is uncapped by default again.  `GLEMAX_MAX_FPS=N` explicitly opts
+- (Superseded: see "Rendering boundary" in `ARCHITECTURE.md`; the editor now draws only
+  what changed.) Rendering is uncapped by default again.  `GLEMAX_MAX_FPS=N` explicitly opts
   into a ceiling; timer cadence is separately controlled by `GLEMAX_TIMER_HZ`.
 - Added `RenderFontCache`: buffer scale is resolved once per draw and scaled
   fonts are cached by face id for the frame.

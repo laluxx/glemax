@@ -164,73 +164,21 @@
   "Face used for write permission indicators.")
 (define diredfl-write-priv 'diredfl-write-priv)
 
-(define (diredfl--face-member? face)
-  (if (memq face diredfl--faces) t f))
-
-(define (diredfl--remove-faces value)
-  "Remove Diredfl faces from VALUE while preserving every other face."
-  (cond
-   [(diredfl--face-member? value) f]
-   [(pair? value)
-    (let* ([left (diredfl--remove-faces (car value))]
-           [right (diredfl--remove-faces (cdr value))])
-      (cond [(not left) right]
-            [(not right) left]
-            [else (cons left right)]))]
-   [else value]))
-
-(define (diredfl--has-face? value face)
-  (or (eq? value face)
-      (and (pair? value)
-           (or (diredfl--has-face? (car value) face)
-               (diredfl--has-face? (cdr value) face)))))
-
 (define (diredfl--add-face start end face)
-  "Add FACE to [START, END), preserving other text-property faces."
-  (let ([pos start])
-    (while (< pos end)
-      (let ([old (get-text-property pos 'face)])
-        (unless (diredfl--has-face? old face)
-          (put-text-property pos (+ pos 1) 'face
-                             (if old (cons face old) face))))
-      (set! pos (+ pos 1)))))
+  "Add FACE to [START, END), before its other faces."
+  (when (< start end)
+    (add-face-text-property start end face)))
 
 (define (diredfl--clear-range start end)
-  (let ([pos start])
-    (while (< pos end)
-      (let* ([old (get-text-property pos 'face)]
-             [new (diredfl--remove-faces old)])
-        (unless (equal? old new)
-          (put-text-property pos (+ pos 1) 'face new)))
-      (set! pos (+ pos 1)))))
+  "Remove only the faces of Diredfl from [START, END)."
+  (remove-faces start end diredfl--faces))
 
 (define (diredfl--clear)
-  "Remove only Diredfl-owned faces from the current buffer."
-  (let ([pos 0] [limit (buffer-size-current)])
-    (while (< pos limit)
-      (let* ([old (get-text-property pos 'face)]
-             [new (diredfl--remove-faces old)])
-        (unless (equal? old new)
-          (put-text-property pos (+ pos 1) 'face new)))
-      (set! pos (+ pos 1)))))
+  "Remove only the faces of Diredfl from the current buffer."
+  (diredfl--clear-range 0 (point-max)))
 
 (define (diredfl--enabled-p)
   (eq? (buffer-local-value 'diredfl--enabled (current-buffer)) t))
-
-(define (diredfl--field-start line field)
-  "Return the beginning of FIELD in LINE, or nil."
-  (dired--skip-fields line field))
-
-(define (diredfl--field-end line start)
-  (let ([at start] [length (string-length line)])
-    (while (and (< at length)
-                (not (char=? (string-ref line at) (Char 32)))
-                (not (char=? (string-ref line at) (Char 9))))
-      (set! at (+ at 1)))
-    at))
-
-(define (diredfl--contains-switch? switches char)
-  (string-contains? switches (String char)))
 
 (define (diredfl--matching-suffix name extensions)
   (letrec ([find (lambda (items)
@@ -256,185 +204,147 @@
             (diredfl--matching-suffix name diredfl-compressed-extensions)
             f))))
 
-(define (diredfl--style-permissions line line-start)
-  (let* ([switches (buffer-local-value 'dired-actual-switches (current-buffer))]
-         [extras (+ (if (diredfl--contains-switch? switches (Char 105)) 1 0)
-                    (if (diredfl--contains-switch? switches (Char 115)) 1 0))]
-         [mode-field (+ extras (dired--entry-mark-field-count line))]
-         [mode-start (diredfl--field-start line mode-field)])
-    (when mode-start
-      (let ([mode-end (diredfl--field-end line mode-start)])
-        (when (>= (- mode-end mode-start) 10)
-          (let ([kind (string-ref line mode-start)])
-            (cond
-             [(char=? kind (Char 100))
-              (diredfl--add-face (+ line-start mode-start)
-                                 (+ line-start mode-start 1)
-                                 'diredfl-dir-priv)]
-             [(char=? kind (Char 108))
-              (diredfl--add-face (+ line-start mode-start)
-                                 (+ line-start mode-start 1)
-                                 'diredfl-link-priv)]
-             [(string-contains? "bcsp" (String kind))
-              (diredfl--add-face (+ line-start mode-start)
-                                 (+ line-start mode-start 1)
-                                 'diredfl-rare-priv)])
-            (let ([index 0])
-              (while (< index 9)
-                (let* ([at (+ mode-start index 1)]
-                       [ch (string-ref line at)]
-                       [face
-                        (cond
-                         [(char=? ch (Char 114)) 'diredfl-read-priv]
-                         [(char=? ch (Char 119)) 'diredfl-write-priv]
-                         [(char=? ch (Char 120)) 'diredfl-exec-priv]
-                         [(or (char=? ch (Char 108))
-                              (char=? ch (Char 115))
-                              (char=? ch (Char 83))
-                              (char=? ch (Char 116))
-                              (char=? ch (Char 84))) 'diredfl-other-priv]
-                         [(char=? ch (Char 45)) 'diredfl-no-priv]
-                         [else f])])
-                  (when face
-                    (diredfl--add-face (+ line-start at)
-                                       (+ line-start at 1) face))
-                  (set! index (+ index 1)))))))))))
+(define (diredfl--kind-face kind)
+  "Return the face of the first character of the permissions, KIND."
+  (cond
+   [(string=? kind "d") 'diredfl-dir-priv]
+   [(string=? kind "l") 'diredfl-link-priv]
+   [(string=? kind "-") 'diredfl-no-priv]
+   [else 'diredfl-rare-priv]))
 
-(define (diredfl--style-name line-start line name-start directory)
-  (let* ([name-with-tag (substring line name-start)]
-         [arrow (dired--symlink-arrow-position name-with-tag)]
-         [source-end (if arrow arrow (string-length name-with-tag))]
+(define (diredfl--permission-face character)
+  (cond
+   [(string=? character "r") 'diredfl-read-priv]
+   [(string=? character "w") 'diredfl-write-priv]
+   [(string=? character "x") 'diredfl-exec-priv]
+   [(string=? character "-") 'diredfl-no-priv]
+   [else 'diredfl-other-priv]))
+
+(define diredfl--known-permissions '()
+  "The spans of the permissions seen so far, as (PERMISSIONS SPAN...).")
+
+(define (diredfl--permission-spans permissions)
+  "Return a (START END FACE) for each of the PERMISSIONS."
+  (let ([known (assoc permissions diredfl--known-permissions)])
+    (if known
+        (cdr known)
+        (letrec ([spans (lambda (at)
+                   (if (= at 10)
+                       '()
+                       (cons (list at (+ at 1)
+                                   (diredfl--permission-face
+                                    (substring permissions at (+ at 1))))
+                             (spans (+ at 1)))))])
+          (let ([found (cons (list 0 1 (diredfl--kind-face
+                                        (substring permissions 0 1)))
+                             (spans 1))])
+            (setq diredfl--known-permissions
+                  (cons (cons permissions found) diredfl--known-permissions))
+            found)))))
+
+(define (diredfl--name-spans name start)
+  "Return the spans of the file NAME that begins at START of its row."
+  (let* ([arrow (dired--symlink-arrow-position name)]
+         [source-end (if arrow arrow (string-length name))]
          [tagged (and (> source-end 0)
-                      (char=? (string-ref name-with-tag (- source-end 1))
-                              (Char 42)))]
+                      (string=? (substring name (- source-end 1) source-end) "*"))]
          [bare-end (if tagged (- source-end 1) source-end)]
-         [basename (substring name-with-tag 0 bare-end)]
-         [full-name-end (+ name-start source-end)]
-         [ignored (diredfl--ignored-suffix basename)]
+         [basename (substring name 0 bare-end)]
          [compressed (diredfl--matching-suffix
-                      basename diredfl-compressed-extensions)])
-    (diredfl--add-face
-     (+ line-start name-start)
-     (+ line-start (+ name-start bare-end))
-     (if (and compressed (not diredfl-ignore-compressed-flag))
-         'diredfl-compressed-file-name
-         'diredfl-file-name))
-    (when (and ignored (not directory))
-      (diredfl--add-face (+ line-start name-start)
-                         (+ line-start (+ name-start bare-end))
-                         'diredfl-ignored-file-name))
-    (when arrow
-      (diredfl--add-face (+ line-start name-start)
-                         (+ line-start (+ name-start arrow))
-                         'diredfl-symlink))
-    (when (and (> bare-end 0) compressed)
-      (diredfl--add-face
-       (+ line-start name-start (- bare-end (string-length compressed)))
-       (+ line-start name-start bare-end)
-       'diredfl-compressed-file-suffix))
-    (when (and (> bare-end 0) (not compressed))
-      (let ([dot (string-rindex basename (Char 46))])
-        (when (and (>= dot 0) (> dot 0)
-                   (not (string-contains? (substring basename dot) "/")))
-          (diredfl--add-face (+ line-start name-start dot)
-                             (+ line-start name-start bare-end)
-                             'diredfl-file-suffix))))
-    (when tagged
-      (diredfl--add-face (+ line-start name-start bare-end)
-                         (+ line-start full-name-end)
-                         'diredfl-executable-tag))))
+                      basename diredfl-compressed-extensions)]
+         [suffix (if compressed
+                     (- bare-end (string-length compressed))
+                     (string-rindex basename (Char 46)))]
+         [end (+ start bare-end)])
+    (append
+     (list (list start end
+                 (if (and compressed (not diredfl-ignore-compressed-flag))
+                     'diredfl-compressed-file-name
+                     'diredfl-file-name)))
+     (if (diredfl--ignored-suffix basename)
+         (list (list start end 'diredfl-ignored-file-name))
+         '())
+     (if arrow (list (list start (+ start arrow) 'diredfl-symlink)) '())
+     (if (and suffix (> suffix 0))
+         (list (list (+ start suffix) end
+                     (if compressed
+                         'diredfl-compressed-file-suffix
+                         'diredfl-file-suffix)))
+         '())
+     (if tagged
+         (list (list end (+ start source-end) 'diredfl-executable-tag))
+         '()))))
 
-(define (diredfl--style-number-and-date-fields line-start line mark-fields extras)
-  (let ([field mark-fields])
-    (while (< field (+ mark-fields extras))
-      (let ([start (diredfl--field-start line field)])
-        (when start
-          (diredfl--add-face (+ line-start start)
-                             (+ line-start (diredfl--field-end line start))
-                             'diredfl-number)))
-      (set! field (+ field 1))))
-  (let ([field (+ mark-fields extras 1)])
-    (while (<= field (+ mark-fields extras 7))
-      (let ([start (diredfl--field-start line field)])
-        (when start
-          (let ([end (diredfl--field-end line start)])
-            (cond
-             [(or (= field (+ mark-fields extras 1))
-                  (= field (+ mark-fields extras 4)))
-              (diredfl--add-face (+ line-start start) (+ line-start end)
-                                 'diredfl-number)]
-             [(and (>= field (+ mark-fields extras 5))
-                   (<= field (+ mark-fields extras 7)))
-              (diredfl--add-face (+ line-start start) (+ line-start end)
-                                 'diredfl-date-time)]))))
-      (set! field (+ field 1)))))
+(define (diredfl--mark-spans mark name-start length)
+  "Return the spans for a row with MARK in its first column."
+  (cond
+   [(string=? mark " ") '()]
+   [(string=? mark "D")
+    (list (list 0 1 'diredfl-deletion)
+          (list name-start length 'diredfl-deletion-file-name))]
+   [else
+    (list (list 0 length 'diredfl-flag-mark-line)
+          (list 0 1 'diredfl-flag-mark))]))
 
-(define (diredfl--style-row-marks line-start line length name-start)
-  (let ([flag (string-ref line 0)])
-    (cond
-     [(char=? flag (Char 68))
-      (diredfl--add-face line-start (+ line-start 1) 'diredfl-deletion)
-      (diredfl--add-face (+ line-start name-start) (+ line-start length)
-                         'diredfl-deletion-file-name)]
-     [(not (char=? flag (Char 32)))
-      (diredfl--add-face line-start (+ line-start length)
-                         'diredfl-flag-mark-line)
-      (diredfl--add-face line-start (+ line-start 1) 'diredfl-flag-mark)])))
+(define diredfl--row
+  (string-append
+   "\\`.\\([ \t]*[0-9.,]+[KMGTPE]?\\(?:[ \t]+[0-9.,]+[KMGTPE]?\\)?\\)?"
+   "[ \t]*\\([-bcdlpsD][-rwxsStTl]\\{9\\}\\)[^ \t]*"     ; permissions
+   "[ \t]+\\([0-9]+\\)[ \t]+[^ \t]+[ \t]+[^ \t]+"          ; links, owner, group
+   "[ \t]+\\([0-9.,]+[KMGTPE]?\\)"                          ; size
+   "[ \t]+\\([^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+\\)[ \t]+") ; time
+  "Regexp for the part of a row before the file name.")
 
 (define (diredfl--style-row line-start line)
   "Apply the Diredfl rules to one rendered listing row."
-  (let* ([length (string-length line)]
-         [switches (buffer-local-value 'dired-actual-switches (current-buffer))]
-         [extras (+ (if (diredfl--contains-switch? switches (Char 105)) 1 0)
-                    (if (diredfl--contains-switch? switches (Char 115)) 1 0))]
-         [mark-fields (dired--entry-mark-field-count line)]
-         [name-start (dired--skip-fields line (+ 8 extras mark-fields))])
-    (when (and (> length 1) name-start (< name-start length))
-      (let* ([mode-start (diredfl--field-start line (+ extras mark-fields))]
-             [directory (and mode-start
-                             (char=? (string-ref line mode-start)
-                                     (Char 100)))])
-        (diredfl--style-name line-start line name-start directory)
-        (when directory
-          (let* ([name-with-tag (substring line name-start)]
-                 [arrow (dired--symlink-arrow-position name-with-tag)]
-                 [source-end (if arrow arrow (string-length name-with-tag))]
-                 [bare-end (if (and (> source-end 0)
-                                    (char=? (string-ref name-with-tag
-                                                        (- source-end 1))
-                                            (Char 42)))
-                               (- source-end 1)
-                               source-end)])
-            (diredfl--add-face (+ line-start name-start)
-                               (+ line-start (+ name-start bare-end))
-                               'diredfl-dir-name)))
-        (diredfl--style-number-and-date-fields
-         line-start line mark-fields extras)
-        (diredfl--style-permissions line line-start)
-        (diredfl--style-row-marks line-start line length name-start)))))
+  (when (string-match diredfl--row line)
+    (let* ([length (string-length line)]
+           [name-start (match-end 0)]
+           [mode-start (match-beginning 2)]
+           [extras (match-end 1)]
+           [columns (list (list 1 (if extras extras 1) 'diredfl-number)
+                          (list (match-beginning 3) (match-end 3) 'diredfl-number)
+                          (list (match-beginning 4) (match-end 4) 'diredfl-number)
+                          (list (match-beginning 5) (match-end 5)
+                                'diredfl-date-time))]
+           [permissions (substring line mode-start (+ mode-start 10))])
+      ;; Its rules take the place of the faces that Dired gave the name.
+      (remove-text-properties (+ line-start name-start) (+ line-start length)
+                              '(face nil))
+      (add-face-spans (+ line-start mode-start)
+                      (diredfl--permission-spans permissions))
+      (add-face-spans
+       line-start
+       (append columns
+               (if (string-prefix? "d" permissions)
+                   (list (list name-start length 'diredfl-dir-name))
+                   (diredfl--name-spans (substring line name-start) name-start))
+               (diredfl--mark-spans (substring line 0 1) name-start length))))))
+
+(define (diredfl--style-rows)
+  "Apply the rules to every row of a buffer without faces of Diredfl."
+  (let ([saved-point (point)])
+    (goto-char 0)
+    (while (< (point) (point-max))
+      (let* ([start (line-beginning-position)]
+             [end (line-end-position)]
+             [line (buffer-substring start end)])
+        (cond
+         [(string-prefix? "  /" line)
+          (diredfl--add-face start end 'diredfl-dir-heading)]
+         [(or (string-prefix? "  wildcard" line)
+              (string-prefix? "  (No match)" line))
+          (put-text-property start end 'face 'default)]
+         [(dired--listing-line-p line)
+          (diredfl--style-row start line)])
+        (goto-char (if (< end (point-max)) (+ end 1) end))))
+    (goto-char saved-point)))
 
 (define (diredfl-refresh)
   "Refresh Diredfl's fontification in the current Dired buffer."
   (when (diredfl--enabled-p)
     (diredfl--clear)
-    (let ([saved-point (point)])
-      (goto-char 0)
-      (while (< (point) (point-max))
-        (let* ([start (line-beginning-position)]
-               [end (line-end-position)]
-               [line (buffer-substring start end)])
-          (cond
-           [(and (string-prefix? "  " line)
-                 (> (string-length line) 2)
-                 (string-suffix? ":" line))
-            (diredfl--add-face start end 'diredfl-dir-heading)]
-           [(or (string-prefix? "  wildcard" line)
-                (string-prefix? "  (No match)" line))
-            (put-text-property start end 'face 'default)]
-           [(dired--listing-line-p line)
-            (diredfl--style-row start line)])
-          (goto-char (if (< end (point-max)) (+ end 1) end))))
-      (goto-char saved-point))))
+    (diredfl--style-rows)))
 
 (define (diredfl--mark-changed)
   "Refresh Diredfl's mark styling for the current entry."
@@ -446,7 +356,7 @@
       (diredfl--style-row start line))))
 
 (define (diredfl--after-readin)
-  (diredfl-refresh))
+  (when (diredfl--enabled-p) (diredfl--style-rows)))
 
 (define diredfl-mode
   (lambda (. args)
@@ -458,13 +368,15 @@ zero or a negative argument disables it."
           (if (or (nil? args) (nil? (car args)))
               (not (diredfl--enabled-p))
               (and (Number? (car args)) (> (car args) 0))))
+    (setq dired--styled-elsewhere (diredfl--enabled-p))
     (if (diredfl--enabled-p)
         (begin
           (enable-minor-mode 'diredfl-mode (current-buffer))
           (diredfl-refresh))
         (begin
           (disable-minor-mode 'diredfl-mode (current-buffer))
-          (diredfl--clear)))
+          (diredfl--clear)
+          (dired--apply-name-faces)))
     (diredfl--enabled-p)))
 
 (define (diredfl--dired-mode-hook)

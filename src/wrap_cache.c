@@ -29,34 +29,55 @@ static bool add_break(Breaks *breaks, size_t position) {
 }
 
 /* Add the breaks between START, the beginning of a line, and END. */
-static bool find_breaks(Buffer *buffer, Font *font, float width, size_t start,
+static bool find_breaks(Buffer *buffer, Font *plain, float width, size_t start,
                         size_t end, Breaks *breaks) {
   float ascii[128];
   for (uint32_t c = ' '; c < 128; c++) {
-    Character *info = font_get_character(font, c);
+    Character *info = font_get_character(plain, c);
     ascii[c] = info ? info->ax : 0.0f;
   }
+  index_tall_text(buffer);
+  Visibility visibility = visibility_of(buffer);
+  TextLayout layout = text_layout(buffer);
+  Font *font = plain;
+  size_t font_end = start, look = visibility.used ? start : SIZE_MAX;
   float x = 0.0f;
   uint32_t character;
   rope_iter_t text;
   rope_iter_init(&text, buffer->rope, start);
   bool ok = true;
-  for (size_t at = start;
-       ok && at < end && rope_iter_next_char(&text, &character); at++) {
+  for (size_t at = start; ok && at < end; at++) {
+    if (at >= look) {
+      bool dots;
+      size_t visible = hidden_end(&visibility, at, &dots);
+      if (visible > at) {
+        if (dots)
+          x += ellipsis_width(buffer, font);
+        at = visible;
+        if (at >= end)
+          break;
+        rope_iter_destroy(&text);
+        rope_iter_init(&text, buffer->rope, at);
+      }
+      look = next_hidden(&visibility, at, end);
+    }
+    if (at >= font_end)
+      font = font_of_text(buffer, at, plain, &font_end);
+    if (!rope_iter_next_char(&text, &character))
+      break;
     if (character == '\n') {
       x = 0.0f;
       continue;
     }
-    float advance;
-    if (character >= ' ' && character < 128) {
-      advance = ascii[character];
-    } else {
-      Character *info = font_get_character(font, character);
-      advance = info ? info->ax : 0.0f;
-    }
+    float advance = character >= ' ' && character < 127 && !layout.replaced &&
+                            font == plain
+                        ? ascii[character]
+                        : text_advance(&layout, at, character, font, x);
     if (x + advance > width) {
       ok = add_break(breaks, at);
       x = 0.0f;
+      if (character == '\t')
+        advance = tab_advance(&layout, 0.0f);
     }
     x += advance;
   }
@@ -67,6 +88,7 @@ static bool find_breaks(Buffer *buffer, Font *font, float width, size_t start,
 void wrap_cache_invalidate(Buffer *buffer) {
   buffer->wrap_cache.valid = false;
   buffer->wrap_cache.count = 0;
+  buffer->wrap_cache.serial++;
 }
 
 void wrap_cache_ensure(Buffer *buffer, float window_width, float max_x) {
@@ -85,6 +107,7 @@ void wrap_cache_ensure(Buffer *buffer, float window_width, float max_x) {
   cache->count = cache->valid ? breaks.count : 0;
   cache->cached_window_width = window_width;
   cache->cached_font = font;
+  cache->serial++;
 }
 
 static size_t first_at_or_after(const WrapCache *cache, size_t position) {
@@ -110,8 +133,10 @@ void wrap_cache_apply_edit(Buffer *buffer, size_t position, size_t deleted,
     wrap_cache_invalidate(buffer);
     return;
   }
-  size_t start = line_at_char(buffer, position);
-  size_t end = next_line_at_char(buffer, position + inserted);
+  Visibility visibility = visibility_of(buffer);
+  size_t start = visible_line_start(&visibility, position);
+  size_t end = visible_next_line(&visibility, position + inserted);
+  cache->serial++;
   Breaks breaks = {0};
   if (!find_breaks(buffer, cache->cached_font, cache->cached_window_width,
                    start, end, &breaks)) {

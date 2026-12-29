@@ -1,5 +1,7 @@
 #include "isearch.h"
+#include "marker.h"
 #include "buffer.h"
+#include "line_numbers.h"
 #include "edit.h"
 #include "frame.h"
 #include "lisp.h"
@@ -89,11 +91,10 @@ static size_t pattern_find(const Pattern *pattern, const rope_t *rope,
 }
 
 static size_t buffer_position(const char *who, int argument, Lisp value) {
-  if (!lisp_is_integer(value))
-    lisp_wrong_type_arg(who, argument, value);
-  int64_t position = lisp_to_int(value);
-  size_t end = rope_char_length(current_buffer->rope);
-  return position < 0 ? 0 : (size_t)position > end ? end : (size_t)position;
+  int64_t position = integer_or_marker(who, argument, value);
+  size_t end = buffer_end(current_buffer);
+  size_t begin = buffer_begin(current_buffer);
+  return position < (int64_t)begin ? begin : (size_t)position > end ? end : (size_t)position;
 }
 
 /* (isearch--find STRING FROM LIMIT FOLD): start of the match of STRING nearest
@@ -114,15 +115,22 @@ static Lisp lisp_isearch_find(Lisp string, Lisp from, Lisp limit, Lisp fold) {
 
 /* Text that redisplay may bring into view with point where it is. */
 static void nearby_text(size_t *start, size_t *end) {
-  const rope_t *rope = current_buffer->rope;
-  size_t rows = (size_t)(selected_frame->wm.selected->height /
-                         selected_frame->line_height) +
-                1;
-  size_t line = rope_char_to_line(rope, current_buffer->pt);
-  *start = rope_line_to_char(rope, line > rows ? line - rows : 0);
-  *end = line + rows + 1 < rope_line_count(rope)
-             ? rope_line_to_char(rope, line + rows + 1)
-             : rope_char_length(rope);
+  const Window *window = selected_frame->wm.selected;
+  Rows rows = rows_of_buffer(current_buffer, window_text_width(window));
+  size_t height = (size_t)(window->height / rows.height) + 1;
+  size_t row = row_at_position(&rows, current_buffer->pt);
+  *start = row_start(&rows, row > height ? row - height : 0);
+  *end = row + height + 1 < rows_count(&rows)
+             ? row_start(&rows, row + height + 1)
+             : rope_char_length(current_buffer->rope);
+}
+
+/* (isearch--nearby): the range (START . END) of that text. */
+static Lisp lisp_isearch_nearby(void) {
+  size_t start = 0, end = 0;
+  if (selected_frame)
+    nearby_text(&start, &end);
+  return lisp_cons(lisp_from_size_t(start), lisp_from_size_t(end));
 }
 
 /* (isearch--lazy-highlight STRING FOLD CURRENT): show the matches around point
@@ -148,6 +156,7 @@ static Lisp lisp_isearch_lazy_highlight(Lisp string, Lisp fold, Lisp current) {
 
 void init_isearch_bindings(void) {
   lisp_c_define_gsubr("isearch--find", 4, 0, 0, lisp_isearch_find);
+  lisp_c_define_gsubr("isearch--nearby", 0, 0, 0, lisp_isearch_nearby);
   lisp_c_define_gsubr("isearch--lazy-highlight", 3, 0, 0,
                       lisp_isearch_lazy_highlight);
 }

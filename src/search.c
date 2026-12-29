@@ -1,9 +1,11 @@
 /* Searching and replacing, with Emacs regular expressions. */
 #include "search.h"
+#include "keystrokes.h"
+#include "kmacro.h"
 #include "buffer.h"
 #include "buffer_edit.h"
 #include "edit.h"
-#include "keychords.h"
+#include "function_keys.h"
 #include "marker.h"
 #include "obsidian.h"
 #include "lisp.h"
@@ -11,6 +13,7 @@
 #include "minibuf.h"
 #include "regexp.h"
 #include "rope.h"
+#include "sexp.h"
 #include "textprop.h"
 #include <stdlib.h>
 #include <string.h>
@@ -47,13 +50,10 @@ static RegexpText buffer_text(void) {
 }
 
 static size_t position(const char *who, int argument, Lisp value) {
-  size_t end = rope_char_length(current_buffer->rope);
-  if (lisp_is_marker(value))
-    return lisp_to_marker_checked(value)->position;
-  if (!lisp_is_int(value))
-    lisp_wrong_type_arg(who, argument, value);
-  int64_t at = lisp_c_int(value);
-  return at < 0 ? 0 : (size_t)at > end ? end : (size_t)at;
+  size_t end = buffer_end(current_buffer);
+  int64_t at = integer_or_marker(who, argument, value);
+  size_t begin = buffer_begin(current_buffer);
+  return at < (int64_t)begin ? begin : (size_t)at > end ? end : (size_t)at;
 }
 
 static bool given(Lisp value) {
@@ -66,14 +66,21 @@ static const Regexp *compiled(const char *who, Lisp pattern, bool literal,
                               bool fold) {
   if (!lisp_is_string(pattern))
     lisp_wrong_type_arg(who, 1, pattern);
+  const char *text = lisp_c_string(pattern);
+  if (!literal &&
+      (strstr(text, "\\s") || strstr(text, "\\S") || strstr(text, "\\_"))) {
+    char table[128];
+    syntax_designators(current_buffer, table);
+    regexp_set_syntax(table);
+  }
   const char *error = NULL;
   const Regexp *regexp =
-      regexp_compile(lisp_c_string(pattern), lisp_string_length(pattern), fold,
+      regexp_compile(text, lisp_string_length(pattern), fold,
                      literal, &error);
   if (!regexp) {
-    Lisp text = lisp_string(error);
-    Lisp data = lisp_list_1(text);
-    lisp_drop(&text);
+    Lisp why = lisp_string(error);
+    Lisp data = lisp_list_1(why);
+    lisp_drop(&why);
     lisp_throw("invalid-regexp", data);
   }
   return regexp;
@@ -199,7 +206,7 @@ static Lisp match_string(Lisp group_value, Lisp string) {
   if (group < 0 || last.start[group] < 0)
     return LISP_NIL;
   if (!given(string)) {
-    size_t end = rope_char_length(current_buffer->rope);
+    size_t end = buffer_end(current_buffer);
     if ((size_t)last.end[group] > end)
       lisp_out_of_range("match-string", group_value);
     return buffer_piece((size_t)last.start[group], (size_t)last.end[group]);
@@ -229,8 +236,8 @@ static Lisp search(const Search *kind, Lisp pattern, Lisp bound, Lisp noerror,
     count = -count;
   }
   size_t limit = given(bound) ? position(kind->who, 2, bound)
-                 : backward   ? 0
-                              : rope_char_length(current_buffer->rope);
+                 : backward   ? buffer_begin(current_buffer)
+                              : buffer_end(current_buffer);
   if (backward ? limit > current_buffer->pt : limit < current_buffer->pt)
     lisp_errorf(kind->who, "Invalid search bound (wrong side of point)");
   RegexpText text = buffer_text();
@@ -340,6 +347,62 @@ static Lisp string_match(Lisp pattern, Lisp string, Lisp start, Lisp inhibit) {
 
 static Lisp string_match_p(Lisp pattern, Lisp string, Lisp start) {
   return match_string_from("string-match-p", pattern, string, start, false);
+}
+
+/// Splitting
+
+/* Move FROM and TO past what TRIM matches at the ends of the text there. */
+static void trim_ends(const Regexp *trim, const RegexpText *text, size_t *from,
+                      size_t *to) {
+  RegexpMatch match;
+  if (found(regexp_match(trim, text, *from, *to, &match)))
+    *from = match.end[0];
+  for (size_t at = *from; at < *to; at++)
+    if ((text->text[at] & 0xC0) != 0x80 &&
+        found(regexp_match(trim, text, at, *to, &match)) &&
+        match.end[0] == *to) {
+      *to = at;
+      return;
+    }
+}
+
+static Lisp split_string(Lisp string, Lisp separators, Lisp omit_nulls,
+                         Lisp trim) {
+  if (!lisp_is_string(string))
+    lisp_wrong_type_arg("split-string", 1, string);
+  bool keep = given(separators) && !given(omit_nulls);
+  const Regexp *ends =
+      given(trim) ? compiled("split-string", trim, false, folds_case()) : NULL;
+  Lisp space = given(separators) ? lisp_own(separators)
+                                 : lisp_string("[ \f\t\n\r\v]+");
+  const Regexp *between = compiled("split-string", space, false, folds_case());
+  lisp_drop(&space);
+  RegexpText text = {lisp_c_string(string), lisp_string_length(string),
+                     REGEXP_UNSET};
+  LispVec parts = {0};
+  RegexpMatch match = {0};
+  size_t start = 0;
+  for (bool any = false, more = true; more; any = true) {
+    size_t from = start;
+    /* After an empty match, one character further */
+    if (any && start == match.start[0] && start < text.length)
+      do
+        from++;
+      while (from < text.length && (text.text[from] & 0xC0) == 0x80);
+    more = start < text.length &&
+           found(regexp_search(between, &text, from, text.length, false,
+                               &match));
+    size_t begin = start, end = more ? match.start[0] : text.length;
+    if (ends)
+      trim_ends(ends, &text, &begin, &end);
+    if (keep || begin < end)
+      lisp_vec_push(&parts, lisp_string_n(text.text + begin, end - begin));
+    if (more)
+      start = match.end[0];
+  }
+  Lisp list = lisp_vec_to_list(&parts);
+  lisp_vec_free(&parts);
+  return list;
 }
 
 /// Replacing
@@ -456,7 +519,7 @@ static Lisp replace_match(Lisp new_text, Lisp fixed_case, Lisp literal,
                         : buffer_text();
   size_t length = given(string)
                       ? lisp_string_characters(text.text, text.length)
-                      : rope_char_length(current_buffer->rope);
+                      : buffer_end(current_buffer);
   RegexpMatch match = {.count = last.count};
   for (int i = 0; i < last.count; i++) {
     bool set = last.start[i] >= 0;
@@ -614,7 +677,7 @@ static Replacing replacing(const char *who, Lisp from, Lisp to, Lisp delimited,
   Replacing r = {.from = from, .to = to, .regexp = regexp,
                  .delimited = given(delimited),
                  .at = current_buffer->pt,
-                 .end = rope_char_length(current_buffer->rope)};
+                 .end = buffer_end(current_buffer)};
   if (given(start) && given(end)) {
     r.at = position(who, 4, start);
     r.end = position(who, 5, end);
@@ -777,9 +840,10 @@ static bool key_interceptor(int key, int action, int modifiers) {
 
 const char *read_key(void) {
   extern bool batch_mode;
-  if (batch_mode)
+  if (batch_mode && !kmacro_executing())
     return "C-g";
   strcpy(key_read, "C-g");
+  forget_pending_keys(); /* The sequence that ran this command is complete. */
   reading_key = true;
   recursive_edit();
   reading_key = false;
@@ -971,6 +1035,10 @@ void init_search_bindings(void) {
       {"looking-back", 1, 2, (Lisp(*)())looking_back, NULL, NULL},
       {"string-match", 2, 2, (Lisp(*)())string_match, NULL, NULL},
       {"string-match-p", 2, 1, (Lisp(*)())string_match_p, NULL, NULL},
+      {"split-string", 1, 3, (Lisp(*)())split_string, NULL,
+       "Split STRING into substrings bounded by matches for SEPARATORS.\n"
+       "SEPARATORS defaults to white space, and then OMIT-NULLS is implied.\n"
+       "With TRIM, what that matches at the ends of each is left out."},
       {"replace-match", 1, 4, (Lisp(*)())replace_match, NULL, NULL},
       {"search-forward", 1, 3, (Lisp(*)())search_forward, "sSearch: ",
        "Search forward from point for STRING.\nSet point to the end of the "

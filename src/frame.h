@@ -6,6 +6,8 @@
 #include "context.h"
 
 typedef struct Frame {
+    char *title; // What the title bar says, after `frame-title-format'
+    double title_time;
     uint64_t number; // stable, monotonically assigned user-visible frame ID
     uint64_t foreign_generation; // stale Scheme wrappers are generation-checked
     int x;
@@ -37,6 +39,8 @@ typedef struct Frame {
     // mode).  The engine owns one swapchain per window — this is what makes
     // multiple frames simultaneously visible.
     ObsWindow *oswin;
+    /* Where it was before it filled the screen */
+    int restore_x, restore_y, restore_width, restore_height;
 } Frame;
 
 extern Frame *selected_frame;
@@ -71,3 +75,5 @@ Frame *frame_from_oswin(ObsWindow *w);
 Frame *frame_ring_head(void);   // most recently selected/created live frame
 uint64_t frame_number(const Frame *frame);
 int    live_frame_count(void);
+/* Show `frame-title-format' for FRAME, which is being drawn. */
+void frame_update_title(Frame *frame);

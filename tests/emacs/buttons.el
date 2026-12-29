@@ -1,0 +1,11 @@
+(define-button-type 'my-type 'action (lambda (b) (princ (format "pressed %s %s;" (button-get b 'value) (button-label b)))) 'follow-link t 'face 'link)
+(with-temp-buffer
+  (insert "aa ") (insert-text-button "one" 'type 'my-type 'value 1) (insert " bb ")
+  (insert-button "two" 'action (lambda (b) (princ (format "ov %s;" (button-get b 'value)))) 'value 2)
+  (insert " end") (insert-text-button "x" 'action #'ignore)
+  (goto-char (point-min))
+  (forward-button 1) (princ (- (point) (point-min))) (push-button)
+  (forward-button 1) (princ (- (point) (point-min))) (push-button)
+  (princ (list (button-type (next-button (point-min))) (- (button-start (next-button (point-min))) (point-min)) (- (button-end (next-button (point-min))) (point-min)) (get-text-property (+ (point-min) 3) 'face) (button-type-subtype-p 'my-type 'button)))
+  (backward-button 1) (princ (- (point) (point-min))))
+(terpri)

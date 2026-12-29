@@ -29,15 +29,22 @@
                      (get-text-property position 'helpful-source-link))
             (goto-char position))))))
 
+(define (helpful--move-link forward?)
+  "Move to the next source link, or else to the next button of any kind."
+  (let ([start (point)])
+    (helpful--move-source-link forward?)
+    (when (= (point) start)
+      (funcall 'forward-button (if forward? 1 -1) t nil t))))
+
 (define (helpful-next-link)
-  "Move to the next source link in the Help report."
+  "Move to the next link in the Help report."
   (interactive "")
-  (helpful--move-source-link t))
+  (helpful--move-link t))
 
 (define (helpful-previous-link)
-  "Move to the previous source link in the Help report."
+  "Move to the previous link in the Help report."
   (interactive "")
-  (helpful--move-source-link f))
+  (helpful--move-link f))
 
 (define (helpful-visit-reference)
   "Visit the source location represented by the report at point."
@@ -46,7 +53,7 @@
    [(get-text-property (point) 'helpful-source-link)
     (help-find-source)]
    [(get-text-property (point) 'button)
-    (push-button (point))]
+    (funcall 'push-button (point))]
    [else
     (message "No Help link at point; use TAB to move to a link.")]))
 
@@ -166,6 +173,27 @@
     (help--binding-report (keychord-bindings))
     "\nBindings are listed from the active global keymap.\n")))
 
+(define (help--bindings-after prefix bindings)
+  (if (nil? bindings)
+      '()
+      (if (string-prefix? prefix (car (car bindings)))
+          (cons (cons (car (car bindings))
+                      (let ([command (key-binding (car (car bindings)))])
+                        (if (and command (symbol? command))
+                            (symbol->string command)
+                            (cdr (car bindings)))))
+                (help--bindings-after prefix (cdr bindings)))
+          (help--bindings-after prefix (cdr bindings)))))
+
+(define (describe-prefix-bindings prefix)
+  "Describe the bindings of the key sequence PREFIX.
+This is what C-h after an unfinished key sequence does."
+  (help-display-report
+   (string-append
+    "Key Bindings Starting With " prefix "\n\n"
+    (help--binding-report
+     (help--bindings-after (concat prefix " ") (keychord-bindings))))))
+
 (define (help--apropos-command-entries names pattern)
   (if (nil? names)
       '()
@@ -225,5 +253,5 @@
 (keymap-global-set "C-h a" apropos-command)
 (keymap-global-set "C-h b" describe-bindings)
 (keymap-global-set "C-h d" help-apropos-documentation)
-(keymap-global-set "C-h t" apropos-type)
+(keymap-global-set "C-h T" apropos-type)
 (keymap-global-set "C-h 4 s" help-find-source)

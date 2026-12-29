@@ -5,6 +5,9 @@
 
 typedef struct Buffer Buffer;
 
+/* Create the directories in PATH, up to its last slash, that are missing. */
+void fileio_make_parents(const char *path);
+
 /* Persist BUF to its visited file.  On failure, returns false and writes a
  * human-readable diagnostic to ERR (when provided).  The write is atomic
  * with respect to readers: data is written to a sibling temporary file and

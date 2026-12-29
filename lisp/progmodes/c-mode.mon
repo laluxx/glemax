@@ -181,5 +181,4 @@
   (setq tab-width 4)
   (setq comment-start "/* ")
   (setq comment-end " */")
-  (c-mode-setup-treesitter)
-  (run-hooks 'prog-mode-hook))
+  (c-mode-setup-treesitter))

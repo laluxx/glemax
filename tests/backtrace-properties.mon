@@ -1,4 +1,5 @@
 (primitive-load "init.mon")
+(debugger-keep-calls t)
 (define unicode-debug-command
   (lambda ([required : Int] -> Int) required))
 (set-procedure-property! unicode-debug-command 'interactive-spec "")

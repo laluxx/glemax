@@ -1,6 +1,7 @@
 #include "profiler_native.h"
 
 #include "../../monadc/src/runtime.h"
+#include <monad/embed.h>
 
 #include <signal.h>
 #include <stdlib.h>
@@ -62,8 +63,11 @@ static bool profile_frames_equal(const ProfileLogEntry *entry,
 static void profile_record_sample(void) {
   char frames[PROFILE_STACK_FRAMES][PROFILE_NAME_BYTES] = {{0}};
   size_t depth = rt_profile_call_stack_snapshot(frames, PROFILE_STACK_FRAMES);
-  if (depth == 0)
-    return;
+  if (depth == 0) {
+    memcpy(frames[0], "event_loop (C function)",
+           sizeof("event_loop (C function)"));
+    depth = 1;
+  }
   uint64_t hash = profile_hash_frames(frames, depth);
   size_t index = (size_t)hash & (PROFILE_LOG_CAPACITY - 1);
   for (size_t probe = 0; probe < PROFILE_LOG_CAPACITY; probe++) {
@@ -90,8 +94,16 @@ static void profiler_sigprof(int signal_number) {
     profile_record_sample();
 }
 
+static bool keep_call_stack; // For the debugger
+
 static void profile_sync_stack_capture(void) {
-  rt_profile_call_stack_enable(cpu_running || memory_running);
+  rt_profile_call_stack_enable(keep_call_stack || cpu_running ||
+                               memory_running);
+}
+
+void profiler_keep_call_stack(bool keep) {
+  keep_call_stack = keep;
+  profile_sync_stack_capture();
 }
 
 static void profile_record_memory(size_t bytes, void *context) {
@@ -101,7 +113,8 @@ static void profile_record_memory(size_t bytes, void *context) {
   char frames[PROFILE_STACK_FRAMES][PROFILE_NAME_BYTES] = {{0}};
   size_t depth = rt_profile_call_stack_snapshot(frames, PROFILE_STACK_FRAMES);
   if (depth == 0) {
-    memcpy(frames[0], "<no Monad frame>", sizeof("<no Monad frame>"));
+    memcpy(frames[0], "event_loop (C function)",
+           sizeof("event_loop (C function)"));
     depth = 1;
   }
   uint64_t hash = profile_hash_frames(frames, depth);
@@ -192,6 +205,10 @@ void profiler_native_cpu_stop(void) {
   profile_restore_signals(&previous_mask);
 }
 
+static void profile_record_value(size_t bytes) {
+  profile_record_memory(bytes, NULL);
+}
+
 bool profiler_native_memory_start(void) {
   if (!memory_log)
     memory_log = calloc(PROFILE_LOG_CAPACITY, sizeof(*memory_log));
@@ -201,12 +218,14 @@ bool profiler_native_memory_start(void) {
   memory_running = 1;
   profile_sync_stack_capture();
   arena_set_allocation_hook(profile_record_memory, NULL);
+  monad_value_set_allocation_hook(profile_record_value);
   return true;
 }
 
 void profiler_native_memory_stop(void) {
   memory_running = 0;
   arena_set_allocation_hook(NULL, NULL);
+  monad_value_set_allocation_hook(NULL);
   profile_sync_stack_capture();
 }
 

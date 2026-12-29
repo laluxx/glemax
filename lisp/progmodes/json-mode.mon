@@ -52,5 +52,4 @@
   "Major mode for editing Json."
   (use-local-map json-mode-map)
   (setq tab-width 4)
-  (json-mode-setup-treesitter)
-  (run-hooks 'prog-mode-hook))
+  (json-mode-setup-treesitter))

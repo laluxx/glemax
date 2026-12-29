@@ -39,7 +39,7 @@ ENGINE_DIR ?= ../obsidian
 ENGINE_LIB = $(ENGINE_DIR)/libobsidian.so
 LDFLAGS = -L$(abspath $(ENGINE_DIR)) -Wl,-rpath,$(abspath $(ENGINE_DIR)) \
           $(MONADC_ARCHIVES) \
-          -lobsidian -lX11 -lm -lfontconfig -ltree-sitter \
+          -lobsidian -lglfw -lX11 -lm -lfontconfig -ltree-sitter \
           $(shell pkg-config --libs freetype2) -lz $(FAST_LD) -rdynamic -Wl,--build-id \
           $(MONADC_SYSTEM_LIBS)
 
@@ -59,7 +59,7 @@ DEPS       = $(OBJS:.o=.d) $(ASAN_OBJS:.o=.d)
 # The startup image holds the compiled Lisp libraries and init file, so a
 # session starts without compiling them.  An outdated image is only slower.
 IMAGE      = $(TARGET).img
-IMAGE_LISP = $(wildcard lisp/*.mon lisp/progmodes/*.mon init.mon)
+IMAGE_LISP = $(wildcard lisp/*.mon lisp/*.el lisp/progmodes/*.el lisp/progmodes/*.mon init.mon)
 
 all: $(TARGET) $(IMAGE)
 image: $(IMAGE)
@@ -126,6 +126,7 @@ test-gui: $(TARGET)
 	@sh tests/mouse-wheel-scroll.sh
 	@sh tests/mode-line-mouse.sh
 	@sh tests/image-startup.sh
+	@sh tests/which-key-ui.sh
 	@sh tests/mouse-drag-profile.sh
 	@sh tests/marginalia-ui.sh
 	@sh tests/marginalia-function-ui.sh
@@ -229,14 +230,14 @@ test-monad-jit-cache:
 	@MONAD_BIN="$(abspath $(MONADC_ROOT)/build/bin/monad)" sh tests/monad-jit-cache.sh
 
 test-profiler-native: $(TARGET)
-	@$(GLEMAX_BIN) --batch --load tests/profiler-native.mon
+	@GLEMAX_COMPILE=1 $(GLEMAX_BIN) --batch --load tests/profiler-native.mon
 
 test-profiler-api: $(TARGET)
 	@trap 'rm -f /tmp/glemax-profiler-api.profile /tmp/glemax-profiler-exit.profile /tmp/glemax-startup-profile-report.trace' EXIT; \
 		$(GLEMAX_BIN) --batch --load tests/profiler-api.mon && \
 		$(GLEMAX_BIN) --batch --no-init-file \
 			--eval '(begin (setq profiler-save-file "/tmp/glemax-profiler-exit.profile") (profiler-start (quote mem)) (list 1 2 3) (kill-emacs))' >/dev/null && \
-		grep -F 'glemax-profiler-profile' /tmp/glemax-profiler-exit.profile >/dev/null
+		grep -F 'profiler-profile' /tmp/glemax-profiler-exit.profile >/dev/null
 
 test-embed-abi-header:
 	@mkdir -p $(BUILD_DIR)/tests
@@ -259,6 +260,13 @@ test-monad-source: $(TARGET)
 	@"$(GLEMAX_BIN)" --batch --load tests/monad-runtime-surface.mon
 	@"$(GLEMAX_BIN)" --batch --load tests/lisp-macro-compat.mon | grep -F 'ok: Emacs Lisp defun, defvar, and progn macros'
 	@"$(GLEMAX_BIN)" --batch --load tests/lisp-paren-syntax.mon
+	@sh tests/emacs.sh
+	@"$(GLEMAX_BIN)" --batch --load tests/tutorial-buttons.el
+	@"$(GLEMAX_BIN)" --batch --load tests/mapatoms.el
+	@"$(GLEMAX_BIN)" --batch --load tests/isearch-invisible.el
+	@GLEMAX_COMPILE=1 "$(GLEMAX_BIN)" --batch --load tests/compiled-division.el 2>/dev/null | grep -F "ok: compiled division"
+	@"$(GLEMAX_BIN)" --batch --load tests/overlays.mon
+	@"$(GLEMAX_BIN)" --batch --load tests/kill-buffer-previous.mon
 	@sh tests/show-paren-dired-timer.sh
 	@"$(GLEMAX_BIN)" --batch --load tests/scratch-scheme-mode.mon
 	@"$(GLEMAX_BIN)" --batch --load tests/dired-jump.mon
@@ -401,12 +409,12 @@ test-monad-host:
 		-o $(BUILD_DIR)/tests/monad-host
 	@$(BUILD_DIR)/tests/monad-host
 
-test-monad-editor:
+test-monad-editor: $(BUILD_DIR)/compiler_names.h
 	@mkdir -p $(BUILD_DIR)/tests
 	$(CC) -std=c23 -Wall -Wextra -Werror -Wno-unused-function -g -rdynamic \
 		-I$(MONADC_INCLUDE) -iquote $(MONADC_ROOT)/src \
 		-iquote $(MONADC_ROOT)/src/tooling -Isrc \
-		-I$(ENGINE_DIR) -I$(ENGINE_DIR)/editor -I$(ENGINE_DIR)/vendor \
+		-I$(ENGINE_DIR) -I$(ENGINE_DIR)/editor -I$(BUILD_DIR) -I$(ENGINE_DIR)/vendor \
 		-I$(ENGINE_DIR)/src/app -I$(ENGINE_DIR)/src/assets \
 		-I$(ENGINE_DIR)/src/audio -I$(ENGINE_DIR)/src/core \
 		-I$(ENGINE_DIR)/src/editor -I$(ENGINE_DIR)/src/graphics \
@@ -414,7 +422,7 @@ test-monad-editor:
 		-I$(ENGINE_DIR)/src/platform -I$(ENGINE_DIR)/src/scene \
 		$(shell pkg-config --cflags freetype2) \
 		tests/monad-editor.c tests/monad-editor-stubs.c $(SRC_DIR)/monad_editor.c \
-		$(SRC_DIR)/lispcore.c $(SRC_DIR)/lisp_compat.c $(SRC_DIR)/monad_eval.c $(SRC_DIR)/monad_host.c $(SRC_DIR)/monad_image.c $(SRC_DIR)/interpret.c \
+		$(SRC_DIR)/lispcore.c $(SRC_DIR)/lisp_compat.c $(SRC_DIR)/monad_eval.c $(SRC_DIR)/monad_host.c $(SRC_DIR)/monad_image.c $(SRC_DIR)/interpret.c $(SRC_DIR)/mode_syntax.c \
 		$(MONADC_DEP_OBJECT) \
 		$(MONADC_LIB)/libmonad-compiler.a $(MONADC_LIB)/libmonad-embed.a \
 		$(MONADC_LIB)/libmonad-live.a $(MONADC_LIB)/libmonad.a \
@@ -422,11 +430,11 @@ test-monad-editor:
 		-o $(BUILD_DIR)/tests/monad-editor
 	@$(BUILD_DIR)/tests/monad-editor
 
-test-monad-image:
+test-monad-image: $(BUILD_DIR)/compiler_names.h
 	@mkdir -p $(BUILD_DIR)/tests
 	$(CC) -D_DEFAULT_SOURCE -std=c23 -Wall -Wextra -Werror -g -rdynamic \
 		-I$(MONADC_INCLUDE) -I$(ENGINE_DIR) -I$(ENGINE_DIR)/editor \
-		-I$(ENGINE_DIR)/vendor -I$(ENGINE_DIR)/src/app \
+		-I$(BUILD_DIR) -I$(ENGINE_DIR)/vendor -I$(ENGINE_DIR)/src/app \
 		-I$(ENGINE_DIR)/src/assets -I$(ENGINE_DIR)/src/audio \
 		-I$(ENGINE_DIR)/src/core -I$(ENGINE_DIR)/src/editor \
 		-I$(ENGINE_DIR)/src/graphics -I$(ENGINE_DIR)/src/monad \
@@ -435,7 +443,7 @@ test-monad-image:
 		$(shell pkg-config --cflags freetype2) \
 		-iquote $(MONADC_ROOT)/src -iquote $(MONADC_ROOT)/src/tooling -Isrc \
 		tests/monad-image.c tests/monad-editor-stubs.c \
-		$(SRC_DIR)/lispcore.c $(SRC_DIR)/lisp_compat.c $(SRC_DIR)/monad_eval.c $(SRC_DIR)/monad_host.c $(SRC_DIR)/monad_image.c $(SRC_DIR)/interpret.c \
+		$(SRC_DIR)/lispcore.c $(SRC_DIR)/lisp_compat.c $(SRC_DIR)/monad_eval.c $(SRC_DIR)/monad_host.c $(SRC_DIR)/monad_image.c $(SRC_DIR)/interpret.c $(SRC_DIR)/mode_syntax.c \
 		$(MONADC_DEP_OBJECT) \
 		$(MONADC_LIB)/libmonad-compiler.a $(MONADC_LIB)/libmonad-embed.a \
 		$(MONADC_LIB)/libmonad-live.a $(MONADC_LIB)/libmonad.a \
@@ -462,6 +470,22 @@ $(ASAN_TARGET): $(ASAN_OBJS) $(MONADC_ARTIFACTS)
 # public embed include directory.
 $(OBJ_DIR)/monad_image.o: CFLAGS += $(MONADC_PRIVATE_CFLAGS)
 $(OBJ_DIR)/asan/monad_image.o: CFLAGS += $(MONADC_PRIVATE_CFLAGS)
+
+# Every name that the compiler might know by itself: whatever its sources quote,
+# what the core library defines, and the macros in lisp/.  A name too many does no harm.
+COMPILER_NAMES = $(BUILD_DIR)/compiler_names.h
+$(COMPILER_NAMES): $(MONADC_ROOT)/src/codegen.c $(MONADC_ROOT)/src/reader.c \
+                  lisp/subr.mon lisp/derived.mon
+	@mkdir -p $(dir $@)
+	@{ grep -ohE '"[^" \\%]+"' $(MONADC_ROOT)/src/*.c $(MONADC_ROOT)/src/tooling/repl.c \
+	       $(MONADC_ROOT)/src/tooling/lisp_lowering.c | tr -d '"'; \
+	   find $(MONADC_ROOT)/core -name '*.mon' -not -path '*/Compiler/*' -not -path '*/[Tt]est*' -exec grep -ohE \
+	       '^ *\(?(define|def|define-syntax|data|class|type)? *\(?[^]["\\ ();]+' {} + | \
+	       sed 's/.*[ (]//'; \
+	   sed -n 's/^(define (\([^] []*\) .*-> Syntax).*/\1/p' lisp/*.mon; } | grep -v '["\\]' | LC_ALL=C sort -u | \
+	   sed 's/.*/"&",/' > $@.new && mv $@.new $@
+$(OBJ_DIR)/interpret.o $(OBJ_DIR)/asan/interpret.o: $(COMPILER_NAMES)
+$(OBJ_DIR)/interpret.o $(OBJ_DIR)/asan/interpret.o: CFLAGS += -I$(BUILD_DIR)
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	@mkdir -p $(dir $@)

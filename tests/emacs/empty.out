@@ -1,0 +1,2 @@
+(vconcat nil) => ([])
+(cons-cell) => (err (void-function cons-cell))

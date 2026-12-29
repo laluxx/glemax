@@ -22,14 +22,19 @@ typedef struct ModeLineText {
   bool aligns_right;
   bool shows_fps;
   bool visible;
+  bool from_text; // Starts where the text of the window does
 } ModeLineText;
 
 ModeLineText format_mode_line(Window *win);
+/* The text of FORMAT, which is like `mode-line-format'.  Free it. */
+char *mode_line_string(Window *window, Lisp format);
 bool modeline_format_visible(Buffer *buffer);
+bool header_line_format_visible(Buffer *buffer);
 void free_mode_line_text(ModeLineText *line);
 
 /* The window's current mode line, kept until the next call for it. */
 ModeLineText *window_mode_line(Window *window);
+ModeLineText *window_header_line(Window *window);
 /* Have every mode line expanded again. */
 void force_mode_line_update(void);
 
@@ -40,5 +45,5 @@ const char *mode_line_span_command(const ModeLineSpan *span,
                                    const char *button);
 
 void init_modeline_bindings(void);
-void modeline_frame_tick(void);
+void modeline_note_frame(double seconds);
 float modeline_fps_value(void);
