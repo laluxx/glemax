@@ -18,6 +18,11 @@ char *elisp_expand_recording(const char *source, char **error, char **ran);
 /* Evaluate that again, for its effects. */
 void elisp_run_again(const char *ran);
 
+/* Is NAME a special form or a macro that needs no definition? */
+/* Is a file being expanded, maybe by a macro that runs? */
+bool elisp_expanding(void);
+bool elisp_knows_macro(const char *name);
+
 /* Does SOURCE, which nobody has said is Emacs Lisp, use some of its syntax or
  * macros that Monad lacks? */
 bool elisp_only(const char *source);

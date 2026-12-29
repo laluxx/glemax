@@ -42,6 +42,9 @@ char *elisp_evaluate_protected(const char *plain, Lisp *value) {
   return error;
 }
 
+/* (elisp--expanding-p) */
+static Lisp expanding_p(void) { return lisp_from_bool(elisp_expanding()); }
+
 /* The value of FORM, data of Emacs Lisp: (eval FORM &optional LEXICAL) */
 static Lisp eval(Lisp form, Lisp lexical) {
   (void)lexical;
@@ -98,6 +101,11 @@ static Lisp logarithm(Lisp value, Lisp base) {
   return lisp_float(base && lisp_is_number(base) ? of / log(lisp_c_double(base))
                                                  : of);
 }
+/* What Emacs writes as 1.0e+INF, -1.0e+INF, or 0.0e+NaN: 1, -1, or 0 */
+static Lisp infinity(Lisp sign) {
+  double of = number("elisp--infinity", sign);
+  return lisp_float(of == 0 ? (double)NAN : of * (double)INFINITY);
+}
 static Lisp exponential(Lisp value) {
   return lisp_float(exp(number("exp", value)));
 }
@@ -134,11 +142,13 @@ void init_elisp_host_bindings(void) {
     void *function;
   } functions[] = {
       {"eval", 1, 1, eval},
+      {"elisp--expanding-p", 0, 0, expanding_p},
       {"macroexpand-to-string", 1, 1, macroexpand},
       {"elisp--print-out", 1, 0, print_out},
       {"face-known-p", 1, 0, face_known_p},
       {"log", 1, 1, logarithm},
       {"exp", 1, 0, exponential},
+      {"elisp--infinity", 1, 0, infinity},
       {"sin", 1, 0, sine},
       {"cos", 1, 0, cosine},
       {"tan", 1, 0, tangent},

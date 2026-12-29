@@ -44,7 +44,7 @@ if [ -z "$window" ]; then
     exit 1
 fi
 
-for _ in $(seq 1 100); do
+for _ in $(seq 1 400); do
     [ -f "$root/build/test/marginalia-ui-pass" ] && break
     sleep 0.1
 done

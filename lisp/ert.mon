@@ -361,9 +361,11 @@
   (display " failed\n")
   (= ert--failed-test-count 0))
 
-(define (ert-run-tests-batch-and-exit selector)
-  "Run selected ERT tests and return true only when all selected tests pass."
-  (ert-run-tests-batch selector))
+(defun ert-run-tests-batch-and-exit (&optional selector)
+  "Run the ERT tests that SELECTOR selects, or all of them if it is nil.
+Exit with an error if one fails, and return true otherwise."
+  (or (ert-run-tests-batch (or selector t))
+      (kill-emacs 1)))
 
 (define (ert-deftest [name] [arguments] . [body] -> Syntax)
   (let* ([forms (syntax-list-tail (quote (begin . body)))]

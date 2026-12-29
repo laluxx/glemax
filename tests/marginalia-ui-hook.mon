@@ -94,3 +94,7 @@
 (keymap-global-set "C-h v" describe-variable)
 (add-hook 'minibuffer-setup-hook marginalia-ui-test-audit)
 (add-hook 'post-command-hook marginalia-ui-test-audit)
+;; Loading this takes as long as the compiler does to start.
+(let ((output (open-output-file "build/test/marginalia-ui-ready")))
+  (display "ready\n" output)
+  (close-output-port output))

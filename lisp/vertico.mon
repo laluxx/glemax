@@ -98,16 +98,24 @@
    [(nil? style) (minibuffer-completion-annotation candidate)]
    [else (minibuffer-completion-annotation candidate style)]))
 
+(define (vertico--insert-row candidate annotation)
+  "Insert CANDIDATE and its ANNOTATION, which looks the same wherever it is."
+  (insert candidate)
+  (when (pair? annotation)
+    (vertico--insert-annotation candidate annotation)))
+
+(define (vertico--mark-row start end chars index selected)
+  "Make the text from START to END, a name of CHARS first, the row for INDEX."
+  (put-text-property start (+ start chars) 'vertico-index index)
+  (when (= index selected)
+    (add-face-text-property start end (face-id-from-name "vertico-current") t)))
+
 (define (vertico--insert-annotated candidate annotation index selected)
   "Insert CANDIDATE and its ANNOTATION as the row for INDEX."
   (let ([start (point-max)])
-    (insert candidate)
-    (put-text-property start (point-max) 'vertico-index index)
-    (when (pair? annotation)
-      (vertico--insert-annotation candidate annotation))
-    (when (= index selected)
-      (add-face-text-property start (point-max)
-                              (face-id-from-name "vertico-current") t)))
+    (vertico--insert-row candidate annotation)
+    (vertico--mark-row start (point-max) (string-length candidate)
+                       index selected))
   f)
 
 (define (vertico--insert-candidate candidate index selected style)
@@ -144,27 +152,62 @@
 (define (vertico--fitting count)
   (max-int 1 (min-int count (- (minibuffer-fitting-lines) 1))))
 
+(define (vertico--join-rows texts)
+  "Return TEXTS with a newline between them, keeping their faces."
+  (let ([pieces '()])
+    (for-each (lambda (text) (set! pieces (cons text (cons "\n" pieces)))) texts)
+    (if (nil? pieces) "" (apply elisp--concat (cdr (reverse pieces))))))
+
+(define vertico--rows (make-hash-table :test 'equal)
+  "The rows shown in this minibuffer: a name to (ANNOTATION COLUMN TEXT).
+TEXT has its faces; it is for annotations at COLUMN, or not made yet.")
+
+(define (vertico--row name)
+  "Return (ANNOTATION COLUMN TEXT) for the candidate NAME."
+  (or (gethash name vertico--rows)
+      (puthash name (list (vertico--annotation name nil) -1 "") vertico--rows)))
+
+(define (vertico--row-text name)
+  "Return the row for NAME as a string with faces."
+  (let ([row (vertico--row name)])
+    (if (= (cadr row) vertico--annotation-column)
+        (caddr row)
+        (let ([text (with-temp-buffer
+                      (vertico--insert-row name (car row))
+                      (elisp--buffer-substring (point-min) (point-max)))])
+          (puthash name (list (car row) vertico--annotation-column text)
+                   vertico--rows)
+          text))))
+
+(define (vertico--make-row name)
+  "Return the row for NAME, making room for its annotation first."
+  (vertico--align-annotations (list (cons name (car (vertico--row name)))))
+  (vertico--row-text name))
+
 (define (vertico--render state)
   "Render STATE into the active minibuffer buffer, preserving face spans."
   (let* ([selected (caddr state)]
          [total (cadddr state)]
          [count (vertico--fitting (if (> vertico-count 0) vertico-count 10))]
          [first (vertico--compute-scroll selected total count)]
+         [names (map vertico--candidate-string
+                     (seq-take (nthcdr first (cadr state)) count))]
          [index first]
-         [rows (map (lambda (candidate)
-                      (let ([name (vertico--candidate-string candidate)])
-                        (cons name (vertico--annotation name nil))))
-                    (seq-take (nthcdr first (cadr state)) count))])
+         [start (point-max)])
     (setq vertico--scroll first)
-    (vertico--align-annotations rows)
-    (goto-char (point-max))
-    (for-each
-     (lambda (row)
-       (when (> index first)
-         (insert "\n"))
-       (vertico--insert-annotated (car row) (cdr row) index selected)
-       (set! index (+ index 1)))
-     rows)
+    (vertico--align-annotations
+     (map (lambda (name) (cons name (car (vertico--row name)))) names))
+    (goto-char start)
+    ;; All at once: each change of the text has its price.
+    (let ([rows (map (lambda (name) (cons name (vertico--row-text name))) names)])
+      (insert (vertico--join-rows (map cdr rows)))
+      (for-each
+       (lambda (row)
+         (let ([end (+ start (string-length (cdr row)))])
+           (vertico--mark-row start end (string-length (car row)) index selected)
+           (set! start (+ end 1))
+           (set! index (+ index 1))))
+       rows))
     f))
 
 (define (vertico--prepare)
@@ -173,7 +216,7 @@
 
 (define (vertico--exhibit)
   (when vertico-mode--enabled
-    (minibuffer-vertico-render)))
+    (minibuffer-vertico-exhibit)))
 
 (define vertico-mode
   (lambda (. arguments)
@@ -188,6 +231,10 @@
              [else (not (nil? arg))]))
       (minibuffer-set-completion-render-function
        (if vertico-mode--enabled vertico--render f))
+      ;; Moving in the list only puts together rows that are known.
+      (when vertico-mode--enabled
+        (minibuffer-set-completion-row-function
+         vertico--make-row 'vertico--annotation-column))
       vertico-mode--enabled)))
 (set-procedure-property! vertico-mode 'interactive-spec "")
 (set-procedure-property! vertico-mode 'interactive-arguments-as-list t)
@@ -267,6 +314,7 @@
   (when vertico-mode--enabled
     (setq vertico--scroll 0)
     (setq vertico--annotation-column 20)
+    (clrhash vertico--rows)
     (make-local-variable 'vertico-minibuffer-mode)
     (setq vertico-minibuffer-mode t)
     (enable-minor-mode 'vertico-minibuffer-mode (current-buffer))

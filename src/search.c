@@ -1,5 +1,6 @@
 /* Searching and replacing, with Emacs regular expressions. */
 #include "search.h"
+#include "string_props.h"
 #include "keystrokes.h"
 #include "kmacro.h"
 #include "buffer.h"
@@ -395,8 +396,15 @@ static Lisp split_string(Lisp string, Lisp separators, Lisp omit_nulls,
     size_t begin = start, end = more ? match.start[0] : text.length;
     if (ends)
       trim_ends(ends, &text, &begin, &end);
-    if (keep || begin < end)
-      lisp_vec_push(&parts, lisp_string_n(text.text + begin, end - begin));
+    if (keep || begin < end) {
+      Lisp part = lisp_string_n(text.text + begin, end - begin);
+      if (begin < end && string_props_any(string)) {
+        size_t first = lisp_string_characters(text.text, begin);
+        size_t count = lisp_string_characters(text.text + begin, end - begin);
+        string_props_copy(string, first, first + count, part, 0);
+      }
+      lisp_vec_push(&parts, part);
+    }
     if (more)
       start = match.end[0];
   }
@@ -570,6 +578,35 @@ static Lisp replace_match(Lisp new_text, Lisp fixed_case, Lisp literal,
   return LISP_NIL;
 }
 
+/* Where a part of a new string comes from, for its text properties. */
+typedef struct {
+  Lisp from; // Owned
+  size_t start, end, at;
+} Part;
+
+typedef struct {
+  Part *parts;
+  size_t count, capacity;
+} Parts;
+
+/* What is at the end of OUT will be from START to END in FROM, in bytes. */
+static void note_part(Parts *parts, Lisp from, size_t start, size_t end,
+                      const Text *out) {
+  if (start == end || !string_props_any(from))
+    return;
+  if (parts->count == parts->capacity) {
+    parts->capacity = parts->capacity ? parts->capacity * 2 : 8;
+    parts->parts = realloc(parts->parts, parts->capacity * sizeof(Part));
+    if (!parts->parts)
+      abort();
+  }
+  const char *text = lisp_c_string(from);
+  parts->parts[parts->count++] =
+      (Part){lisp_own(from), lisp_string_characters(text, start),
+             lisp_string_characters(text, end),
+             lisp_string_characters(out->text, out->length)};
+}
+
 static Lisp replace_regexp_in_string(Lisp arguments) {
   Lisp argument[7] = {0};
   int count = 0;
@@ -591,6 +628,7 @@ static Lisp replace_regexp_in_string(Lisp arguments) {
                                             (size_t)lisp_c_int(argument[6]))
                   : 0;
   Text out = {0};
+  Parts parts = {0};
   put(&out, "", 0);
   while (at < text.length) {
     RegexpMatch match;
@@ -607,6 +645,7 @@ static Lisp replace_regexp_in_string(Lisp arguments) {
         end++;
       while (end < text.length && (text.text[end] & 0xC0) == 0x80);
     }
+    note_part(&parts, string, at, start, &out);
     put(&out, text.text + at, start - at);
     char *template = NULL;
     size_t length = 0;
@@ -622,6 +661,8 @@ static Lisp replace_regexp_in_string(Lisp arguments) {
       }
       length = lisp_string_length(made);
       template = strndup(lisp_c_string(made), length);
+      if (!memchr(template, '\\', length) || given(argument[4]))
+        note_part(&parts, made, 0, length, &out);
       lisp_drop(&made);
       lisp_drop(&matched);
       lisp_drop(&function);
@@ -637,9 +678,16 @@ static Lisp replace_regexp_in_string(Lisp arguments) {
     free(template);
     at = end;
   }
+  note_part(&parts, string, at, text.length, &out);
   put(&out, text.text + at, text.length - at);
   Lisp result = lisp_string_n(out.text, out.length);
   free(out.text);
+  for (size_t i = 0; i < parts.count; i++) {
+    Part *part = &parts.parts[i];
+    string_props_copy(part->from, part->start, part->end, result, part->at);
+    lisp_drop(&part->from);
+  }
+  free(parts.parts);
   return result;
 }
 

@@ -103,7 +103,12 @@
 (defun seqp (object) (sequencep object))
 (defun closurep (object) (and (functionp object) (not (symbolp object))))
 (defun subrp (_object) nil)
-(defun special-form-p (_object) nil)
+(defun special-form-p (object)
+  (and (memq object '(and catch cond condition-case defconst defvar function if
+                      interactive let let* or prog1 prog2 progn quote
+                      save-current-buffer save-excursion save-restriction setq
+                      setq-default unwind-protect while))
+       t))
 (defun byte-code-function-p (_object) nil)
 (defun compiled-function-p (object) (closurep object))
 (defun autoloadp (_object) nil)
@@ -592,7 +597,20 @@
   (setq elisp--symbol-count (1+ elisp--symbol-count))
   (intern (format "%s%d" (or prefix "g") elisp--symbol-count)))
 (defun cl-gensym (&optional prefix) (gensym prefix))
-(defun make-symbol (name) (intern name))
+(defun any (predicate list)
+  "Return the tail of LIST from the first element for which PREDICATE is true."
+  (while (and list (not (funcall predicate (car list)))) (setq list (cdr list)))
+  list)
+(defun all (predicate list)
+  "Return non-nil if PREDICATE is true for all elements of LIST."
+  (while (and list (funcall predicate (car list))) (setq list (cdr list)))
+  (null list))
+;; There are no symbols outside the table.  Where it matters, in the expansion
+;; of a macro, a name of its own does the same.
+(defun make-symbol (name)
+  (if (not (elisp--expanding-p)) (intern name)
+    (setq elisp--symbol-count (1+ elisp--symbol-count))
+    (intern (format "%s__%d" name elisp--symbol-count))))
 (defun intern-soft (name &optional _obarray)
   (let ((symbol (if (symbolp name) name (intern name))))
     (if (or (fboundp symbol) (boundp symbol)) symbol)))
@@ -604,7 +622,8 @@
 (defun purecopy (object) object)
 (defun define-hash-table-test (name _test _hash) name)
 (defun macrop (symbol)
-  (and (symbolp symbol) (fboundp (intern (format "macro--%s" symbol)))))
+  (and (symbolp symbol) (fboundp symbol) (not (functionp symbol))
+       (not (special-form-p symbol))))
 
 (defun elisp--command (function spec)
   "Return FUNCTION as a command with the interactive specification SPEC."
@@ -624,6 +643,38 @@
   "Features that are part of the editor, or whose place it takes.")
 (defun featurep (feature &optional _subfeature)
   (and (or (memq feature elisp--features) (%feature-source-file feature)) t))
+(defun documentation (function &optional _raw)
+  "Return the documentation string of FUNCTION, or nil."
+  (let ((text (if (symbolp function) (%help-function-documentation function)
+                (get function 'documentation))))
+    (and (stringp text) (not (equal text "")) text)))
+(defun documentation-property (symbol prop &optional _raw)
+  "Return the documentation string that is SYMBOL's PROP property, or nil."
+  (let ((text (or (get symbol prop)
+                  (and (eq prop 'variable-documentation)
+                       (not (functionp symbol))
+                       (get symbol 'documentation)))))
+    (and (stringp text) text)))
+(defun help-split-fundoc (docstring name &optional _section)
+  "Split a function DOCSTRING into (USAGE . DOC), or return nil.
+USAGE is what `(fn ARGUMENTS)' at its end says, with NAME for the function."
+  (when (and docstring (string-match "\\(?:\\`\\|\n\n\\)(fn\\(\\(?: .*\\)?)\\)\\'" docstring))
+    (cons (format "(%s%s" name (match-string 1 docstring))
+          (let ((doc (substring docstring 0 (match-beginning 0))))
+            (unless (equal doc "") doc)))))
+(defun read-symbol-name (prompt kind &optional default)
+  "Read the name of a symbol of KIND: `function', `command' or `variable'.
+Empty input stands for DEFAULT."
+  (let ((name (read-from-minibuffer-annotated
+               prompt
+               (cond ((eq kind 'command) (command-names))
+                     ((eq kind 'variable) (%find-variable-completion-candidates))
+                     (t (%find-function-completion-candidates)))
+               (intern (format "%s-name-history" kind)) kind)))
+    (if (and default (equal name "")) default name)))
+(defun file-name-absolute-p (filename)
+  (and (string-match "\\`[~/]" filename) t))
+
 (defun require (feature &optional filename noerror)
   "If FEATURE is not there yet, load it from FILENAME."
   (cond ((featurep feature) feature)
@@ -767,10 +818,6 @@
     (setq buffer-read-only nil)
     (let ((inhibit-read-only t)) (erase-buffer))
     (current-buffer)))
-(defun help-mode ()
-  "Major mode for viewing help text and navigating references in it."
-  (interactive)
-  (funcall 'helpful-mode))
 (defun elisp--show-temp-buffer (buffer)
   (with-current-buffer buffer
     (goto-char (point-min))
@@ -779,8 +826,6 @@
 
 ;;;; Buffers and positions
 
-(defun pos-bol (&optional n) (line-beginning-position n))
-(defun pos-eol (&optional n) (line-end-position n))
 (defun move-marker (marker position &optional buffer) (set-marker marker position buffer))
 (defun mark-marker ()
   (let ((at (funcall 'mark t)))

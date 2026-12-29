@@ -41,6 +41,10 @@ char *interpret_take_reason(void);
 
 /* Is FUNCTION an interpreted one? */
 bool interpreted_procedure(Lisp function);
+/* Whether `defvar' sets a variable that has a value, as `eval-last-sexp' does */
+void interpret_redefine(bool again);
+/* Has NAME a value that is not a function? */
+bool interpret_variable_bound(const char *name);
 /* Was the variable NAME defined by interpreted code? */
 bool interpreted_variable(const char *name);
 /* Fill in INFO if NAME was defined by interpreted code. */

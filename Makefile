@@ -24,7 +24,7 @@ SRC_DIR := src
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
 
-CFLAGS = -Wall -Wextra -std=c23 -g -Ofast -D_DEFAULT_SOURCE \
+CFLAGS = -Wall -Wextra -std=c23 -g -Ofast -fno-finite-math-only -D_DEFAULT_SOURCE \
          -Isrc -Iinclude -I$(ENGINE_DIR) -I$(ENGINE_DIR)/editor -I$(ENGINE_DIR)/vendor \
          -I$(ENGINE_DIR)/src/app -I$(ENGINE_DIR)/src/assets -I$(ENGINE_DIR)/src/audio \
          -I$(ENGINE_DIR)/src/core -I$(ENGINE_DIR)/src/editor -I$(ENGINE_DIR)/src/graphics \
@@ -95,6 +95,7 @@ test: $(TARGET) $(IMAGE)
 	@$(MAKE) test-ert
 	@$(MAKE) test-ert-native
 	@sh tests/output-ports.sh
+	@sh tests/startup-image.sh
 	@sh tests/savehist-persistence.sh
 	@sh tests/diredfl.sh
 	@sh tests/vulkan-validation-policy.sh
@@ -263,6 +264,11 @@ test-monad-source: $(TARGET)
 	@sh tests/emacs.sh
 	@"$(GLEMAX_BIN)" --batch --load tests/tutorial-buttons.el
 	@"$(GLEMAX_BIN)" --batch --load tests/mapatoms.el
+	@"$(GLEMAX_BIN)" --batch --load tests/helpful.el
+	@"$(GLEMAX_BIN)" --batch --load tests/rx.el
+	@"$(GLEMAX_BIN)" --batch --load tests/fields.el
+	@"$(GLEMAX_BIN)" --batch --load tests/emacs-lisp-more.el
+	@"$(GLEMAX_BIN)" --batch --load tests/eval-defvar.mon | grep -F "ok: defvar"
 	@"$(GLEMAX_BIN)" --batch --load tests/isearch-invisible.el
 	@GLEMAX_COMPILE=1 "$(GLEMAX_BIN)" --batch --load tests/compiled-division.el 2>/dev/null | grep -F "ok: compiled division"
 	@"$(GLEMAX_BIN)" --batch --load tests/overlays.mon
@@ -319,7 +325,7 @@ test-monad-source: $(TARGET)
 	@"$(GLEMAX_BIN)" --batch --load tests/treesit-delimiter-edits.mon | grep -F 'ok: delimiter faces after edits'
 	@"$(GLEMAX_BIN)" --batch --load tests/describe-mode.mon | grep -F 'ok: describe-mode displays buffer-specific major/minor docs'
 	@"$(GLEMAX_BIN)" --batch --load tests/describe-keymap.mon | grep -F 'ok: describe-keymap reports map bindings and documentation'
-	@"$(GLEMAX_BIN)" --batch --load tests/help-report-mode.mon | grep -F 'ok: Help reports share Helpful mode and heading navigation'
+	@"$(GLEMAX_BIN)" --batch --load tests/help-report-mode.mon | grep -F 'ok: Help reports share Help mode and heading navigation'
 	@"$(GLEMAX_BIN)" --batch --eval '(primitive-load "tests/load-theme-interactive.mon")' < tests/load-theme-interactive.input | grep -F 'ok: load-theme prompts and loads without an explicit argument'
 	@"$(GLEMAX_BIN)" --batch --load tests/transpose-lines.mon | grep -F 'ok: native line transposition covers adjacent lines and active regions'
 	@"$(GLEMAX_BIN)" --batch --load tests/c-mode-treesit.mon | grep -F 'ok: shipped multiline C highlight query'

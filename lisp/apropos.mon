@@ -63,8 +63,8 @@
   (let ([name (get-text-property position 'apropos-symbol)]
         [kind (get-text-property position 'apropos-kind)])
     (if (eq? kind 'variable)
-        (%describe-variable-by-name name)
-        (%describe-function-by-name name))))
+        (funcall 'helpful-variable (intern name))
+        (funcall 'helpful-callable (intern name)))))
 
 (define (apropos--insert-result-rows entries help-echo)
   (unless (nil? entries)

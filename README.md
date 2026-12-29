@@ -670,16 +670,25 @@ the editor instead of aborting the process.
 - `C-x C-e` / `eval-last-sexp`.
 - `C-x C-b` / `eval-buffer`.
 - `C-x C-r` / `eval-region`.
-- Helpful-style `C-h f` callable, `C-h v` variable, `C-h k` key, and `C-h x`
-  command reports, plus `C-h t`, `C-h c`, and `C-h C-f`.
-- Callable reports expose signatures/types, documentation, bindings,
-  current-file source forms and locations, and symbol properties; the file
-  form can differ from the loaded definition after edits. Variable reports
-  retain current values and customization metadata. `n`/`p` navigate headings,
-  `RET` visits the described definition, and `q` closes the report.
-- Help reports use a read-only `helpful-mode` keymap. `TAB`/`S-TAB` move to
-  metadata-backed source links, `RET` follows the selected source location,
-  and `s` visits the definition directly.
+- `C-h f` callable, `C-h v` variable, `C-h k` key, and `C-h x` command open a
+  `*helpful*` buffer. This is Emacs's `helpful.el` (`lisp/helpful.el`), whose
+  facts come from an index of the sources, `src/source_index.c`:
+  - the signature, documentation, keys in every keymap, aliases, and properties;
+  - the references in all Lisp and C files, with the form each is in; "Find all
+    references" lists them all in a buffer of their own;
+  - the source code with its own highlighting. For a primitive that is its
+    function in C, found through its registration, with the comment above it.
+- In these buffers `n`/`p` go to the next/previous section and centre it,
+  `TAB`/`S-TAB` move between buttons, `RET` follows the button or reference at
+  point (in the source code: to the same character in its file), `s` visits the
+  definition, `g` updates, and `q` leaves. The text is centred and
+  `helpful-body-width` columns wide.
+- `find-function`, `find-variable`, and `find-face-definition` use the same
+  index, so they go to the body of a C primitive too. From Lisp it is
+  `source-definition`, `source-references`, `source-aliases`, and `source-text`.
+- The other reports, in `*Help*`, use the read-only `help-mode`.
+- `visual-line-mode` (or `word-wrap`) breaks long lines between words;
+  `olivetti-mode` also centres the text, `olivetti-body-width` columns wide.
 - `C-h f` completion contains callable names only. Its `*Completions*` rows
   show an arrow signature and documentation with Marginalia styling; unknown
   signatures are shown as `? -> ?`.
@@ -983,7 +992,7 @@ coverage.
   command, and opens its full report from the symbol button; variables are
   excluded from its candidate list.
 - The help guide, binding list, and command apropos reports use the shared
-  `helpful-mode` display path; report section titles support `n`/`p`
+  `help-mode` display path; report section titles support `n`/`p`
   heading navigation.
 - `describe-key-briefly` resolves the active keymap surface.
 - `C-h t` searches Monad functions by inferred type signature. Enter a type
@@ -1191,6 +1200,9 @@ frame wrappers, file-mode selection, and language modes.
 | `lisp/global-keys.mon`           | the default global keys of Emacs. |
 | `lisp/grep.mon`                  | run grep, go to matches; projects and definitions. |
 | `lisp/help-keys.mon`             | help about keys and commands, after help.el. |
+| `lisp/helpful.el`, `lisp/helpful-lib.el` | The `*helpful*` buffers, from Emacs's `helpful.el`, and the parts of `dash`, `s`, and `f` they use. |
+| `lisp/rx.el`                     | The `rx` macro and `rx-to-string`. |
+| `lisp/olivetti.mon`              | `olivetti-mode`: centred text of a limited width. |
 | `lisp/kmacro.mon`                | keyboard macros, after kmacro.el. |
 | `lisp/marginalia.mon`            | Annotations of completion candidates. |
 | `lisp/misc.mon`                  | commands about frames, the display and files. |
@@ -1888,6 +1900,7 @@ maintainer’s guide rather than a promise that every private symbol is stable A
 | `src/main.c`            | 1,951 | CLI parsing, batch pipeline, GUI boot, event loop, frame pacing, timer cadence, startup and shutdown orchestration.                                               |
 | `src/marker.c`          | 265   | Moving marker implementation and buffer-lifetime handling.                                                                                                        |
 | `src/minibuf.c`         | 3,202 | Minibuffer recursive interaction, completion UI, history, messages/echo area, and help-facing reads.                                                              |
+| `src/source_index.c`    | 924   | Where functions, variables, and faces are defined and used in the Lisp and C sources, for help and `find-function`. |
 | `src/modeline.c`        | 382   | Mode-line formatting, rendering inputs, and FPS/status constructs.                                                                                                |
 | `src/monad_editor.c`    | 46    | First editor-owned command slice published into the Monad object space.                                                                                           |
 | `src/monad_eval.c`      | 11    | Interactive eval-and-print path routed through the persistent Monad image.                                                                                        |

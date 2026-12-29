@@ -181,6 +181,25 @@ The current window configuration goes to the top half."
   (interactive)
   (window--buffers-rotated 1))
 
+(define-minor-mode visual-line-mode
+  "Toggle visual line based editing in the current buffer.
+Lines that are too long are broken between words."
+  :lighter " Wrap"
+  (make-local-variable 'word-wrap)
+  (setq word-wrap visual-line-mode)
+  (when visual-line-mode
+    (make-local-variable 'truncate-lines)
+    (setq truncate-lines nil)))
+
+(defun toggle-word-wrap (&optional arg)
+  "Toggle word wrap in this buffer: whether lines break between words."
+  (interactive "P")
+  (let ((on (if arg (> (prefix-numeric-value arg) 0)
+              (not (buffer-local-value 'word-wrap (current-buffer))))))
+    (make-local-variable 'word-wrap)
+    (setq word-wrap on)
+    (message "Word wrapping %s" (if on "enabled" "disabled"))))
+
 (defun toggle-truncate-lines (&optional arg)
   "Toggle truncating of long lines for the current buffer.
 When truncating is off, long lines are folded.

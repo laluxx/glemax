@@ -48,16 +48,46 @@ static float numbers_width(const Window *window) {
               : 0;
 }
 
-float window_text_left(const Window *window) {
-  return window->x + (float)selected_frame->left_fringe_width +
-         numbers_width(window);
-}
-
-float window_text_width(const Window *window) {
+/* What is left for text and margins between the fringes. */
+static float inner_width(const Window *window) {
   return window->width -
          (float)(selected_frame->left_fringe_width +
                  selected_frame->right_fringe_width) -
          numbers_width(window);
+}
+
+/* Each of the two margins of a buffer whose text is centred. */
+static float margin_width(const Window *window) {
+  if (!window->buffer || window->buffer->body_columns <= 0 ||
+      window->is_minibuffer)
+    return 0;
+  Font *font = get_buffer_face_font(window->buffer, get_face(FACE_DEFAULT));
+  if (!font)
+    return 0;
+  float body = (float)window->buffer->body_columns * character_width(font, ' ');
+  float margins = inner_width(window) - body;
+  return margins > 0 ? (float)(int)(margins / 2) : 0;
+}
+
+float window_text_left(const Window *window) {
+  return window->x + (float)selected_frame->left_fringe_width +
+         margin_width(window) + numbers_width(window);
+}
+
+float window_text_width(const Window *window) {
+  return inner_width(window) - 2 * margin_width(window);
+}
+
+/* (set-buffer-body-width COLUMNS): nil or 0 for all of the window */
+static Lisp set_buffer_body_width(Lisp columns) {
+  if (!lisp_nil_p(columns) && !lisp_is_int(columns))
+    lisp_wrong_type_arg("set-buffer-body-width", 1, columns);
+  current_buffer->body_columns = lisp_nil_p(columns) ? 0 : lisp_to_int(columns);
+  return lisp_own(columns);
+}
+
+void line_numbers_init(void) {
+  lisp_c_define_gsubr("set-buffer-body-width", 1, 0, 0, set_buffer_body_width);
 }
 
 LineNumbers line_numbers_begin(const Window *window, size_t start) {

@@ -661,7 +661,10 @@ char *lisp_eval_string_protected(const char *script, Lisp *result) {
       *result = LISP_NIL;
     return lisp_take_error();
   }
-  Lisp value = lisp_c_eval_string(script);
+  /* As when the image was baked, which is to recognize this. */
+  if (!lisp_monad_eval_quiet(script))
+    lisp_misc_error("eval", "Monad evaluation failed", LISP_NIL);
+  Lisp value = lisp_own(LISP_NIL);
   lisp_protected_top = frame.previous;
   if (result)
     *result = value;
@@ -883,10 +886,18 @@ typedef struct PropItem {
   struct PropItem *next;
 } PropItem;
 
-static PropEntry *prop_entries;
+/* The objects that have properties, by address. */
+enum { PROP_BUCKETS = 4096 };
+static PropEntry *prop_entries[PROP_BUCKETS];
+
+static PropEntry **prop_bucket(Lisp object) {
+  uint64_t address = (uint64_t)(uintptr_t)object;
+  return &prop_entries[(address * 0x9E3779B97F4A7C15u) >> 52];
+}
 
 static PropEntry *prop_find(Lisp object, bool create) {
-  for (PropEntry *e = prop_entries; e; e = e->next)
+  PropEntry **bucket = prop_bucket(object);
+  for (PropEntry *e = *bucket; e; e = e->next)
     if (e->object == object)
       return e;
   if (!create)
@@ -895,8 +906,8 @@ static PropEntry *prop_find(Lisp object, bool create) {
   if (!entry)
     die("property registry allocation failed", NULL);
   lisp_ref(&entry->object, object);
-  entry->next = prop_entries;
-  prop_entries = entry;
+  entry->next = *bucket;
+  *bucket = entry;
   return entry;
 }
 
@@ -942,7 +953,7 @@ Lisp lisp_property(Lisp obj, const char *key, bool *found) {
 }
 
 void lisp_forget_properties(Lisp obj) {
-  PropEntry **link = &prop_entries;
+  PropEntry **link = prop_bucket(obj);
   while (*link) {
     if ((*link)->object == obj) {
       PropEntry *dead = *link;
@@ -1983,7 +1994,8 @@ static Lisp read_number_or_symbol(Reader *r, int first) {
     return result;
   }
   double real = strtod(text, &end);
-  if (end && *end == '\0' && end != text) {
+  if (end && *end == '\0' && end != text &&
+      strpbrk(text, "0123456789")) { // Not the names inf and nan
     Lisp result = lisp_float(real);
     lisp_sb_free(&sb);
     return result;
@@ -2308,9 +2320,13 @@ void lisp_core_shutdown(void) {
     free(dead);
   }
   ports_shutdown();
-  while (prop_entries) {
-    PropEntry *dead = prop_entries;
-    prop_entries = dead->next;
+  for (size_t bucket = 0; bucket < PROP_BUCKETS;) {
+    PropEntry *dead = prop_entries[bucket];
+    if (!dead) {
+      bucket++;
+      continue;
+    }
+    prop_entries[bucket] = dead->next;
     lisp_unref(&dead->object);
     while (dead->items) {
       PropItem *item = dead->items;

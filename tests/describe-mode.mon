@@ -61,7 +61,7 @@
 (goto-char help-fns-mode-button-position)
 (unless (keychord-process-key "RET")
   (error "RET did not follow the major mode button"))
-(set-buffer "*Help*")
+(set-buffer "*helpful command: help-fns-fixture-mode*")
 (unless (string-contains (buffer-substring 0 (buffer-size))
                          "help-fns-fixture-mode is an interactive function")
   (error "major mode button did not open its function documentation"))

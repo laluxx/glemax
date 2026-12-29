@@ -29,7 +29,6 @@ static const struct {
     {"bound-and-true-p", 1, "(and (boundp '$1) (symbol-value '$1))"},
     {"with-no-warnings", 0, "(progn $@1)"},
     {"with-suppressed-warnings", 1, "(progn $@2)"},
-    {"static-if", 2, "(if $1 $2 $@3)"},
     {"while-no-input", 0, "(progn $@1)"},
     {"with-syntax-table", 1,
      "(let ((old# (syntax-table))) (unwind-protect (progn (set-syntax-table $1)"
@@ -91,7 +90,6 @@ static const struct {
     {"make-obsolete-variable", 1, "nil"},
     {"define-icon", 1, "(elisp--define-icon '$1 '$3)"},
     {"defvar-keymap", 1, "(elisp-keymap $1 $@2)"},
-    {"rx", 0, "(rx-to-string '(seq $@1))"},
     {"setq-default", 2, "(set-default '$1 $2)"},
     {"easy-menu-define", 1, "nil"},
 };

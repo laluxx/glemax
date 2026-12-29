@@ -363,6 +363,10 @@ static Lisp constant_symbol(const char *name) {
   return NULL;
 }
 
+static bool variable_bound(const char *name);
+
+bool interpret_variable_bound(const char *name) { return variable_bound(name); }
+
 static bool variable_bound(const char *name) {
   bool found = false;
   Lisp value = lisp_lookup(name, &found);
@@ -1280,6 +1284,10 @@ static void define_function(Lisp form, Lisp name) {
 /* How many forms of the file have been started. */
 static int forms_begun;
 
+static bool redefining;
+
+void interpret_redefine(bool again) { redefining = again; }
+
 static Lisp evaluate_top_level(Lisp form) {
   Lisp name = defined_name(form);
   if (!name) {
@@ -1296,9 +1304,16 @@ static Lisp evaluate_top_level(Lisp form) {
   if (defines_function(form)) {
     define_function(form, name);
   } else {
-    Lisp value = evaluate(second(rest(form)), NULL);
-    define_variable(name, value);
-    lisp_drop(&value);
+    /* `defvar' leaves a variable that has a value alone. */
+    if (special_form(first(form)) != FORM_DEFVAR ||
+        redefining || !variable_bound(lisp_symbol_name(name))) {
+      Lisp value = evaluate(second(rest(form)), NULL);
+      define_variable(name, value);
+      lisp_drop(&value);
+    }
+    Lisp documentation = first(rest(rest(rest(form))));
+    if (lisp_is_string(documentation))
+      lisp_set_property(name, "documentation", documentation);
   }
   return lisp_own(name);
 }

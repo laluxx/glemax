@@ -24,6 +24,8 @@
 #include "keystrokes.h"
 #include "which_key.h"
 #include "search.h"
+#include "line_numbers.h"
+#include "source_index.h"
 #include "interpret.h"
 #include "lisp_internal.h"
 #include "text_input.h"
@@ -697,35 +699,6 @@ static Lisp lisp_monad_variable_bound_p(Lisp variable) {
   return lisp_variable_bound_p(variable);
 }
 
-static Lisp lisp_monad_defalias(Lisp alias, Lisp definition) {
-  if (!lisp_is_symbol(alias))
-    lisp_wrong_type_arg("defalias", 1, alias);
-
-  Lisp value = lisp_own(definition);
-  Lisp source_name = LISP_NIL;
-  if (lisp_is_symbol(definition)) {
-    bool bound = false;
-    Lisp target = lisp_symbol_value(definition, &bound);
-    if (bound && lisp_is_procedure(target)) {
-      lisp_drop(&value);
-      value = target;
-      source_name = lisp_own(definition);
-    } else {
-      lisp_drop(&target);
-    }
-  } else if (lisp_is_procedure(definition)) {
-    char *name = lisp_proc_name(definition);
-    if (name && name[0] != '<')
-      source_name = lisp_from_locale_symbol(name);
-    free(name);
-  }
-  lisp_set_value(alias, value);
-  if (!lisp_nil_p(source_name))
-    lisp_set_property(alias, "definition-name", source_name);
-  lisp_drop(&source_name);
-  return lisp_own(alias);
-}
-
 /* The function that SYMBOL names, owned, or NULL. */
 static Lisp symbol_function(Lisp symbol) {
   Lisp variable = lisp_module_variable(lisp_current_module(), symbol);
@@ -740,6 +713,35 @@ static Lisp symbol_function(Lisp symbol) {
                             lisp_symbol_name(symbol)) < (int)sizeof(builtin))
     function = lisp_host_primitive(builtin); // Expanded in place in calls
   return function;
+}
+
+/* (defalias ALIAS DEFINITION [DOCSTRING]) */
+static Lisp lisp_monad_defalias(Lisp alias, Lisp definition, Lisp documentation) {
+  if (!lisp_is_symbol(alias))
+    lisp_wrong_type_arg("defalias", 1, alias);
+
+  Lisp value = lisp_own(definition);
+  Lisp source_name = LISP_NIL;
+  if (lisp_is_symbol(definition)) {
+    Lisp target = symbol_function(definition);
+    if (target) {
+      lisp_drop(&value);
+      value = target;
+      source_name = lisp_own(definition);
+    }
+  } else if (lisp_is_procedure(definition)) {
+    char *name = lisp_proc_name(definition);
+    if (name && name[0] != '<')
+      source_name = lisp_from_locale_symbol(name);
+    free(name);
+  }
+  lisp_set_value(alias, value);
+  if (!lisp_nil_p(source_name))
+    lisp_set_property(alias, "definition-name", source_name);
+  if (lisp_is_string(documentation))
+    lisp_set_property(alias, "function-documentation", documentation);
+  lisp_drop(&source_name);
+  return lisp_own(alias);
 }
 
 /* The function that FUNCTION, a function or its name, stands for, owned. */
@@ -766,7 +768,7 @@ static Lisp lisp_fboundp(Lisp symbol) {
   if (!lisp_is_symbol(symbol))
     lisp_wrong_type_arg("fboundp", 1, symbol);
   Lisp function = symbol_function(symbol);
-  bool bound = function != NULL;
+  bool bound = function != NULL || elisp_knows_macro(lisp_symbol_name(symbol));
   lisp_drop(&function);
   return lisp_from_bool(bound);
 }
@@ -808,6 +810,18 @@ static Lisp lisp_monad_apply(Lisp function, Lisp arguments) {
   lisp_drop(&spread);
   lisp_drop(&reversed);
   return result;
+}
+
+/* (definition-type SYMBOL): the type Monad inferred, as a string, or nil */
+static Lisp definition_type(Lisp symbol) {
+  if (!lisp_is_symbol(symbol))
+    lisp_wrong_type_arg("definition-type", 1, symbol);
+  GlemaxMonadDefinitionInfo info = {0};
+  return glemax_monad_image_definition_info(
+             lisp_monad_image(), lisp_symbol_name(symbol), &info) &&
+                 info.type_signature[0]
+             ? lisp_from_locale_string(info.type_signature)
+             : lisp_own(LISP_NIL);
 }
 
 static Lisp lisp_help_function_documentation(Lisp symbol) {
@@ -2688,7 +2702,9 @@ void eval_last_sexp(void) {
   /* Preserve top-level definitions and other REPL forms exactly.  Result
    * printing is the evaluator's responsibility; the host only redirects
    * its output into the echo area or current buffer. */
+  interpret_redefine(true);
   bool ok = eval_monad_capture_stdout(expr, &output);
+  interpret_redefine(false);
   if (ok && output && *output) {
     /* The REPL printer terminates values with a newline.  Echo areas are
      * single logical messages, so remove only trailing line endings. */
@@ -4515,7 +4531,7 @@ static void replace_help_buffer(Buffer *buffer, const char *text) {
    * unwinding an error, so install the published mode state directly rather
    * than re-entering the live image or running mode hooks. */
   Lisp major_mode = lisp_from_locale_symbol("major-mode");
-  Lisp mode_name = lisp_from_locale_symbol("helpful-mode");
+  Lisp mode_name = lisp_from_locale_symbol("help-mode");
   Lisp assigned = buffer_set(major_mode, mode_name, buffer);
   lisp_drop(&assigned);
   lisp_drop(&major_mode);
@@ -4526,7 +4542,7 @@ static void replace_help_buffer(Buffer *buffer, const char *text) {
   lisp_drop(&assigned);
   lisp_drop(&mode_label_symbol);
   lisp_drop(&mode_label);
-  Lisp map = lisp_lookup("helpful-mode-map", NULL);
+  Lisp map = lisp_lookup("help-mode-map", NULL);
   if (!lisp_is_true(map) || lisp_nil_p(map)) {
     lisp_drop(&map);
     map = lisp_lookup("special-mode-map", NULL);
@@ -5008,7 +5024,7 @@ static void style_help_source_link(Buffer *buffer, const char *report,
   size_t start = rope_byte_to_char(buffer->rope, start_byte);
   size_t end = rope_byte_to_char(buffer->rope, end_byte);
   put_text_property(buffer, start, end,
-                    lisp_from_utf8_symbol("helpful-source-link"), LISP_T);
+                    lisp_from_utf8_symbol("help-source-link"), LISP_T);
   put_text_property(buffer, start, end, lisp_from_utf8_symbol("face"),
                     lisp_from_int(face_id_from_name("help-key-binding")));
 }
@@ -6047,30 +6063,27 @@ static Lisp lisp_current_column(void) {
   return lisp_int(native_current_column());
 }
 
-static Lisp lisp_line_beginning_position(Lisp n_lisp) {
-  int n = 1; // Default to 1
-
-  if (!LISP_UNBOUND_P(n_lisp) && !lisp_is_false(n_lisp)) {
-    if (!lisp_is_integer(n_lisp)) {
-      lisp_wrong_type_arg("line-beginning-position", 1, n_lisp);
-    }
-    n = lisp_to_int(n_lisp);
-  }
-
-  return lisp_from_size_t(line_beginning_position(n));
+/* The argument N of FUNCTION: 1 if it is nil. */
+static int line_argument(const char *function, Lisp n) {
+  if (LISP_UNBOUND_P(n) || lisp_is_false(n))
+    return 1;
+  if (!lisp_is_integer(n))
+    lisp_wrong_type_arg(function, 1, n);
+  return lisp_to_int(n);
 }
 
-static Lisp lisp_line_end_position(Lisp n_lisp) {
-  int n = 1; // Default to 1
+static Lisp lisp_line_beginning_position(Lisp n) {
+  return lisp_from_size_t(
+      line_beginning_in_field(line_argument("line-beginning-position", n)));
+}
 
-  if (!LISP_UNBOUND_P(n_lisp) && !lisp_is_false(n_lisp)) {
-    if (!lisp_is_integer(n_lisp)) {
-      lisp_wrong_type_arg("line-end-position", 1, n_lisp);
-    }
-    n = lisp_to_int(n_lisp);
-  }
+static Lisp lisp_pos_bol(Lisp n) {
+  return lisp_from_size_t(line_beginning_position(line_argument("pos-bol", n)));
+}
 
-  return lisp_from_size_t(line_end_position(n));
+static Lisp lisp_line_end_position(Lisp n) {
+  return lisp_from_size_t(
+      line_end_position(line_argument("line-end-position", n)));
 }
 
 // arg
@@ -7058,8 +7071,7 @@ static Lisp lisp_keychord_process_key_action(Lisp notation_lisp, int action,
   bool handled = notation && parse_keychord_notation(notation, &chord);
   for (size_t i = 0; handled && i < chord.length; ++i) {
     treesit_track_repeat_event(chord.keys[i], action);
-    handled =
-        dispatch_key(chord.keys[i], action, chord.mods[i]);
+    handled = send_key(chord.keys[i], action, chord.mods[i]);
   }
   if (action == GLFW_RELEASE)
     treesit_flush_released_repeat_edits();
@@ -9361,7 +9373,7 @@ static bool str_ends_with(const char *str, const char *suffix) {
 static const char *const first_libraries[] = {
     "subr.mon",    "cus-start.mon",  "timer.mon",      "minor-mode.mon", "derived.mon",    "apropos.mon",
     "progmodes/prog-mode.mon",       "help.mon",       "paragraphs.mon",
-    "simple.mon",  "elisp.el",       "faces.el", "button.el",      "font-lock.el",   "org-faces.el", "isearch-invisible.el", "dired.mon",      "window.mon",     "replace.mon",
+    "simple.mon",  "elisp.el", "rx.el",       "faces.el", "button.el",      "font-lock.el",   "org-faces.el", "isearch-invisible.el", "dired.mon",      "window.mon",     "replace.mon",
 };
 
 static bool library_loaded_first(const char *name) {
@@ -9454,6 +9466,38 @@ static void load_directory(const char *dir_path) {
     }
   }
   free(names);
+}
+
+/* The name of FILE without symbolic links.  What does not exist is kept. */
+static Lisp lisp_file_truename(Lisp file) {
+  Lisp full = lisp_call_named("expand-file-name", 1, &file);
+  if (!lisp_is_string(full))
+    return full;
+  char *name = strdup(lisp_c_string(full)), *real;
+  lisp_drop(&full);
+  size_t length = strlen(name), end = length;
+  while (!(real = realpath(end ? name : "/", NULL)) && end) {
+    while (end && name[end - 1] != '/')
+      end--;
+    if (end)
+      name[--end] = '\0'; // The slash
+  }
+  /* What was cut off is still there, after each NUL. */
+  char *result = NULL;
+  for (size_t i = end; i < length; i++)
+    if (!name[i])
+      name[i] = '/';
+  bool rooted = real && strcmp(real, "/") == 0;
+  if (length > 1 && end == length && name[length - 1] == '/')
+    end--; // It names a directory
+  if (asprintf(&result, "%s%s", rooted && end < length ? "" : real ? real : "",
+               name + end) < 0)
+    abort();
+  Lisp value = lisp_string(result);
+  free(real);
+  free(name);
+  free(result);
+  return value;
 }
 
 static Lisp lisp_directory_files(Lisp dirname) {
@@ -9980,7 +10024,8 @@ void lisp_init_bindings(void) {
   lisp_c_define_gsubr("module-variable", 2, 0, 0, lisp_monad_module_variable);
   lisp_c_define_gsubr("variable-ref", 1, 0, 0, lisp_monad_variable_ref);
   lisp_c_define_gsubr("variable-bound?", 1, 0, 0, lisp_monad_variable_bound_p);
-  lisp_c_define_gsubr("defalias", 2, 0, 0, lisp_monad_defalias);
+  lisp_c_define_gsubr("file-truename", 1, 0, 0, lisp_file_truename);
+  lisp_c_define_gsubr("defalias", 2, 1, 0, lisp_monad_defalias);
   lisp_c_define_gsubr("funcall", 1, 0, 1, lisp_monad_funcall);
   lisp_c_define_gsubr("fboundp", 1, 0, 0, lisp_fboundp);
   lisp_c_define_gsubr("symbol-function", 1, 0, 0, lisp_symbol_function);
@@ -10075,6 +10120,9 @@ void lisp_init_bindings(void) {
    * empty rest list before the compatibility callback saw it. */
   init_condition_bindings();
   init_fns();
+  source_index_init();
+  line_numbers_init();
+  lisp_c_define_gsubr("definition-type", 1, 0, 0, definition_type);
   init_keymaps();
   init_search_bindings();
   init_kmacro_bindings();
@@ -10215,6 +10263,7 @@ void lisp_init_bindings(void) {
   set_default(lisp_from_utf8_symbol("fill-column"), lisp_from_int(70));
   set_default(lisp_from_utf8_symbol("tab-width"), lisp_from_int(8));
   set_default(lisp_from_utf8_symbol("truncate-lines"), LISP_NIL);
+  set_default(lisp_from_utf8_symbol("word-wrap"), LISP_NIL);
   set_default(lisp_from_utf8_symbol("header-line-format"), LISP_NIL);
   mark_automatically_buffer_local(lisp_from_utf8_symbol("header-line-format"));
   set_default(lisp_from_utf8_symbol("mode-line-format"),
@@ -10959,6 +11008,8 @@ void lisp_init_bindings(void) {
   lisp_c_define_gsubr("line-beginning-position", 0, 1, 0,
                       lisp_line_beginning_position);
   lisp_c_define_gsubr("line-end-position", 0, 1, 0, lisp_line_end_position);
+  lisp_c_define_gsubr("pos-bol", 0, 1, 0, lisp_pos_bol);
+  lisp_c_define_gsubr("pos-eol", 0, 1, 0, lisp_line_end_position);
 
   // Buffer content
   lisp_c_define_gsubr("buffer-substring", 2, 0, 0, lisp_buffer_substring);

@@ -1537,6 +1537,7 @@ void wm_note_point_change(Window *win, Buffer *buffer, size_t old_point,
       buffer->last_edit_insert_chars == 1 &&
       buffer->last_edit_delete_chars == 0;
   if (ch == '\n' || ch == '\t' || !win->scroll_cursor_font ||
+      buffer->wrap_cache.words ||
       (!same_text && !one_char_insert)) {
     win->scroll_cursor_valid = false;
     return;
@@ -1711,6 +1712,7 @@ static const TextRows *measure_minibuffer_text(Buffer *buffer, Font *plain,
   size_t position = 0, run_end = 0;
   Font *font = plain;
   float plain_width = plain ? character_width(plain, ' ') : 0, x = 0;
+  int scale = buffer_text_scale_amount(buffer);
   rope_iter_t iter;
   rope_iter_init(&iter, buffer->rope, 0);
   for (uint32_t c; rope_iter_next_char(&iter, &c); position++) {
@@ -1719,7 +1721,7 @@ static const TextRows *measure_minibuffer_text(Buffer *buffer, Font *plain,
       Face *face = get_face(
           get_face_id_and_next_change(buffer, position, length, &change));
       run_end = change > position ? change : position + 1;
-      font = face ? get_buffer_face_font(buffer, face) : plain;
+      font = face ? get_face_font_at_scale(face, scale) : plain;
       if (face && face->box)
         rows.box_extra = 2.0f;
     }

@@ -9,6 +9,7 @@ typedef struct Window Window;
 
 /* Where the text of WINDOW is: between the fringes, right of the line numbers
  * if `display-line-numbers' asks for them. */
+void line_numbers_init(void);
 float window_text_left(const Window *window);
 float window_text_width(const Window *window);
 

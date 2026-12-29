@@ -654,6 +654,7 @@ static size_t walk_row(const RowWalk *walk, size_t limit, float *goal,
   size_t at = walk->start, look = at, run_end = at;
   size_t hidden = SIZE_MAX; // The start of what is hidden before AT
   float x = 0.0f, wanted = *goal, tail_x = 0.0f;
+  int scale = buffer_text_scale_amount(buffer);
   rope_iter_t text;
   rope_iter_init(&text, buffer->rope, at);
   uint32_t c;
@@ -683,7 +684,7 @@ static size_t walk_row(const RowWalk *walk, size_t limit, float *goal,
       Face *face =
           get_face(get_face_id_and_next_change(buffer, at, walk->end,
                                                &run_end));
-      font = face ? get_buffer_face_font(buffer, face) : plain;
+      font = face ? get_face_font_at_scale(face, scale) : plain;
       if (!font)
         font = plain;
       if (run_end <= at)

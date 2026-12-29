@@ -221,7 +221,12 @@ assignments, stable shader names, shader-attribute inheritance/overrides, and
 the `describe-key` message report are asserted in Monad or the focused
 `tests/face-shader-api.sh` integration;
 interactive prompt text comes from small `.input` fixtures.
-`tests/helpful.mon` checks the Helpful-style C-h entry points, the default
+`tests/helpful.el` checks what the Helpful buffers show and visit for Lisp, C
+and what has no file, `tests/rx.el` compares `rx` with what Emacs 31 makes of
+the same forms, `tests/fields.el` and `tests/emacs-lisp-more.el` are ERT files that pass in Emacs
+as well (`emacs -Q --batch -l FILE`), and `tests/startup-image.sh` checks that starting replays the baked
+image instead of starting the compiler, in a window as well as with --batch.
+`tests/helpful.mon` checks the C-h entry points, the default
 heading-navigation map, and completion limited to interactive commands.
 `tests/helpful-ui.sh` opens a Helpful report in a real GUI, audits its source
 link and `n` heading movement, opens command Apropos results, then follows a

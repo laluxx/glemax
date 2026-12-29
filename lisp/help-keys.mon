@@ -18,7 +18,17 @@
     (sort keys (lambda (a b) (or (< (length a) (length b))
                                  (and (= (length a) (length b))
                                       (string< a b)))))))
-(define where-is-internal help--keymap-description)
+(defun where-is-internal (definition &optional keymap firstonly &rest _ignored)
+  "Return the keys that run DEFINITION, as a list of strings.
+KEYMAP is searched before the global map.  If FIRSTONLY is not nil, return
+only the first key, or nil."
+  (let* ((name (format "%s" definition)) (own nil))
+    (when (keymapp keymap)
+      (dolist (entry (keymap-bindings keymap))
+        (when (equal (format "%s" (nth 1 entry)) name)
+          (setq own (cons (car entry) own)))))
+    (let ((keys (append (reverse own) (help--keymap-description definition))))
+      (if firstonly (car keys) keys))))
 
 (defun where-is (definition &optional insert)
   "Print message listing key sequences that invoke the command DEFINITION.

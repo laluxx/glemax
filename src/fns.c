@@ -3,6 +3,7 @@
  *
  * Lists are immutable once they are in the image, so the functions that may
  * reuse their argument in Emacs return a new list here. */
+#include "elisp.h"
 #include "lisp.h"
 #include "keymaps.h"
 #include "marker.h"
@@ -164,28 +165,28 @@ static Lisp mapcan(Lisp f, Lisp sequence) {
   return result;
 }
 
+static Lisp concat(Lisp sequences);
+
 static Lisp mapconcat(Lisp f, Lisp sequence, Lisp separator) {
-  const char *between =
-      given(separator) ? string_of("mapconcat", 3, separator) : "";
+  if (given(separator))
+    string_of("mapconcat", 3, separator);
   Lisp values = mapcar(f, sequence);
-  char *text = NULL;
-  size_t size = 0;
-  FILE *out = open_memstream(&text, &size);
+  LispVec parts = {0};
   for (Lisp rest = values; lisp_is_cons(rest); rest = lisp_cdr_borrowed(rest)) {
-    Lisp value = lisp_car_borrowed(rest);
-    if (rest != values)
-      fputs(between, out);
-    if (lisp_is_string(value))
-      fputs(lisp_c_string(value), out);
-    else if (!lisp_nil_p(value)) {
-      fclose(out);
-      free(text);
-      lisp_wrong_type_arg("mapconcat", 1, value);
-    }
+    if (rest != values && given(separator))
+      lisp_vec_push(&parts, lisp_own(separator));
+    lisp_vec_push(&parts, lisp_car(rest));
   }
-  fclose(out);
-  Lisp result = lisp_string_n(text, size);
-  free(text);
+  Lisp list = lisp_own(LISP_NIL);
+  while (parts.count) {
+    Lisp part = parts.items[--parts.count], rest = list;
+    list = lisp_cons(part, rest);
+    lisp_drop(&part);
+    lisp_drop(&rest);
+  }
+  lisp_vec_free(&parts);
+  Lisp result = concat(list);
+  lisp_drop(&list);
   lisp_drop(&values);
   return result;
 }
@@ -465,6 +466,8 @@ static Lisp zerop(Lisp v) {
 static Lisp functionp(Lisp v) {
   if (!lisp_is_symbol(v))
     return lisp_bool(lisp_is_procedure(v));
+  if (elisp_knows_macro(lisp_symbol_name(v)))
+    return lisp_bool(false);
   return lisp_call_named("fboundp", 1, &v);
 }
 

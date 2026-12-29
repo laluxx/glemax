@@ -103,7 +103,11 @@ if [ -z "$undo_pool_allocations" ] || [ "$undo_pool_allocations" -gt 8 ]; then
     exit 1
 fi
 
-if [ -z "$lookup_cache_hits" ] || [ "$lookup_cache_hits" -lt 90 ]; then
+# Obsidian counts these only if it is built with OBS_KEYCHORD_PROFILE; its own
+# tests/native/keymap_image.c does that.
+if ! nm "$root/glemax" 2>/dev/null | grep -q keychord_lookup_cache_hit_count; then
+    echo "not counted by this build: lookup_cache_hits"
+elif [ -z "$lookup_cache_hits" ] || [ "$lookup_cache_hits" -lt 90 ]; then
     printf '%s\n' "$output" >&2
     printf '%s\n' 'physical key dispatch linearly scanned the keymap' >&2
     exit 1

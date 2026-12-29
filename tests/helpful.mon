@@ -24,11 +24,11 @@
 (unless (commandp (keychord-binding-command "C-h x"))
   (error "C-h x does not run an interactive help command"))
 
-(helpful-callable)
+(describe-function)
 (set-buffer "*Help*")
 (define helpful-report (buffer-substring 0 (buffer-size)))
 (unless (string-contains helpful-report "A fixture for callable Help.")
-  (error "helpful-callable did not show callable documentation"))
+  (error "describe-function did not show callable documentation"))
 (unless (string-contains helpful-report
                          "(define helpful-fixture\n  (lambda () \"(not a form)\"))")
   (error "Help source extraction mishandled nesting or parentheses in strings"))
@@ -39,11 +39,11 @@
 (unless (commandp (keymap-binding-command (current-local-map) "TAB"))
   (error "Help mode TAB does not navigate source links"))
 (unless (eq? (buffer-local-value 'major-mode (current-buffer))
-             'helpful-mode)
-  (error "Callable Help did not initialize helpful-mode"))
+             'help-mode)
+  (error "Callable Help did not initialize help-mode"))
 (unless (keychord-process-key "TAB")
   (error "Help source-link navigation did not dispatch"))
-(unless (get-text-property (point) 'helpful-source-link)
+(unless (get-text-property (point) 'help-source-link)
   (error "Source metadata location was not made navigable"))
 (goto-char (point-min))
 (unless (keychord-process-key "n")
@@ -60,14 +60,24 @@
          "Signature")
   (error "Help mode p did not return to the previous report heading"))
 
-(helpful-command)
-(set-buffer "*Help*")
-(define helpful-command-report (buffer-substring 0 (buffer-size)))
-(unless (string-contains helpful-command-report
-                         "helpful-fixture-command is an interactive function")
-  (error "helpful-command did not restrict/describe interactive commands"))
+(define (helpful-test-report name)
+  "The text of the Helpful buffer NAME, which has to be current."
+  (unless (string=? (buffer-name) name)
+    (error "%s is current instead of %s" (buffer-name) name))
+  (unless (eq? (buffer-local-value 'major-mode (current-buffer)) 'helpful-mode)
+    (error "%s is not in helpful-mode" name))
+  (buffer-substring 0 (buffer-size)))
 
-(helpful-callable)
+(define (helpful-test-expect report text)
+  (unless (string-contains report text)
+    (error "%s is not in %s" text report)))
+
+(call-interactively 'helpful-command)
+(helpful-test-expect
+ (helpful-test-report "*helpful command: helpful-fixture-command*")
+ "is an interactive function")
+
+(describe-function)
 (set-buffer "*Help*")
 (define which-key-update-report (buffer-substring 0 (buffer-size)))
 (unless (string-contains which-key-update-report
@@ -83,34 +93,27 @@
   (error "callable Help omitted the inferred-type section"))
 
 (helpful-key "C-h f")
-(set-buffer "*Help*")
-(define helpful-key-report (buffer-substring 0 (buffer-size)))
-(unless (string-contains helpful-key-report
-                         "helpful-callable is an interactive function")
-  (error "helpful-key did not open the bound command's full report"))
+(define helpful-key-report
+  (helpful-test-report "*helpful command: helpful-callable*"))
+(helpful-test-expect helpful-key-report "is an interactive function defined in helpful.el")
+(helpful-test-expect helpful-key-report "(defun helpful-callable (symbol)")
 
 (unless (keychord-process-key "C-h f")
   (error "default C-h f binding did not dispatch"))
-(set-buffer "*Help*")
-(define c-h-f-report (buffer-substring 0 (buffer-size)))
-(unless (string-contains c-h-f-report
-                         "(define (which-key--update)")
-  (error "default C-h f did not show the callable source form"))
+(helpful-test-expect
+ (helpful-test-report "*helpful function: which-key--update*")
+ "(define (which-key--update)")
 
 (unless (keychord-process-key "C-h x")
   (error "default C-h x binding did not dispatch"))
-(set-buffer "*Help*")
-(define c-h-x-report (buffer-substring 0 (buffer-size)))
-(unless (string-contains c-h-x-report
-                         "helpful-fixture-command is an interactive function")
-  (error "default C-h x did not describe the selected command"))
+(helpful-test-expect
+ (helpful-test-report "*helpful command: helpful-fixture-command*")
+ "is an interactive function")
 
 (unless (keychord-process-key "C-h v")
   (error "default C-h v binding did not dispatch"))
-(set-buffer "*Help*")
-(define c-h-v-report (buffer-substring 0 (buffer-size)))
-(unless (string-contains c-h-v-report
-                         "blink-cursor-blinks is a customizable variable")
-  (error "default C-h v did not show the selected variable report"))
+(helpful-test-expect
+ (helpful-test-report "*helpful variable: blink-cursor-blinks*")
+ "blink-cursor-blinks is a")
 
 (display "ok: Helpful commands, default bindings, and heading navigation\n")

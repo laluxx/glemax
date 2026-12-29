@@ -241,18 +241,20 @@ Interactively, prompt using libraries in `find-library-source-path' or
   "Return SYMBOL's underlying definition name, if it has one."
   (find-function--definition-name-loop symbol symbol '() 32))
 
+(defun find-function--in-sources (name kind)
+  "Return (BUFFER . POSITION) for the definition of NAME, or nil.
+KIND is `function', `variable' or `face'.  A function of C is found where its
+body is, not where Lisp gets to know it."
+  (let ((definition (source-definition name kind load-path)))
+    (if definition
+        (cons (find-file-noselect (car definition)) (nth 4 definition))
+        nil)))
+
 (defun find-function-noselect (name)
-  "Return (BUFFER . POSITION) for the source definition of NAME.
-Native C procedures resolve to their implementation body when Tree-sitter
-has parsed the C source, with their registration location as fallback."
-  (let* ((name (find-function--definition-name name))
-         (location (%definition-source-buffer-position name)))
-    (if (and location
-             (string-suffix? ".c" (buffer-file-name (car location))))
-        (let ((implementation
-               (%native-function-source-buffer-position name)))
-          (if implementation implementation location))
-        location)))
+  "Return (BUFFER . POSITION) for the source definition of NAME."
+  (let ((name (find-function--definition-name name)))
+    (or (find-function--in-sources name 'function)
+        (%definition-source-buffer-position name))))
 
 (defun find-function--resolve-searcher (searcher)
   "Resolve a regexp variable name, leaving literal regexps and functions intact."
@@ -321,7 +323,8 @@ use the configured regexp or matcher for the requested definition type."
 
 (defun find-variable-noselect (name)
   "Return (BUFFER . POSITION) for the variable NAME."
-  (find-function-noselect name))
+  (or (find-function--in-sources name 'variable)
+      (%definition-source-buffer-position name)))
 
 (defun find-function--alist-set (alist key value)
   (cond
@@ -362,11 +365,15 @@ use the configured regexp or matcher for the requested definition type."
                   (find-face--search-named-candidates name
                                                       (cdr candidates))))))))
 
-(defun find-face-noselect (name)
-  "Return the source buffer and declaration position for face NAME."
+(defun find-face--search-files (name)
   (let ((directories (find-library--directories)))
     (find-face--search-named-candidates
      name (find-library--completion-candidates directories))))
+
+(defun find-face-noselect (name)
+  "Return the source buffer and declaration position for face NAME."
+  (or (find-function--in-sources name 'face)
+      (find-face--search-files name)))
 
 (defun find-definition-noselect (name type)
   "Return (BUFFER . POSITION) for definition NAME of TYPE."

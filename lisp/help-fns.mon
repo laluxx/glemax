@@ -46,9 +46,8 @@
 
 (define (help-fns--visit-mode-button position)
   "Describe the mode represented by the button at POSITION."
-  (%describe-function-by-name
-   (symbol->string
-    (get-text-property position 'help-fns-mode-symbol))))
+  (funcall 'helpful-callable
+           (get-text-property position 'help-fns-mode-symbol)))
 
 (define (help-fns--buttonize-mode-name name text)
   (let* ([label (symbol->string name)]

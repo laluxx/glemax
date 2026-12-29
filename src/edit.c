@@ -505,34 +505,17 @@ static bool different_fields(size_t pos1, size_t pos2) {
   return lisp_is_false(lisp_equal_p(field1, field2));
 }
 
-// Constrain target position to not cross field boundaries
-static size_t constrain_to_field(size_t target_pos, size_t original_pos) {
-  if (target_pos == original_pos) {
-    return target_pos;
-  }
-
-  size_t text_len = buffer_end(current_buffer);
-  bool moving_backward = target_pos < original_pos;
-
-  if (moving_backward) {
-    // Scan from target to original, stop at first field boundary
-    for (size_t pos = target_pos; pos < original_pos; pos++) {
-      if (different_fields(pos, pos + 1)) {
-        // Found boundary - return position after it
-        return pos + 1;
-      }
-    }
-  } else {
-    // Moving forward - scan from original to target
-    for (size_t pos = original_pos; pos < target_pos && pos < text_len; pos++) {
-      if (different_fields(pos, pos + 1)) {
-        // Found boundary - return position before it
-        return pos + 1;
-      }
-    }
-  }
-
-  return target_pos;
+/* TARGET, before ORIGIN, or where the field of ORIGIN begins if that is after
+ * it: the end of the prompt in the minibuffer, for one. */
+static size_t constrain_to_field(size_t target, size_t origin) {
+  static Lisp name;
+  Lisp field = lisp_cached_symbol(&name, "field");
+  if (target >= origin || !textprop_property_present(current_buffer, field))
+    return target;
+  if (different_fields(origin - 1, origin))
+    return origin;
+  size_t start = textprop_prev_single_change(current_buffer, origin, field);
+  return start > target ? start : target;
 }
 
 /* Resolve the 0-based line that a forward/backward line motion with prefix
@@ -555,6 +538,11 @@ size_t line_beginning_position(int n) {
   size_t start = line_start_for_line(current_buffer, line_motion_target_line(n));
   size_t begin = buffer_begin(current_buffer), end = buffer_end(current_buffer);
   return start < begin ? begin : start > end ? end : start;
+}
+
+size_t line_beginning_in_field(int n) {
+  size_t start = line_beginning_position(n);
+  return n == 1 ? constrain_to_field(start, current_buffer->pt) : start;
 }
 
 size_t line_end_position(int n) {
@@ -844,13 +832,7 @@ void beginning_of_line() {
   if (arg == 0)
     return;
 
-  size_t orig = current_buffer->pt;
-  size_t target = line_beginning_position(arg);
-
-  // Constrain to field boundaries (only for beginning-of-line)
-  target = constrain_to_field(target, orig);
-
-  set_point(target);
+  set_point(line_beginning_in_field(arg));
 }
 
 void end_of_line() {
@@ -875,47 +857,22 @@ static void logical_line_bounds(size_t pos, size_t *start_out,
     *end_out = buffer_end(buf);
 }
 
-/* Characters that fit on one visual line of the selected window. Matches the
- * per-character `x += char_width` accumulation done while drawing, so visual
- * line starts fall at logical_start + k * columns. */
-static size_t visual_line_columns() {
-  Window *win = selected_frame->wm.selected;
-  if (!win)
-    return 1;
-  float start_x = window_text_left(win);
-  float max_x = start_x + window_text_width(win);
-  float char_width = selected_frame->column_width;
-  if (char_width <= 0.0f)
-    return 1;
-  float usable = max_x - start_x - char_width;
-  if (usable < 0.0f)
-    return 1;
-  return (size_t)(usable / char_width) + 1;
-}
-
-/* Resolve the start of the visual line containing pos, or its end when
- * `forward` is set. Wrap points only exist inside the logical line, so pos is
- * first clamped to it. */
+/* The start of the screen line of POS, or its end if FORWARD. */
 static void visual_line_motion(size_t pos, bool forward, size_t *out) {
-  size_t logical_start, logical_end;
-  logical_line_bounds(pos, &logical_start, &logical_end);
-
-  if (logical_end <= logical_start) {
-    *out = logical_start;
-    return;
-  } /* empty line */
-  if (pos >= logical_end)
-    pos = logical_end - 1;
-
-  size_t columns = visual_line_columns();
-  size_t start = logical_start + (pos - logical_start) / columns * columns;
-  if (!forward) {
-    *out = start;
+  Window *window = selected_frame->wm.selected;
+  if (!window || !get_face(FACE_DEFAULT)) {
+    size_t start, end;
+    logical_line_bounds(pos, &start, &end);
+    *out = forward ? end : start;
     return;
   }
-
-  size_t next = start + columns;
-  *out = next < logical_end ? next - 1 : logical_end;
+  Rows rows = rows_of_buffer(current_buffer, window_text_width(window));
+  size_t row = row_at_position(&rows, pos);
+  size_t first = buffer_begin(current_buffer), last = buffer_end(current_buffer);
+  size_t at = !forward                      ? row_start(&rows, row)
+              : row + 1 < rows_count(&rows) ? row_start(&rows, row + 1) - 1
+                                            : last;
+  *out = at < first ? first : at > last ? last : at;
 }
 
 void beginning_of_visual_line() {

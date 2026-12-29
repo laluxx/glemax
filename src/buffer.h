@@ -41,6 +41,7 @@ typedef struct {
   bool valid;
   float cached_window_width;
   Font *cached_font;
+  bool words; // Lines break after a space: `word-wrap'
   uint64_t serial; // Changes with the breaks
 } WrapCache;
 
@@ -93,6 +94,7 @@ typedef struct Buffer {
   unsigned edit_transaction_depth;
   bool edit_transaction_changed;
   bool read_only;
+  int body_columns; // Show the text centred and this wide; 0: all the window
   bool overwrite; // Typing replaces text: overwrite-mode
   bool modified;
   bool backed_up;            // The file has been copied to FILE~
@@ -191,6 +193,8 @@ void wrap_cache_apply_edit(Buffer *buf, size_t position, size_t deleted,
 void wrap_cache_ensure(Buffer *buf, float window_width, float max_x);
 size_t wrap_cache_visual_line_at(Buffer *buf, size_t char_pos);
 size_t wrap_cache_line_start_at(Buffer *buf, size_t visual_line);
+/* The first break after POSITION, or SIZE_MAX. */
+size_t wrap_cache_next_break(const Buffer *buf, size_t position);
 
 /// Buffer local variables
 

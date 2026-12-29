@@ -2185,6 +2185,24 @@ static void source_position_advance(SourcePosition *position, const char *to) {
   }
 }
 
+/* Is the text a `defvar' of a variable that has a value already, and so keeps
+ * it?  The image that is being recorded defines all anew. */
+static bool defvar_of_bound_variable(const char *begin, const char *end) {
+  static const char head[] = "(defvar ";
+  size_t skip = sizeof(head) - 1;
+  if (lisp_core_recording_image() || (size_t)(end - begin) <= skip ||
+      strncmp(begin, head, skip) != 0)
+    return false;
+  const char *name = skip_blank(begin + skip, end);
+  size_t length = strcspn(name, " \t\r\n()\"';");
+  char copy[201];
+  if (!length || length >= sizeof(copy) || name + length >= end)
+    return false;
+  memcpy(copy, name, length);
+  copy[length] = '\0';
+  return interpret_variable_bound(copy);
+}
+
 static bool eval_monad_file_form(GlemaxMonadImage *image, const char *path,
                                  SourcePosition *position, const char *begin,
                                  const char *end, bool report) {
@@ -2208,6 +2226,8 @@ static bool eval_monad_file_form(GlemaxMonadImage *image, const char *path,
     return true;
   }
 
+  if (defvar_of_bound_variable(begin, end))
+    return true;
   if (!define_setq_targets(image, position->start, begin, end,
                            path_is_elisp(path)))
     return false;

@@ -37,10 +37,15 @@ static bool key_for(uint32_t character, KeyChord *chord) {
          chord->length == 1;
 }
 
-void process_key(int key, int modifiers) {
+bool send_key(int key, int action, int modifiers) {
   ready = true;
-  dispatch_key(key, last_action, modifiers);
+  bool handled = dispatch_key(key, action, modifiers);
   ready = false;
+  return handled;
+}
+
+void process_key(int key, int modifiers) {
+  send_key(key, last_action, modifiers);
 }
 
 void type_character(uint32_t character, int modifiers) {

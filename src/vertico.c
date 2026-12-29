@@ -3,7 +3,9 @@
 #include "frame.h"
 #include "lisp_internal.h"
 #include "minibuf.h"
+#include "string_props.h"
 #include "textprop.h"
+#include "wm.h"
 #include <ctype.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -12,12 +14,16 @@
 
 static struct {
   Lisp renderer;
+  Lisp row_function, column; // See `vertico_set_row_function'
 
   /* Results for INPUT.  Candidates omit the first BASE bytes of it. */
   char *input;
   size_t base;
   Lisp candidates; // Owned list of strings
   char **names;    // The same strings, for access by index
+  Lisp *rows;      // The text of those that were shown, or NULL
+  int64_t rows_column;
+  int scroll;      // The first one that is visible
   int total;
   int index;
   bool allow_prompt; // The input itself may be selected
@@ -27,6 +33,7 @@ static struct {
   size_t count_width;
   size_t rendered_start;
   bool rendered;
+  bool pending; // To be rendered before the next frame
 } vertico = {.index = -1};
 
 /* ── Candidates ──────────────────────────────────────────────────────────── */
@@ -204,7 +211,16 @@ static Candidate *match_candidates(const char *input, size_t base,
   return candidates;
 }
 
+static void forget_rows(void) {
+  for (int i = 0; vertico.rows && i < vertico.total; i++)
+    if (vertico.rows[i])
+      lisp_drop(&vertico.rows[i]);
+}
+
 static void free_results(void) {
+  forget_rows();
+  free(vertico.rows);
+  vertico.rows = NULL;
   for (int i = 0; i < vertico.total; i++)
     free(vertico.names[i]);
   free(vertico.names);
@@ -402,6 +418,12 @@ static void set_input_point(Buffer *buffer, size_t point) {
   selected_frame->wm.minibuffer_window->point = point;
 }
 
+/* The text was changed without the functions that edit. */
+static void forget_lines(Buffer *buffer) {
+  newline_cache_invalidate(buffer);
+  wrap_cache_invalidate(buffer);
+}
+
 void vertico_clear(void) {
   Buffer *buffer = minibuffer();
   if (!vertico.rendered || !buffer)
@@ -411,6 +433,7 @@ void vertico_clear(void) {
     remove_text_properties(buffer, vertico.rendered_start, end);
     buffer->rope = rope_delete_chars(buffer->rope, vertico.rendered_start,
                                      end - vertico.rendered_start);
+    forget_lines(buffer);
   }
   vertico.rendered = false;
   if (buffer->pt > vertico.rendered_start)
@@ -422,7 +445,9 @@ void vertico_reset(void) {
   vertico.base = 0;
   vertico.index = -1;
   vertico.allow_prompt = vertico.locked = vertico.rendered = false;
+  vertico.pending = false;
   vertico.count_width = vertico.rendered_start = 0;
+  vertico.scroll = 0;
   if (minibuffer())
     buffer_set(lisp_from_locale_symbol("truncate-lines"), LISP_NIL,
                minibuffer());
@@ -554,14 +579,150 @@ static void call_renderer(Buffer *buffer, size_t end) {
   set_input_point(buffer, saved_point);
 }
 
+/// Rows
+
+void vertico_set_row_function(Lisp function, Lisp column) {
+  forget_rows();
+  if (vertico.row_function) {
+    lisp_drop(&vertico.row_function);
+    lisp_drop(&vertico.column);
+  }
+  bool given = lisp_is_procedure(function);
+  vertico.row_function = given ? lisp_own(function) : NULL;
+  vertico.column = given ? lisp_own(column) : NULL;
+}
+
+static int64_t integer_value(Lisp variable, int64_t standard) {
+  Lisp value = lisp_variable_ref(variable);
+  int64_t number = lisp_is_integer(value) ? lisp_c_int(value) : standard;
+  lisp_drop(&value);
+  return number;
+}
+
+/* The first of COUNT rows, so that some are visible around the selection:
+ * `vertico--compute-scroll' of Emacs. */
+static int first_visible(int count) {
+  int half = count / 2;
+  int wanted = lisp_get_int("vertico-scroll-margin", 2);
+  int margin = wanted < half ? wanted : half;
+  if (margin < 0)
+    margin = 0;
+  int correction = wanted == half ? count - 2 * half - 1 : 0;
+  int most = vertico.total > count ? vertico.total - count : 0;
+  int low = vertico.index + margin + 1 - count;
+  int high = vertico.index - (margin + correction);
+  int first = high < vertico.scroll ? high : vertico.scroll;
+  first = first > low ? first : low;
+  first = first > 0 ? first : 0;
+  return first < most ? first : most;
+}
+
+/* Have the text of rows FIRST to END.  False if Lisp failed. */
+static bool make_rows(int first, int end) {
+  if (!vertico.rows)
+    vertico.rows = calloc((size_t)vertico.total, sizeof(*vertico.rows));
+  if (!vertico.rows)
+    return false;
+  /* A wide candidate moves the column of all.  It only grows. */
+  for (int tries = 0; tries < 8; tries++) {
+    int made = 0;
+    for (int i = first; i < end; i++) {
+      if (vertico.rows[i])
+        continue;
+      Lisp name = lisp_from_locale_string(vertico.names[i]);
+      Lisp row = lisp_call_1(vertico.row_function, name);
+      lisp_drop(&name);
+      if (!lisp_is_string(row)) {
+        lisp_drop(&row);
+        return false;
+      }
+      vertico.rows[i] = row;
+      made++;
+    }
+    int64_t column = integer_value(vertico.column, 0);
+    if (column == vertico.rows_column)
+      return true;
+    vertico.rows_column = column;
+    if (made)
+      forget_rows();
+  }
+  return true;
+}
+
+/* Insert the visible rows at START, the end of BUFFER, at once. */
+static bool insert_rows(Buffer *buffer, size_t start) {
+  int count = lisp_get_int("vertico-count", 10);
+  int fitting = minibuffer_fitting_lines() - 1;
+  count = count > 0 ? count : 10;
+  count = count < fitting ? count : fitting;
+  count = count > 1 ? count : 1;
+  int first = vertico.scroll = first_visible(count);
+  int end = first + count < vertico.total ? first + count : vertico.total;
+  volatile bool made = false;
+  LISP_PROTECT(frame, { made = make_rows(first, end); }, {
+    char *error = lisp_take_error();
+    fprintf(stderr, "minibuffer renderer error: %s\n",
+            error ? error : "unknown error");
+    free(error);
+  });
+  if (!made)
+    return false;
+
+  size_t bytes = 0;
+  for (int i = first; i < end; i++)
+    bytes += lisp_string_length(vertico.rows[i]) + 1;
+  char *text = malloc(bytes + 1), *out = text;
+  if (!text)
+    return false;
+  for (int i = first; i < end; i++) {
+    size_t length = lisp_string_length(vertico.rows[i]);
+    memcpy(out, lisp_c_string(vertico.rows[i]), length);
+    out += length;
+    *out++ = '\n';
+  }
+  buffer->rope = rope_insert_chars(buffer->rope, start, text, bytes);
+  free(text);
+
+  static Lisp index_property;
+  lisp_cached_symbol(&index_property, "vertico-index");
+  for (int i = first; i < end; i++) {
+    Lisp row = vertico.rows[i];
+    size_t length =
+        lisp_string_characters(lisp_c_string(row), lisp_string_length(row));
+    size_t name =
+        lisp_string_characters(vertico.names[i], strlen(vertico.names[i]));
+    string_props_insert(row, buffer, start);
+    put_text_property(buffer, start, start + (name < length ? name : length),
+                      index_property, lisp_from_int(i));
+    if (i == vertico.index) /* To the end of the line: it may extend */
+      textprop_add_face(buffer, start, start + length + 1,
+                        lisp_from_int(face_id_from_name("vertico-current")));
+    start += length + 1;
+  }
+  return true;
+}
+
 static double milliseconds(void) {
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
   return (double)now.tv_sec * 1e3 + (double)now.tv_nsec / 1e6;
 }
 
+void vertico_render_later(void) {
+  if (lisp_batch_mode())
+    vertico_render();
+  else
+    vertico.pending = vertico_active();
+}
+
+void vertico_render_pending(void) {
+  if (vertico.pending)
+    vertico_render();
+}
+
 void vertico_render(void) {
   Buffer *buffer = minibuffer();
+  vertico.pending = false;
   if (!vertico_active() || !buffer)
     return;
   bool profile = getenv("GLEMAX_PROFILE_COMPLETION_RENDER") != NULL;
@@ -584,11 +745,14 @@ void vertico_render(void) {
     vertico.rendered_start = end;
     vertico.rendered = true;
     buffer->rope = rope_insert_chars(buffer->rope, end, "\n", 1);
-    call_renderer(buffer, end + 1);
-    size_t rows_end = rope_char_length(buffer->rope);
-    buffer->rope = rope_insert_chars(buffer->rope, rows_end, "\n", 1);
-    style_line_ends(buffer, end + 1);
+    if (!vertico.row_function || !insert_rows(buffer, end + 1)) {
+      call_renderer(buffer, end + 1);
+      size_t rows_end = rope_char_length(buffer->rope);
+      buffer->rope = rope_insert_chars(buffer->rope, rows_end, "\n", 1);
+      style_line_ends(buffer, end + 1);
+    }
   }
+  forget_lines(buffer);
   if (profile)
     fprintf(stderr, "vertico-render candidates=%d match_ms=%.3f total_ms=%.3f\n",
             vertico.total, computed - started, milliseconds() - started);
@@ -598,6 +762,7 @@ bool vertico_set_renderer(Lisp function) {
   if (vertico.renderer)
     lisp_drop(&vertico.renderer);
   vertico.renderer = lisp_is_false(function) ? NULL : lisp_own(function);
+  vertico_set_row_function(LISP_NIL, LISP_NIL); // That of another renderer
   if (!vertico.renderer)
     vertico_clear();
   else if (vertico.rendered)

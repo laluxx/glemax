@@ -3823,7 +3823,7 @@ static void insert_completion_into_minibuffer(const char *completion) {
 static void minibuffer_next_completion(int n) {
   if (vertico_active()) {
     vertico_next(n);
-    vertico_render();
+    vertico_render_later();
     return;
   }
 
@@ -3971,6 +3971,9 @@ static Lisp lisp_read_from_minibuffer(Lisp prompt, Lisp initial, Lisp hist) {
   return result_lisp;
 }
 
+static MinibufferCompletionDisplay
+minibuffer_annotation_display(Lisp style_value);
+
 static Lisp lisp_read_from_minibuffer_with_completion(Lisp prompt, Lisp initial,
                                                       Lisp collection,
                                                       Lisp predicate,
@@ -4022,6 +4025,21 @@ static Lisp lisp_read_from_minibuffer_with_library_completion(
   Lisp result_lisp = lisp_from_locale_string(result ? result : "");
   free(result);
   return result_lisp;
+}
+
+/* (read-from-minibuffer-annotated PROMPT COLLECTION HISTORY STYLE): the
+ * annotations are those of STYLE, as in `minibuffer-completion-annotation'. */
+static Lisp lisp_read_from_minibuffer_annotated(Lisp prompt, Lisp collection,
+                                                Lisp history, Lisp style) {
+  if (!lisp_is_string(prompt))
+    lisp_wrong_type_arg("read-from-minibuffer-annotated", 1, prompt);
+  char *result = read_from_minibuffer_with_completion_display(
+      lisp_c_string(prompt), NULL, collection, LISP_NIL, history,
+      minibuffer_annotation_display(style));
+  quit_unless(result);
+  Lisp text = lisp_from_locale_string(result ? result : "");
+  free(result);
+  return text;
 }
 
 static Lisp lisp_execute_extended_command(void) {
@@ -4226,11 +4244,23 @@ static Lisp lisp_minibuffer_vertico_render(void) {
   return LISP_UNSPECIFIED;
 }
 
+/* The same, but not before it can be seen. */
+static Lisp lisp_minibuffer_vertico_exhibit(void) {
+  vertico_render_later();
+  return LISP_UNSPECIFIED;
+}
+
 static Lisp lisp_minibuffer_set_completion_render_function(Lisp function) {
   if (!lisp_is_false(function) && !lisp_is_procedure(function))
     lisp_wrong_type_arg("minibuffer-set-completion-render-function", 1,
                         function);
   return lisp_from_bool(vertico_set_renderer(function));
+}
+
+static Lisp lisp_minibuffer_set_completion_row_function(Lisp function,
+                                                        Lisp column) {
+  vertico_set_row_function(function, column);
+  return lisp_own(LISP_NIL);
 }
 
 static Lisp lisp_minibuffer_exit_input(void) {
@@ -4513,6 +4543,8 @@ static Lisp lisp_with_temp_message(Lisp msg_lisp, Lisp thunk) {
 void init_minibuf_bindings(void) {
   lisp_c_define_gsubr("read-from-minibuffer", 1, 2, 0,
                       lisp_read_from_minibuffer);
+  lisp_c_define_gsubr("read-from-minibuffer-annotated", 4, 0, 0,
+                      lisp_read_from_minibuffer_annotated);
   lisp_c_define_gsubr("read-from-minibuffer-with-completion", 3, 2, 0,
                       lisp_read_from_minibuffer_with_completion);
   lisp_c_define_gsubr("read-from-minibuffer-with-library-completion", 3, 2, 0,
@@ -4593,6 +4625,10 @@ void init_minibuf_bindings(void) {
   lisp_c_define_gsubr("minibuffer-vertico-clear", 0, 0, 0,
                       lisp_minibuffer_vertico_clear);
   lisp_c_define_gsubr("minibuffer-contents", 0, 0, 0, lisp_minibuffer_contents);
+  lisp_c_define_gsubr("minibuffer-set-completion-row-function", 2, 0, 0,
+                      lisp_minibuffer_set_completion_row_function);
+  lisp_c_define_gsubr("minibuffer-vertico-exhibit", 0, 0, 0,
+                      lisp_minibuffer_vertico_exhibit);
   lisp_c_define_gsubr("minibuffer-vertico-render", 0, 0, 0,
                       lisp_minibuffer_vertico_render);
   lisp_c_define_gsubr("minibuffer-set-completion-render-function", 1, 0, 0,

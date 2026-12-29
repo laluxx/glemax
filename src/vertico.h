@@ -28,6 +28,9 @@ void vertico_reset(void);
 /* Remove the candidates from the minibuffer text, or put them back. */
 void vertico_clear(void);
 void vertico_render(void);
+/* Render before the next frame: keys may come faster than frames. */
+void vertico_render_later(void);
+void vertico_render_pending(void);
 /* Number of characters before the candidate list. */
 size_t vertico_input_end(size_t buffer_length);
 
@@ -40,6 +43,11 @@ void vertico_next(int count);
 char *vertico_candidate(void);
 /* The same, taking the first candidate when the input is selected. */
 char *vertico_insertion(void);
+
+/* Let FUNCTION make the rows of the renderer that is installed: it returns the
+ * text for a candidate, with its faces, which is kept until COLUMN, a variable,
+ * changes or the minibuffer is left. */
+void vertico_set_row_function(Lisp function, Lisp column);
 
 /* Install the Lisp renderer; nil turns Vertico off. */
 bool vertico_set_renderer(Lisp function);

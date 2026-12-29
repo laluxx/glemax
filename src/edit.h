@@ -20,6 +20,8 @@ void open_line();
 void split_line();
 
 size_t line_beginning_position(int n);
+/* The same, but not before the field that point is in. */
+size_t line_beginning_in_field(int n);
 size_t line_end_position(int n);
 
 int buffer_tab_width(void);

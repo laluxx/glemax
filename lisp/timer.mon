@@ -82,17 +82,23 @@ Returns the timer object."
     (setq timer-list (cons timer timer-list))
     timer))
 
-(define (run-with-timer secs repeat function)
-  "Run FUNCTION after SECS seconds, repeating every REPEAT seconds if non-nil.
-This is an alias for `run-at-time'."
-  (run-at-time secs repeat function))
+(define (timer--call function arguments)
+  "Return a function that calls FUNCTION with ARGUMENTS."
+  (if (nil? arguments)
+      function
+      (lambda () (apply function arguments))))
 
-(define (run-with-idle-timer secs repeat function)
-  "Run FUNCTION after SECS seconds of idle time.
+(defun run-with-timer (secs repeat function &rest arguments)
+  "Run FUNCTION after SECS seconds, repeating every REPEAT seconds if non-nil.
+It is called with ARGUMENTS."
+  (run-at-time secs repeat (timer--call function arguments)))
+
+(defun run-with-idle-timer (secs repeat function &rest arguments)
+  "Run FUNCTION with ARGUMENTS after SECS seconds of idle time.
 If REPEAT is non-nil, repeat each time Glemax is idle for SECS seconds."
   ;; Keep fractional delays as Float values even when the call-site source
   ;; arrives through an untyped live-image cell.
-  (let ([timer (make-timer function secs (and repeat t) t)])
+  (let ([timer (make-timer (timer--call function arguments) secs (and repeat t) t)])
     (setq timer-list (cons timer timer-list))
     timer))
 

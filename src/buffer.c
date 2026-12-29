@@ -1910,6 +1910,11 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
   bool last_face_had_box = false;
 
   size_t i = start_pos;
+  /* Words are kept together by the breaks that the rows are made from. */
+  bool wrap_words = !truncate_lines && !win->is_minibuffer &&
+                    buffer->wrap_cache.valid && buffer->wrap_cache.words;
+  size_t next_break =
+      wrap_words ? wrap_cache_next_break(buffer, start_pos) : SIZE_MAX;
   LineNumbers numbers = line_numbers_begin(win, start_pos);
 
   size_t face_run_end;
@@ -2339,7 +2344,9 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
             continue;
           }
         } else {
-          if (x + char_width > max_x) {
+          if (wrap_words ? i >= next_break : x + char_width > max_x) {
+            if (wrap_words)
+              next_break = wrap_cache_next_break(buffer, i);
             bool wcb = face->box;
             if (has_bg_span) {
               draw_background_span(bg_span_start_x, bg_span_y, bg_span_width,
@@ -2361,12 +2368,13 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
             // Right-curly goes on the line that just wrapped (current y, right
             // fringe). Left-curly  goes on the new visual line     (y after
             // decrement, left fringe).
-            if (y + current_line_height > window_bottom && y < window_top) {
+            if (!wrap_words && y + current_line_height > window_bottom &&
+                y < window_top) {
               FringeIndicatorPair cont =
                   fringe_resolve_indicator(buffer, FRINGE_IND_CONTINUATION);
               fringe_draw_pair(cont, false, true, win, y, current_line_height);
             }
-            {
+            if (!wrap_words) {
               float next_y = y - current_line_height;
               if (next_y + line_height > window_bottom && next_y < window_top) {
                 FringeIndicatorPair cont =

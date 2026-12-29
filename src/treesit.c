@@ -87,6 +87,38 @@ static const TSCaptureFaceMapping default_capture_mappings[] = {
     {"error", FACE_FONT_LOCK_WARNING},
     {NULL, FACE_DEFAULT}};
 
+/* Compiling a query takes tens of milliseconds and it never changes, so the
+ * buffers of a language share it. */
+typedef struct SharedQuery {
+  const TSLanguage *language;
+  char *source;
+  TSQuery *query;
+  struct SharedQuery *next;
+} SharedQuery;
+
+static SharedQuery *shared_queries;
+
+static TSQuery *shared_query(const TSLanguage *language, const char *source) {
+  for (SharedQuery *known = shared_queries; known; known = known->next)
+    if (known->language == language && strcmp(known->source, source) == 0)
+      return known->query;
+  uint32_t offset = 0;
+  TSQueryError problem = TSQueryErrorNone;
+  TSQuery *query = ts_query_new(language, source, (uint32_t)strlen(source),
+                                &offset, &problem);
+  if (!query) {
+    fprintf(stderr, "treesit: query error at %u: %d\n", offset, problem);
+    return NULL;
+  }
+  SharedQuery *entry = malloc(sizeof(*entry));
+  char *copy = strdup(source);
+  if (!entry || !copy)
+    abort();
+  *entry = (SharedQuery){language, copy, query, shared_queries};
+  shared_queries = entry;
+  return query;
+}
+
 static const char *const delimiter_query_patterns[] = {
     "\"(\" @open\n",  "\")\" @close\n", "\"[\" @open\n",
     "\"]\" @close\n", "\"{\" @open\n",  "\"}\" @close\n",
@@ -114,10 +146,7 @@ static TSQuery *create_delimiter_query(const TSLanguage *language) {
   }
   if (!used)
     return NULL;
-  uint32_t error_offset = 0;
-  TSQueryError error_type = TSQueryErrorNone;
-  return ts_query_new(language, source, (uint32_t)used, &error_offset,
-                      &error_type);
+  return shared_query(language, source);
 }
 
 static int get_face_for_capture(const char *name) {
@@ -130,6 +159,13 @@ static int get_face_for_capture(const char *name) {
 void init_treesit(void) {}
 
 void cleanup_treesit(void) {
+  while (shared_queries) {
+    SharedQuery *next = shared_queries->next;
+    ts_query_delete(shared_queries->query);
+    free(shared_queries->source);
+    free(shared_queries);
+    shared_queries = next;
+  }
   for (LanguageCache *c = language_cache, *n; c; c = n) {
     n = c->next;
     free(c->name);
@@ -225,12 +261,8 @@ void treesit_parser_delete(TreeSitterState *s) {
     ts_tree_delete(s->pending_old_tree);
   if (s->parser)
     ts_parser_delete(s->parser);
-  if (s->hl_query)
-    ts_query_delete(s->hl_query);
   if (s->hl_cursor)
     ts_query_cursor_delete(s->hl_cursor);
-  if (s->delimiter_query)
-    ts_query_delete(s->delimiter_query);
   if (s->delimiter_cursor)
     ts_query_cursor_delete(s->delimiter_cursor);
   free(s->delimiters);
@@ -259,8 +291,6 @@ void treesit_parser_set_language(TreeSitterState *s, const char *lang_name) {
     s->pending_old_tree = NULL;
   }
   s->pending_highlight = false;
-  if (s->delimiter_query)
-    ts_query_delete(s->delimiter_query);
   s->delimiter_query = NULL;
   if (s->delimiter_cursor)
     ts_query_cursor_delete(s->delimiter_cursor);
@@ -615,21 +645,11 @@ void treesit_flush_input_repeat(Buffer *buf) {
 bool treesit_set_highlight_query(TreeSitterState *s, const char *qs) {
   if (!s || !s->language)
     return false;
-  if (s->hl_query) {
-    ts_query_delete(s->hl_query);
-    s->hl_query = NULL;
-  }
+  s->hl_query = NULL;
   if (!qs || !qs[0])
     return true;
-  uint32_t err_off;
-  TSQueryError err_type;
-  s->hl_query =
-      ts_query_new(s->language, qs, (uint32_t)strlen(qs), &err_off, &err_type);
-  if (!s->hl_query) {
-    fprintf(stderr, "treesit: query error at %u: %d\n", err_off, err_type);
-    return false;
-  }
-  return true;
+  s->hl_query = shared_query(s->language, qs);
+  return s->hl_query != NULL;
 }
 
 /// Predicate evaluation

@@ -25,6 +25,7 @@ typedef struct Name {
   int named;            /* Without those of &rest */
   bool function, variable, mode, called;
   bool defined; /* A variable, by its own definition */
+  int defined_at; /* The line of that */
   bool function_done, variable_done; /* Defined above this place */
   struct Name *next;
 } Name;
@@ -39,10 +40,13 @@ typedef struct Expander {
   char *ran; /* What was evaluated, each after its kind and before a \1 */
   size_t ran_size;
   jmp_buf failed;
+  const char *source;
   struct Expander *outer;
 } Expander;
 
 static Expander *here;
+
+bool elisp_expanding(void) { return here != NULL; }
 
 /// Evaluation while expanding
 
@@ -70,7 +74,7 @@ static char *run_text(RunKind kind, const char *text, Lisp *value) {
   return strdup(error ? error : "error in a macro");
 }
 
-static char *run_now(RunKind kind, const char *text, Lisp *value) {
+static void record_run(RunKind kind, const char *text) {
   Expander *outer = here;
   size_t length = strlen(text);
   char *grown = realloc(outer->ran, outer->ran_size + length + 3);
@@ -82,6 +86,11 @@ static char *run_now(RunKind kind, const char *text, Lisp *value) {
   memcpy(grown + 1, text, length);
   memcpy(grown + 1 + length, "\1", 2);
   outer->ran_size += length + 2;
+}
+
+static char *run_now(RunKind kind, const char *text, Lisp *value) {
+  record_run(kind, text);
+  Expander *outer = here;
   char *error = run_text(kind, text, value);
   here = outer;
   return error;
@@ -255,6 +264,7 @@ static Node *cons(const char *head, Node *arguments) {
 typedef struct Source {
   const char *at;
   int line;
+  const char *start; // Of printed data, or NULL
 } Source;
 
 static void skip_blank(Source *source) {
@@ -461,6 +471,12 @@ static Node *read_hash(Source *source) {
   elisp_fail("Invalid read syntax: #%c", *at);
 }
 
+/* Printed lists have (` DATA) for `DATA: is AT the name in one? */
+static bool written_head(const Source *source, const char *at, size_t length) {
+  return source->start && at > source->start && at[-1] == '(' &&
+         at[length] == ' ';
+}
+
 static Node *read_node(Source *source) {
   skip_blank(source);
   const char *at = source->at;
@@ -481,10 +497,15 @@ static Node *read_node(Source *source) {
   case '\'':
     return read_prefixed(source, 1, "quote");
   case '`':
-    return read_prefixed(source, 1, "`");
-  case ',':
-    return at[1] == '@' ? read_prefixed(source, 2, ",@")
-                        : read_prefixed(source, 1, ",");
+  case ',': {
+    size_t length = *at == ',' && at[1] == '@' ? 2 : 1;
+    const char *name = *at == '`' ? "`" : length == 2 ? ",@" : ",";
+    if (!written_head(source, at, length))
+      return read_prefixed(source, length, name);
+    source->at += length;
+    result = node_symbol(name);
+    break;
+  }
   case '#':
     result = read_hash(source);
     break;
@@ -539,7 +560,7 @@ Node *node_template(const char *text, Node *const *nodes) {
     elisp_fail("A template is too long");
   /* The reader takes `$@1' for `$' and `,@'-like syntax only after a comma. */
   strcpy(plain, text);
-  Source source = {plain, 0};
+  Source source = {plain, 0, plain};
   int line = here->line;
   Node *form = read_node(&source);
   here->line = line;
@@ -698,7 +719,13 @@ static Node *expand_quoted(Node *data) {
   bool special = data->kind == NODE_VECTOR;
   if (data->kind == NODE_SYMBOL &&
       (strpbrk(data->text, "{}|\\`,#\";'()[] ") ||
-       strcmp(data->text, "...") == 0))
+       strcmp(data->text, "...") == 0 || strcmp(data->text, ":") == 0 ||
+       strstr(data->text, "->") || isdigit((unsigned char)*data->text) ||
+       /* The compiler takes -name for minus and a name, at times, and &name
+        * for an operator. */
+       ((data->text[0] == '-' || strchr(data->text, '&')) && data->text[1] &&
+        strcmp(data->text, "&rest") != 0 &&
+        strcmp(data->text, "&optional") != 0)))
     return TEMPLATE("(intern $1)", node(NODE_STRING, data->text));
   if (data->kind == NODE_SYMBOL && !*data->text)
     return TEMPLATE("(intern \"\")", NULL);
@@ -772,6 +799,15 @@ static Node *expand_symbol(Node *symbol, const Scope *scope) {
   const char *name = symbol->text;
   if (name[0] == ':' || node_is(symbol, "nil") || node_is(symbol, "t"))
     return symbol;
+  if (isdigit((unsigned char)*name) || name[0] == '-') {
+    char *end;
+    double number = strtod(name, &end);
+    if (strcmp(end, "e+INF") == 0)
+      return TEMPLATE("(elisp--infinity $1)",
+                      node_symbol(number < 0 ? "-1" : "1"));
+    if (strcmp(end, "e+NaN") == 0)
+      return TEMPLATE("(elisp--infinity $1)", node_symbol("0"));
+  }
   const Scope *local = find_scope(scope, name, false);
   const char *global = local ? local->as : global_variable(name);
   if (global && !local && !variable_there(name))
@@ -827,9 +863,21 @@ static Node *expand_interactive(Node *form, const Scope *scope) {
 }
 
 /* (defun NAME PARAMETERS [DOC] [DECLARE] [INTERACTIVE] BODY...) */
+/* The compiler has a use of its own for `&' in the name of a definition. */
+static bool nameable(const Node *name) {
+  return name->kind != NODE_SYMBOL || !strchr(name->text, '&');
+}
+
 static Node *expand_defun(Node *form, const Scope *scope) {
   if (form->count < 3 || !node_is_symbol(form->items[1]))
     elisp_fail("Invalid function definition");
+  if (!nameable(form->items[1])) {
+    Node *lambda = cons("lambda", node_rest(form, 2));
+    Node *result = expand(TEMPLATE("(defalias '$1 $2)", form->items[1], lambda),
+                          scope);
+    result->line = form->line;
+    return result;
+  }
   const char *name = form->items[1]->text;
   int minimum, maximum, named;
   count_parameters(form->items[2], &minimum, &maximum, &named);
@@ -1173,8 +1221,21 @@ static Node *expand_defvar(Node *form, const Scope *scope) {
     return node_nil();
   }
   elisp_note_variable(name);
-  find_name(name, false)->defined = true;
+  Name *known = find_name(name, false);
   Node *variable = node_symbol(global_variable(name));
+  /* A variable that has a value keeps it, except with `defconst'.  While the
+   * image is made, that is only one that this file has given a value. */
+  bool again = known->defined && known->defined_at != form->line;
+  if (!known->defined)
+    known->defined_at = form->line;
+  known->defined = true;
+  if (!node_is(form->items[0], "defconst") &&
+      (again || (!lisp_core_recording_image() &&
+                 interpret_variable_bound(variable->text)))) {
+    if (form->count <= 3 || form->items[3]->kind != NODE_STRING)
+      return node_nil();
+    return TEMPLATE("(put '$1 'documentation $2)", variable, form->items[3]);
+  }
   Node *value = expand(form->items[2], scope);
   Node *head = node_symbol(node_is(form->items[0], "defconst") ? "defconst"
                                                                : "defvar");
@@ -1201,6 +1262,8 @@ static Node *expand_defvar(Node *form, const Scope *scope) {
 }
 
 static const char *own_function(const char *name);
+static const char *macro_function(const char *name);
+static void evaluate_now(Node *form);
 
 static Node *expand_function(Node *form, const Scope *scope) {
   Node *function = form->items[1];
@@ -1216,7 +1279,7 @@ static Node *expand_function(Node *form, const Scope *scope) {
 static Node *expand_defalias(Node *form, const Scope *scope) {
   Node *name = form->count > 2 ? form->items[1] : node_nil();
   Node *function = form->count > 2 ? form->items[2] : node_nil();
-  if (scope || !node_is_call(name, "quote") ||
+  if (scope || !node_is_call(name, "quote") || !nameable(name->items[1]) ||
       !(node_is_call(function, "quote") ||
         node_is_call(function, "function")))
     return expand_from(form, 1, scope);
@@ -1226,6 +1289,18 @@ static Node *expand_defalias(Node *form, const Scope *scope) {
     return expand(cons("defun", node_append(node_list(1, &name),
                                             function->items[1])),
                   scope);
+  const char *macro = function->kind == NODE_SYMBOL
+                          ? macro_function(function->text)
+                          : NULL;
+  if (macro) { /* Another name of a macro is a macro. */
+    Node *result = TEMPLATE(
+        "(defun $1 (&rest arguments) (apply '$2 arguments))",
+        node_format("macro--%s", name->text), node_symbol(macro));
+    result->line = form->line;
+    if (!here->final)
+      evaluate_now(result);
+    return result;
+  }
   elisp_note_function(name->text, 0, -1, 0);
   Node *result = TEMPLATE(
       "(progn (defun $1 (&rest arguments) (apply '$2 arguments)) "
@@ -1312,6 +1387,110 @@ static Node *expand_defmacro(Node *form, const Scope *scope) {
   return result;
 }
 
+/* The name that ERROR says has no definition, or NULL. */
+static const char *undefined_name(const char *error) {
+  static const char *const before[] = {
+      "definition is void: ", "as variable is void: ",
+      "missing host binding: ", "unbound variable: ",
+      "void-variable: (", "void-function: ("};
+  for (size_t i = 0; i < sizeof(before) / sizeof(*before); i++) {
+    const char *at = strstr(error, before[i]);
+    if (at) {
+      at += strlen(before[i]);
+      return keep(at, strcspn(at, " )\n"));
+    }
+  }
+  return NULL;
+}
+
+/* A macro may use what comes before it in the file, which is not evaluated
+ * yet: do that with the definition of NAME, if there is one. */
+static bool define_now(const char *name) {
+  static const char *const definers[] = {"defun", "defsubst", "cl-defun",
+                                         "defalias", "defvar", "defconst",
+                                         "defcustom"};
+  Source at = {here->source, 1};
+  int line = here->line;
+  Node *found = NULL;
+  for (skip_blank(&at); *at.at && !found; skip_blank(&at)) {
+    Node *form = read_node(&at);
+    if (form->kind != NODE_LIST || form->count < 3)
+      continue;
+    Node *defined = form->items[1];
+    if (node_is_call(defined, "quote"))
+      defined = defined->items[1];
+    for (size_t i = 0; i < sizeof(definers) / sizeof(*definers); i++)
+      if (node_is(form->items[0], definers[i]) && node_is(defined, name))
+        found = form;
+  }
+  if (found)
+    evaluate_now(expand(found, NULL));
+  here->line = line;
+  return found != NULL;
+}
+
+/* DATA as Lisp sees it, owned. */
+static Lisp node_value(const Node *data) {
+  switch (data->kind) {
+  case NODE_STRING:
+    return lisp_string(data->text);
+  case NODE_NUMBER: {
+    char *end;
+    long long integer = strtoll(data->text, &end, 10);
+    return *end ? lisp_float(strtod(data->text, NULL)) : lisp_int(integer);
+  }
+  case NODE_SYMBOL:
+    return node_is_nil(data)     ? lisp_own(LISP_NIL)
+           : node_is(data, "t") ? lisp_own(LISP_T)
+                                 : lisp_symbol(data->text);
+  case NODE_LIST:
+  case NODE_VECTOR:
+    break;
+  }
+  Lisp list = data->tail ? node_value(data->tail) : lisp_own(LISP_NIL);
+  for (int i = data->count - 1; i >= 0; i--) {
+    Lisp item = node_value(data->items[i]), rest = list;
+    list = lisp_cons(item, rest);
+    lisp_drop(&item);
+    lisp_drop(&rest);
+  }
+  if (data->kind == NODE_VECTOR) {
+    Lisp vector = lisp_call_named("vconcat", 1, &list);
+    lisp_drop(&list);
+    list = vector;
+  }
+  return list;
+}
+
+/* Call the macro FUNCTION for FORM: CALL is that as text.  The compiler would
+ * expand macros of its own in quoted arguments, so they are given as data. */
+static char *call_macro(const char *function, Node *form, const char *call,
+                        Lisp *value) {
+  bool found = false;
+  Lisp procedure = lisp_lookup(function, &found);
+  if (!found || !lisp_is_procedure(procedure)) {
+    if (found)
+      lisp_drop(&procedure);
+    return run_now(RUN_MACRO, call, value);
+  }
+  /* This is not for `elisp_run_again': the image has the expansion. */
+  Expander *outer = here;
+  int count = form->count - 1;
+  Lisp *arguments = calloc((size_t)count + 1, sizeof(*arguments));
+  if (!arguments)
+    abort();
+  for (int i = 0; i < count; i++)
+    arguments[i] = node_value(form->items[i + 1]);
+  char *error =
+      lisp_call_protected(procedure, (size_t)count, arguments, value);
+  for (int i = 0; i < count; i++)
+    lisp_drop(&arguments[i]);
+  free(arguments);
+  lisp_drop(&procedure);
+  here = outer;
+  return error;
+}
+
 static Node *expand_macro_call(const char *function, Node *form) {
   Node *call = node_symbol(function);
   call = node_list(1, &call);
@@ -1319,7 +1498,15 @@ static Node *expand_macro_call(const char *function, Node *form) {
     node_append(call, expand_quoted(form->items[i]));
   char *text = node_text(call);
   Lisp value = NULL;
-  char *error = run_now(RUN_MACRO, text, &value);
+  char *error = call_macro(function, form, text, &value);
+  for (const char *last = NULL; error;) {
+    const char *name = undefined_name(error);
+    if (!name || (last && strcmp(name, last) == 0) || !define_now(name))
+      break;
+    last = name;
+    free(error);
+    error = call_macro(function, form, text, &value);
+  }
   free(text);
   if (error) {
     char message[512];
@@ -1329,12 +1516,32 @@ static Node *expand_macro_call(const char *function, Node *form) {
   }
   char *written = lisp_write_to_string(value);
   lisp_drop(&value);
-  Source source = {keep(written, strlen(written)), 0};
+  const char *kept = keep(written, strlen(written));
+  Source source = {kept, 0, kept};
   free(written);
   int line = here->line;
   Node *result = read_node(&source);
   here->line = line;
   return result;
+}
+
+/* (static-if CONDITION THEN ELSE...): only one is even looked at. */
+static Node *expand_static_if(Node *form, const Scope *scope) {
+  if (form->count < 3)
+    elisp_fail("Wrong number of arguments: static-if");
+  char *text = node_text(expand(form->items[1], NULL));
+  Lisp value = NULL;
+  char *error = run_now(RUN_MACRO, text, &value);
+  free(text);
+  if (error) {
+    char message[512];
+    snprintf(message, sizeof(message), "%s", error);
+    free(error);
+    elisp_fail("%s", message);
+  }
+  bool yes = !lisp_nil_p(value);
+  lisp_drop(&value);
+  return expand(yes ? form->items[2] : node_progn(node_rest(form, 3)), scope);
 }
 
 /* Definitions that macros use are needed at once. */
@@ -1413,6 +1620,22 @@ static Node *expand_minor_mode(Node *form, const Scope *scope) {
   Node *body = expand_body(form, at, &argument);
   for (int i = 0; i < body->count; i++)
     node_append(result, body->items[i]);
+  result->line = form->line;
+  return result;
+}
+
+/* (define-globalized-minor-mode MODE LOCAL TURN-ON [KEYWORD VALUE]...) */
+static Node *expand_global_mode(Node *form, const Scope *scope) {
+  (void)scope;
+  if (form->count < 4)
+    elisp_fail("Wrong number of arguments: define-globalized-minor-mode");
+  const char *mode = form->items[1]->text;
+  char hook[512];
+  snprintf(hook, sizeof(hook), "%s-hook", mode);
+  find_name(mode, true)->mode = true;
+  elisp_note_function(mode, 0, 1, 1);
+  elisp_note_variable(hook);
+  Node *result = node_list(4, form->items);
   result->line = form->line;
   return result;
 }
@@ -1505,9 +1728,11 @@ static const struct {
     {"defalias", expand_defalias},
     {"defmacro", expand_defmacro},
     {"define-minor-mode", expand_minor_mode},
+    {"define-globalized-minor-mode", expand_global_mode},
     {"define-derived-mode", expand_derived_mode},
     {"require", expand_require},
     {"ert-deftest", expand_deftest},
+    {"static-if", expand_static_if},
     {"eval-when-compile", expand_now},
     {"eval-and-compile", expand_now},
     {"interactive", expand_stray_interactive},
@@ -1532,6 +1757,14 @@ static Expansion find_expansion(const char *name) {
     if (strcmp(expansions[i].name, name) == 0)
       return expansions[i].expand;
   return NULL;
+}
+
+bool elisp_knows_macro(const char *name) {
+  if (find_expansion(name) || elisp_macro(name, NULL))
+    return true;
+  char function[512];
+  snprintf(function, sizeof(function), "macro--%s", name);
+  return interpret_function(function);
 }
 
 /* A function that is not there, or not with so many arguments, is an error
@@ -1664,8 +1897,12 @@ static void write_items(FILE *out, const Node *list, bool quoted, int *line) {
   bool parameters = false;
   for (int i = 0; i < list->count; i++) {
     const Node *item = list->items[i];
-    /* A form where a line starts would look like a new definition. */
-    for (; *line < item->line; ++*line)
+    /* A form where a line starts would look like a new definition, and a name
+     * with a `-' there like the difference of something. */
+    bool minus = item->kind == NODE_SYMBOL &&
+                 (item->text[0] == '-' ||
+                  (i == 1 && !quoted && node_is_call(list, "defun")));
+    for (; !minus && *line < item->line; ++*line)
       fputs(*line + 1 < item->line ? "\n" : "\n ", out);
     if (i)
       fputc(' ', out);
@@ -1740,7 +1977,7 @@ char *elisp_expand(const char *source, char **error) {
 }
 
 char *elisp_expand_recording(const char *source, char **error, char **ran) {
-  Expander expander = {.outer = here, .line = 1};
+  Expander expander = {.outer = here, .line = 1, .source = source};
   char *volatile text = NULL;
   size_t size = 0;
   FILE *volatile out = NULL;

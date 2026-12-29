@@ -28,9 +28,11 @@ static bool add_break(Breaks *breaks, size_t position) {
   return true;
 }
 
-/* Add the breaks between START, the beginning of a line, and END. */
+/* Add the breaks between START, the beginning of a line, and END.  With WORDS
+ * they are after a space if there is one in the row; spaces that do not fit
+ * stay at its end. */
 static bool find_breaks(Buffer *buffer, Font *plain, float width, size_t start,
-                        size_t end, Breaks *breaks) {
+                        size_t end, bool words, Breaks *breaks) {
   float ascii[128];
   for (uint32_t c = ' '; c < 128; c++) {
     Character *info = font_get_character(plain, c);
@@ -41,7 +43,8 @@ static bool find_breaks(Buffer *buffer, Font *plain, float width, size_t start,
   TextLayout layout = text_layout(buffer);
   Font *font = plain;
   size_t font_end = start, look = visibility.used ? start : SIZE_MAX;
-  float x = 0.0f;
+  float x = 0.0f, word_x = 0.0f;
+  size_t word = SIZE_MAX; // The first after the last space of the row
   uint32_t character;
   rope_iter_t text;
   rope_iter_init(&text, buffer->rope, start);
@@ -67,19 +70,31 @@ static bool find_breaks(Buffer *buffer, Font *plain, float width, size_t start,
       break;
     if (character == '\n') {
       x = 0.0f;
+      word = SIZE_MAX;
       continue;
     }
     float advance = character >= ' ' && character < 127 && !layout.replaced &&
                             font == plain
                         ? ascii[character]
                         : text_advance(&layout, at, character, font, x);
-    if (x + advance > width) {
-      ok = add_break(breaks, at);
-      x = 0.0f;
+    bool space = words && (character == ' ' || character == '\t');
+    if (x + advance > width && !space) {
+      bool before = word != SIZE_MAX && word <= at;
+      ok = add_break(breaks, before ? word : at);
+      x = before ? x - word_x : 0.0f;
+      word = SIZE_MAX;
+      if (ok && x > 0.0f && x + advance > width) { // Nor does the word fit
+        ok = add_break(breaks, at);
+        x = 0.0f;
+      }
       if (character == '\t')
         advance = tab_advance(&layout, 0.0f);
     }
     x += advance;
+    if (space) {
+      word = at + 1;
+      word_x = x;
+    }
   }
   rope_iter_destroy(&text);
   return ok;
@@ -96,12 +111,18 @@ void wrap_cache_ensure(Buffer *buffer, float window_width, float max_x) {
   Face *face = get_face(FACE_DEFAULT);
   Font *font = face ? get_buffer_face_font(buffer, face) : NULL;
   WrapCache *cache = &buffer->wrap_cache;
+  static Lisp name;
+  Lisp value =
+      buffer_local_value(lisp_cached_symbol(&name, "word-wrap"), buffer);
+  bool words = lisp_is_true(value);
+  lisp_drop(&value);
   if (!font || (cache->valid && cache->cached_window_width == window_width &&
-                cache->cached_font == font))
+                cache->cached_font == font && cache->words == words))
     return;
   Breaks breaks = {cache->wrap_positions, 0, cache->capacity};
   cache->valid = find_breaks(buffer, font, max_x, 0,
-                             rope_char_length(buffer->rope), &breaks);
+                             rope_char_length(buffer->rope), words, &breaks);
+  cache->words = words;
   cache->wrap_positions = breaks.positions;
   cache->capacity = breaks.capacity;
   cache->count = cache->valid ? breaks.count : 0;
@@ -139,7 +160,7 @@ void wrap_cache_apply_edit(Buffer *buffer, size_t position, size_t deleted,
   cache->serial++;
   Breaks breaks = {0};
   if (!find_breaks(buffer, cache->cached_font, cache->cached_window_width,
-                   start, end, &breaks)) {
+                   start, end, cache->words, &breaks)) {
     free(breaks.positions);
     wrap_cache_invalidate(buffer);
     return;
@@ -172,6 +193,13 @@ void wrap_cache_apply_edit(Buffer *buffer, size_t position, size_t deleted,
            breaks.count * sizeof(*breaks.positions));
   cache->count = count;
   free(breaks.positions);
+}
+
+size_t wrap_cache_next_break(const Buffer *buffer, size_t position) {
+  const WrapCache *cache = &buffer->wrap_cache;
+  size_t next = cache->valid ? first_at_or_after(cache, position + 1)
+                             : cache->count;
+  return next < cache->count ? cache->wrap_positions[next] : SIZE_MAX;
 }
 
 /* The screen line of POSITION, counting from 0. */

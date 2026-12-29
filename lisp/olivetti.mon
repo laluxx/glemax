@@ -1,0 +1,18 @@
+;;; olivetti.mon --- a text body in the middle of the window
+
+(define olivetti-body-width 72
+  "How many columns wide the text is in `olivetti-mode'.")
+
+(define-minor-mode olivetti-mode
+  "Center the text of this buffer, and break its lines between words.
+The text is `olivetti-body-width' columns wide."
+  :lighter " Olv"
+  (visual-line-mode (if olivetti-mode 1 -1))
+  (set-buffer-body-width (if olivetti-mode olivetti-body-width nil)))
+
+(defun olivetti-set-width (width)
+  "Make the body of the text in this buffer WIDTH columns wide."
+  (interactive "nBody width: ")
+  (make-local-variable 'olivetti-body-width)
+  (setq olivetti-body-width width)
+  (when olivetti-mode (set-buffer-body-width width)))

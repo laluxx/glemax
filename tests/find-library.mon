@@ -360,8 +360,8 @@
    "tests/fixtures/find-func-regexp.mon"
    'regexp-fixture-function
    "^[[:blank:]]*[(]\\(define\\|defun\\)\\s-+[(]?%s"))
-(unless (and (eq? (car find-library-file-search-emacs-regexp-result)
-                  "tests/fixtures/find-func-regexp.mon")
+(unless (and (equal (car find-library-file-search-emacs-regexp-result)
+                   "tests/fixtures/find-func-regexp.mon")
              (> (cdr find-library-file-search-emacs-regexp-result) 0))
   (error "%file-search-regexp did not translate Emacs regexp syntax"))
 (define find-library-search-missing-result

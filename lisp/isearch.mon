@@ -25,10 +25,6 @@ Unless it is `yes', an upper case letter in the search string prevents that.")
 (define isearch-lazy-highlight-overlays '()
  "List of (start . end) ranges highlighted with lazy-highlight.")
 
-(define case-fold-search t
-  "Non-nil if searches should ignore case.
-A search string with capital letters is always matched exactly.")
-
 (define isearch-wrap-pause t
   "If non-nil, pause at buffer boundary with Failing before wrapping.")
 

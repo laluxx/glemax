@@ -13,7 +13,7 @@ if ! command -v xdotool >/dev/null 2>&1; then
 fi
 
 mkdir -p "$root/build/test"
-rm -f "$root/build/test/marginalia-ui-functions-pass"
+rm -f "$root/build/test/marginalia-ui-functions-pass" "$root/build/test/marginalia-ui-ready"
 log=$(mktemp "${TMPDIR:-/tmp}/glemax-marginalia-function-ui.XXXXXX")
 pid=
 cleanup() {
@@ -46,7 +46,11 @@ if command -v wmctrl >/dev/null 2>&1; then
     wmctrl -ia "$window"
 fi
 xdotool windowfocus --sync "$window"
-sleep 10
+for _ in $(seq 1 600); do
+    [ -f "$root/build/test/marginalia-ui-ready" ] && break
+    sleep 0.1
+done
+sleep 1
 xdotool key --clearmodifiers ctrl+h
 xdotool key --clearmodifiers f
 sleep 0.3

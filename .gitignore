@@ -1,7 +1,7 @@
 # Build products
 build/
-glemax
-glemax_asan
+/glemax
+/glemax_asan
 *.o
 *.d
 *.a

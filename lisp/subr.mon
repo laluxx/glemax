@@ -146,6 +146,11 @@ Return the documentation property associated with `var'."
 (define global-map (current-global-map)
   "Default global keymap mapping Emacs keyboard input into commands.")
 
+;; Lisp that binds it has to know that it is a variable, so it comes early.
+(define case-fold-search t
+  "Non-nil if searches should ignore case.
+A search string with capital letters is always matched exactly.")
+
 (define case-replace t
   "Non-nil means `query-replace' should preserve case in replacements.")
 

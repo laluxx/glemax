@@ -26,6 +26,7 @@
 #include "trace.h"
 #include "util.h"
 #include "window.h"
+#include "vertico.h"
 #include "wm.h"
 #include <errno.h>
 #include <inttypes.h>
@@ -2210,6 +2211,7 @@ bool glemax_render_frames_once(void) {
     f = f->next_frame;
   } while (f && f != head);
 
+  vertico_render_pending();
   f = head;
   do {
     if (!f->oswin || obs_window_should_close(f->oswin)) {
