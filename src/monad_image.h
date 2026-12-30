@@ -103,6 +103,13 @@ const void *const *glemax_monad_image_cell(GlemaxMonadImage *image,
 /* Its value, passing by buffers and fields. */
 void glemax_monad_image_cell_set(GlemaxMonadImage *image, const char *name,
                                  Lisp value);
+/* Give the variable NAME a list of the COUNT ITEMS, followed by the list that is
+ * number SLOT of the SLOTS in the variable STORE, without its first SKIP
+ * elements; SIZE_MAX is for all of them.  The result takes its place there. */
+void glemax_monad_image_extend_list(GlemaxMonadImage *image, const char *name,
+                                    const char *store, size_t slot,
+                                    size_t slots, size_t skip,
+                                    const Lisp *items, size_t count);
 Lisp glemax_monad_image_cell_value(GlemaxMonadImage *image, const char *name);
 bool glemax_monad_image_binding_is_nil(GlemaxMonadImage *image,
                                        const char *name);

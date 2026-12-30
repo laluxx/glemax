@@ -1,0 +1,424 @@
+;;; vc.mon --- version control with Git, and diffs  -*- mode: monad -*-
+
+(define diff-mode-map (make-sparse-keymap))
+
+(defun vc-goto-location ()
+  "Go to the place that this line is about, in another window."
+  (interactive)
+  (let ((location (get-text-property (line-beginning-position) 'location)))
+    (unless location (user-error "No location on this line"))
+    (next-error--visit location)))
+
+(defface 'diff-added '((((background light)) (:background "#ddffdd" :extend t))
+                       (t (:background "#335533" :extend t)))
+  "Face for added lines in a diff.")
+(defface 'diff-removed '((((background light)) (:background "#ffdddd" :extend t))
+                         (t (:background "#553333" :extend t)))
+  "Face for removed lines in a diff.")
+(defface 'diff-file-header '((((background light)) (:background "grey70" :weight bold :extend t))
+                             (t (:background "grey60" :weight bold :extend t)))
+  "Face for the file headers of a diff.")
+(defface 'diff-hunk-header '((((background light)) (:background "grey85" :extend t))
+                             (t (:background "grey45" :extend t)))
+  "Face for the hunk headers of a diff.")
+
+(defun diff--fontify ()
+  "Give the lines of the diff faces, and `location's."
+  (let ((file nil) (line 0) (more t) (root default-directory))
+    (save-excursion
+      (goto-char (point-min))
+      (while more
+        (let* ((start (point)) (end (min (+ (line-end-position) 1) (point-max)))
+               (face nil))
+          (cond ((looking-at "\\+\\+\\+ \\(?:b/\\)?\\([^\t\n]+\\)")
+                 (setq file (concat root (match-string 1)))
+                 (setq face 'diff-file-header))
+                ((looking-at "---\\|diff \\|index ") (setq face 'diff-file-header))
+                ((looking-at "@@ -[0-9,]+ \\+\\([0-9]+\\)")
+                 (setq line (string-to-number (match-string 1)))
+                 (put-text-property start end 'location (list file line 0))
+                 (setq face 'diff-hunk-header))
+                ((looking-at "[+ ]")
+                 (when file
+                   (put-text-property start end 'location (list file line 0)))
+                 (when (looking-at "\\+") (setq face 'diff-added))
+                 (setq line (+ line 1)))
+                ((looking-at "-")
+                 (when file
+                   (put-text-property start end 'location (list file line 0)))
+                 (setq face 'diff-removed)))
+          (when (and face (< start end)) (put-text-property start end 'face face))
+          (goto-char end)
+          (when (>= end (point-max)) (setq more nil)))))))
+
+(define-derived-mode diff-mode fundamental-mode "Diff"
+  "Major mode for viewing context diffs.  RET goes to the source."
+  (use-local-map diff-mode-map)
+  (set (make-local-variable 'next-error-function) 'next-error--by-locations)
+  (diff--fontify))
+
+(defun vc--git-root (&optional directory)
+  "Return the root of the Git repository of DIRECTORY, or nil."
+  (locate-dominating-file (or directory default-directory) ".git"))
+
+(defun vc--root ()
+  (or (vc--git-root) (user-error "Not under version control: no Git repository")))
+
+(defun vc--show (name command mode &optional root)
+  "Show the output of the git COMMAND in the buffer NAME."
+  (let* ((root (or root (vc--root)))
+         (output (cdr (shell-command--run (concat "git --no-pager " command)
+                                          nil root))))
+    (if (equal output "")
+        nil
+      (let ((buffer (get-buffer-create name)))
+        (with-current-buffer buffer (setq default-directory root))
+        (with-help-window--fill name output mode)))))
+
+(defun vc--file ()
+  "Return the quoted name of the file of this buffer."
+  (shell-quote-argument
+   (or (buffer-file-name) (user-error "Buffer is not visiting a file"))))
+
+(defun vc-diff (&optional historic)
+  "Display diffs between file revisions: the working file and the last commit."
+  (interactive "P")
+  (when (and (buffer-file-name) (buffer-modified-p)
+             (y-or-n-p (format "Buffer %s modified; save it? " (buffer-name))))
+    (save-buffer))
+  (or (vc--show "*vc-diff*" (concat "diff HEAD -- " (vc--file)) 'diff-mode)
+      (message "No changes between HEAD and working revision")))
+
+(defun vc-root-diff (&optional historic)
+  "Display diffs between the last commit and all of the working tree."
+  (interactive "P")
+  (or (vc--show "*vc-diff*" "diff HEAD" 'diff-mode)
+      (message "No changes between HEAD and working revision")))
+
+(define vc-log-mode-map (make-sparse-keymap))
+(define-derived-mode vc-log-mode fundamental-mode "Log-View"
+  "Major mode for lists of revisions.  RET shows the one of this line."
+  (use-local-map vc-log-mode-map)
+  (setq truncate-lines t))
+
+(defun vc-print-log (&optional limit)
+  "List the change log of the current file in a window."
+  (interactive "P")
+  (or (vc--show "*vc-change-log*"
+                (concat "log --follow -n 2000 -- " (vc--file)) 'vc-log-mode)
+      (user-error "This file has no history")))
+
+(defun vc-print-root-log (&optional limit)
+  "List the revision history for the whole repository in a window."
+  (interactive "P")
+  (vc--show "*vc-change-log*"
+            "log -n 2000 --date=short --pretty=format:'%h  %ad  %an  %s'"
+            'vc-log-mode))
+
+(defun vc-region-history (from to)
+  "Show the history of the region between FROM and TO."
+  (interactive "r")
+  (vc--show "*VC-history*"
+            (format "log -L %d,%d:%s" (line-number-at-pos from)
+                    (line-number-at-pos (if (and (> to from)
+                                                 (save-excursion (goto-char to) (bolp)))
+                                            (- to 1) to))
+                    (vc--file))
+            'diff-mode))
+
+(defun vc-annotate ()
+  "Display the edit history of the current file: who wrote each line, when."
+  (interactive)
+  (let ((line (line-number-at-pos (point)))
+        (buffer (vc--show (format "*Annotate %s*" (buffer-name))
+                          (concat "blame --date=short -- " (vc--file))
+                          'vc-log-mode)))
+    (when buffer
+      (switch-to-buffer-other-window buffer)
+      (goto-char (point-min))
+      (forward-line (- line 1)))))
+
+(defun vc-log-show-revision ()
+  "Show the changes of the revision of this line."
+  (interactive)
+  (save-excursion
+    (goto-char (line-beginning-position))
+    (unless (looking-at "\\(?:commit \\)?\\^?\\([0-9a-f]+\\)")
+      (unless (re-search-backward "^commit \\([0-9a-f]+\\)" nil t)
+        (user-error "No revision on this line")))
+    (vc--show "*vc-diff*" (concat "show " (match-string 1)) 'diff-mode)))
+
+(defun vc--run (command)
+  "Run the git COMMAND; signal an error with its output if it fails."
+  (let ((result (shell-command--run (concat "git " command " 2>&1") nil
+                                    (vc--root))))
+    (unless (= (car result) 0)
+      (user-error "Failed (status %d): git %s: %s" (car result) command
+                  (cdr result)))
+    (cdr result)))
+
+(defun vc-revert ()
+  "Revert working copy of the current file to the last commit's contents.
+This asks for confirmation, for the changes are lost."
+  (interactive)
+  (let ((file (vc--file)))
+    (vc-diff)
+    (when (yes-or-no-p (format "Discard changes in %s? " (buffer-name)))
+      (vc--run (concat "checkout HEAD -- " file))
+      (revert-buffer t t))))
+
+(defun vc-register ()
+  "Register the current file into Git: `git add'."
+  (interactive)
+  (vc--run (concat "add -- " (vc--file)))
+  (message "Registering %s...done" (buffer-name)))
+
+(defun vc-next-action (&optional verbose)
+  "Do the next logical version control operation on the current file.
+Register it if Git doesn't know it; commit it, asking for the message, if it
+has changes."
+  (interactive "P")
+  (let* ((file (vc--file)) (name (buffer-name)))
+    (when (buffer-modified-p)
+      (if (y-or-n-p (format "Buffer %s modified; save it? " name))
+          (save-buffer)
+        (user-error "Aborted")))
+    (let ((state (vc--run (concat "status --porcelain -- " file))))
+      (cond ((equal state "") (message "%s is up to date" name))
+            ((string-match "^\\?\\?" state) (vc-register))
+            (t (let ((text (read-string "Commit message: ")))
+                 (when (equal text "") (user-error "Aborted: empty message"))
+                 (vc--run (concat "commit -m " (shell-quote-argument text)
+                                  " -- " file))
+                 (vc-refresh-state)
+                 (message "Checking in %s...done" name)))))))
+
+(define vc-dir-mode-map (make-sparse-keymap))
+(define-derived-mode vc-dir-mode fundamental-mode "VC dir"
+  "Major mode for VC directory buffers.  RET visits the file of this line."
+  (use-local-map vc-dir-mode-map)
+  (setq truncate-lines t))
+
+(defun vc-dir (&optional dir)
+  "Show the VC status for \"interesting\" files in and below the repository."
+  (interactive)
+  (let* ((root (vc--root))
+         (branch (vc--run "rev-parse --abbrev-ref HEAD"))
+         (text (concat "VC backend : Git\nWorking dir: "
+                       (abbreviate-file-name root) "\nBranch     : " branch
+                       "\n" (vc--run "status --short")))
+         (buffer (get-buffer-create "*vc-dir*")))
+    (with-current-buffer buffer (setq default-directory root))
+    (with-help-window--fill "*vc-dir*" text 'vc-dir-mode)
+    (with-current-buffer buffer
+      (let ((last -1))
+        (goto-char (point-min))
+        (while (> (point) last)
+          (setq last (point))
+          (when (looking-at "[ MADRCU?!][ MADRCU?!] \\(?:.* -> \\)?\\(.+\\)$")
+            (put-text-property (point) (+ (point) 2) 'face 'warning)
+            (put-text-property (point) (line-end-position) 'location
+                               (list (concat root (match-string 1)) 1 0)))
+          (forward-line 1))
+        (goto-char (point-min))))))
+
+(define-key vc-dir-mode-map "RET" vc-goto-location)
+(define-key vc-dir-mode-map "n" 'next-line)
+(define-key vc-dir-mode-map "p" 'previous-line)
+(define-key vc-dir-mode-map "g" vc-dir)
+(define-key vc-dir-mode-map "q" 'quit-window)
+(define-key vc-log-mode-map "RET" vc-log-show-revision)
+(define-key vc-log-mode-map "d" vc-log-show-revision)
+(define-key vc-log-mode-map "n" next-line)
+(define-key vc-log-mode-map "p" previous-line)
+(define-key vc-log-mode-map "q" 'quit-window)
+(define-key diff-mode-map "RET" vc-goto-location)
+(define-key diff-mode-map "n" next-line)
+(define-key diff-mode-map "p" previous-line)
+(define-key diff-mode-map "q" 'quit-window)
+
+;;; Remotes, branches, tags and files
+
+(defun vc-push (&optional arg)
+  "Push the current branch, showing what Git says."
+  (interactive "P")
+  (when (y-or-n-p "Push the current branch? ")
+    (async-shell-command
+     (format "git -C %s push" (shell-quote-argument (vc--root))))))
+
+(defun vc-update (&optional arg)
+  "Update the current branch: `git pull', showing what Git says."
+  (interactive "P")
+  (async-shell-command
+   (format "git -C %s pull --ff-only"
+           (shell-quote-argument (vc--root)))))
+(define vc-pull vc-update)
+
+(defun vc-root-log-incoming (&optional remote)
+  "Show the changes that a pull would bring."
+  (interactive)
+  (or (vc--show "*vc-incoming*" "log --oneline HEAD..@{upstream}"
+               'vc-log-mode)
+      (message "No incoming changes")))
+
+(defun vc-root-log-outgoing (&optional remote)
+  "Show the changes that a push would send."
+  (interactive)
+  (or (vc--show "*vc-outgoing*" "log --oneline @{upstream}..HEAD"
+               'vc-log-mode)
+      (message "No outgoing changes")))
+
+(defun vc-create-branch (name)
+  "Make a branch called NAME and switch to it."
+  (interactive "sNew branch name: ")
+  (vc--run (concat "switch -c " (shell-quote-argument name)))
+  (message "Switched to new branch %s" name))
+
+(defun vc--branches ()
+  (split-string (vc--run "branch --format=%\\(refname:short\\)") "\n" t))
+
+(defun vc-switch-branch (name)
+  "Switch to the branch NAME."
+  (interactive
+   (list (completing-read
+          "Switch to branch: "
+          (vc--branches))))
+  (vc--run (concat "switch " (shell-quote-argument name)))
+  (message "Switched to branch %s" name))
+(define vc-retrieve-tag vc-switch-branch)
+
+(defun vc-create-tag (name)
+  "Make a tag called NAME at the last commit."
+  (interactive "sNew tag name: ")
+  (vc--run (concat "tag " (shell-quote-argument name)))
+  (message "Tagged %s" name))
+
+(defun vc-ignore (file)
+  "Ignore FILE: add it to .gitignore."
+  (interactive "sFile or wildcard to ignore: ")
+  (let ((path (concat (vc--root) ".gitignore")))
+    (with-current-buffer (find-file-noselect path)
+      (goto-char (point-max))
+      (unless (or (bobp) (bolp)) (insert "\n"))
+      (insert file "\n")
+      (save-buffer))))
+
+(defun vc-revision-other-window (revision)
+  "Visit revision REVISION of the current file in another window."
+  (interactive "sRevision to visit (default is HEAD): ")
+  (let* ((file (or (buffer-file-name)
+                   (user-error "Buffer is not visiting a file")))
+         (root (vc--root))
+         (rev (if (equal revision "") "HEAD" revision))
+         (text (vc--run
+                        (concat "show "
+                                (shell-quote-argument
+                                 (concat rev ":" (file-relative-name file root))))))
+         (mode major-mode)
+         (buffer (get-buffer-create
+                  (format "%s.~%s~" (file-name-nondirectory file) rev))))
+    (switch-to-buffer-other-window buffer)
+    (%buffer-set-read-only nil)
+    (erase-buffer)
+    (insert text)
+    (goto-char (point-min))
+    (when (fboundp mode) (funcall mode))
+    (set-buffer-modified-p nil)
+    (%buffer-set-read-only t)))
+
+(defun vc-rename-file (old new)
+  "Rename file OLD to NEW both in the working tree and in Git."
+  (interactive "fVC rename file: \nFRename to: ")
+  (vc--run (concat "mv -- " (shell-quote-argument (expand-file-name old))
+                            " " (shell-quote-argument (expand-file-name new))))
+  (message "Renamed %s to %s" old new))
+
+(defun vc-delete-file (file)
+  "Delete FILE and mark it as such in Git."
+  (interactive "fVC delete file: ")
+  (when (y-or-n-p (format "Really want to delete %s? "
+                          (file-name-nondirectory file)))
+    (vc--run (concat "rm -q -- "
+                              (shell-quote-argument (expand-file-name file))))
+    (message "Deleted %s" file)))
+
+(defun project-other-window-command ()
+  "Run project command, displaying resultant buffer in another window."
+  (interactive)
+  (window--next-command-elsewhere
+   (lambda ()
+     (when (null (cdr (window-list))) (split-window-sensibly))
+     (other-window 1))
+   "project, other-window" "C-x p "))
+
+(defun project-other-frame-command ()
+  "Run project command, displaying resultant buffer in another frame."
+  (interactive)
+  (window--next-command-elsewhere (lambda () (make-frame-command))
+                                  "project, other-frame" "C-x p "))
+
+(defun dired-jump-other-window ()
+  "Like \\[dired-jump] (`dired-jump') but in other window."
+  (interactive)
+  (let ((buffer (current-buffer)) (window (selected-window)))
+    (funcall 'dired-jump)
+    (let ((listing (current-buffer)))
+      (switch-to-buffer buffer)
+      (switch-to-buffer-other-window listing))))
+
+(defun hi-lock-write-interactive-patterns ()
+  "Write interactively added patterns, if any, into buffer at point."
+  (interactive)
+  (when (null hi-lock-interactive-patterns) (user-error "There are no interactive patterns"))
+  (let ((start (point)))
+    (dolist (pattern (reverse hi-lock-interactive-patterns))
+      (insert (format "Hi-lock: ((%S (0 '%s t)))\n" (car pattern) (cdr pattern))))
+    (comment-region start (point))))
+
+(defun hi-lock-find-patterns ()
+  "Add patterns from the current buffer to the list of hi-lock patterns."
+  (interactive)
+  (let ((count 0))
+    (save-excursion
+      (goto-char (point-min))
+      (while (re-search-forward
+              "Hi-lock: (+\\(\"\\(?:[^\"\\\n]\\|\\\\.\\)*\"\\) (0 '\\([-a-z]+\\)" nil t)
+        (let ((regexp (read (match-string 1))) (face (intern (match-string 2))))
+          (highlight-regexp regexp face)
+          (setq count (+ count 1)))))
+    (message "Hi-lock added %d patterns" count)))
+
+(defun vc--mergebase (branch)
+  (format "$(git merge-base %s HEAD)" (shell-quote-argument branch)))
+
+(defun vc--read-branch (prompt)
+  (completing-read prompt (vc--branches) nil t))
+
+(defun vc-diff-mergebase (from &optional to)
+  "Report diffs between the merge base of FROM and the current branch, and it."
+  (interactive (list (vc--read-branch "Diff from merge base with: ")))
+  (or (vc--show "*vc-diff*" (concat "diff " (vc--mergebase from) " HEAD") 'diff-mode)
+      (message "No changes since the merge base")))
+
+(defun vc-log-mergebase (from &optional to)
+  "Show a log of changes since the merge base of FROM and the current branch."
+  (interactive (list (vc--read-branch "Log since merge base with: ")))
+  (or (vc--show "*vc-change-log*" (concat "log " (vc--mergebase from) "..HEAD")
+                'vc-log-mode)
+      (message "No changes since the merge base")))
+
+(defun vc-print-root-branch-log (branch)
+  "Show root log for BRANCH in another window."
+  (interactive (list (vc--read-branch "Branch to log: ")))
+  (vc--show "*vc-change-log*"
+            (concat "log -n 2000 --date=short --pretty=format:'%h  %ad  %an  %s' "
+                    (shell-quote-argument branch))
+            'vc-log-mode))
+
+(defun vc-print-fileset-branch-log (branch)
+  "Show log of the current file for BRANCH in another window."
+  (interactive (list (vc--read-branch "Branch to log: ")))
+  (or (vc--show "*vc-change-log*"
+                (concat "log -n 2000 " (shell-quote-argument branch) " -- " (vc--file))
+                'vc-log-mode)
+      (user-error "This file has no history")))

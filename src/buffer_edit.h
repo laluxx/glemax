@@ -29,8 +29,6 @@ enum BufferEditFlags {
 /* Group several primitive edits into one undo unit.  Nesting is supported.
  * These scopes are intended for C-only transforms; a scope must not span a
  * Scheme callback that can nonlocally exit. */
-void buffer_edit_transaction_begin(Buffer *buffer);
-void buffer_edit_transaction_end(Buffer *buffer);
 
 /* Canonical mutation primitive. Positions/counts are characters; INSERT_BYTES
  * is UTF-8 byte length.  All secondary editor state (properties, moving

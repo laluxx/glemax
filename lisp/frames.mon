@@ -1,10 +1,4 @@
 
-(define (switch-to-buffer-other-frame buffer)
-  "Show BUFFER in another frame, then select that frame.
-The frame is created if necessary."
-  (select-frame (make-frame))
-  (switch-to-buffer buffer))
-
 (define (find-file-other-frame filename)
   "Edit file FILENAME in another frame, then select that frame."
   (select-frame (make-frame))
@@ -16,13 +10,6 @@ frame."
   (select-frame (make-frame))
   (find-file filename)
   (read-only-mode 1))
-
-(define (display-buffer-other-frame buffer-or-name)
-  "Display BUFFER-OR-NAME in some other frame without selecting it.
-Cycle to that frame with \\[other-frame] to reach it."
-  (let ([frame (make-frame)])
-    (set-window-buffer (frame-selected-window frame) buffer-or-name)
-    (other-frame)))
 
 (define (dired-other-frame dirname)
   "Edit directory DIRNAME in another frame, then select that frame.

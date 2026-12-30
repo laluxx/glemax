@@ -90,8 +90,31 @@
       (vertico--insert-spans annotation)
       (vertico--insert-columns annotation)))
 
+(define vertico--affixate nil
+  "What puts something around the names in this minibuffer, or nil.
+It gets a name and returns a list of what is before it and what is after.")
+
+(defun vertico--find-affixate ()
+  "Return the function for `vertico--affixate' that the table asks for."
+  (let ((table (symbol-value 'minibuffer-completion-table)))
+    (when (or (functionp table) (symbol-value 'completion-extra-properties))
+      (let* ((metadata (ignore-errors
+                         (funcall 'completion-metadata "" table
+                                  (symbol-value 'minibuffer-completion-predicate))))
+             (affixate (funcall 'completion-metadata-get metadata 'affixation-function))
+             (annotate (funcall 'completion-metadata-get metadata 'annotation-function)))
+        (cond (affixate (lambda (name) (cdr (car (funcall affixate (list name))))))
+              (annotate
+               (lambda (name)
+                 (let ((text (funcall annotate name)))
+                   (list "" (if (and text (not (get-text-property 0 'face text)))
+                                (propertize text 'face 'completions-annotations)
+                              (or text "")))))))))))
+
 (define (vertico--annotation candidate style)
   (cond
+   [(and (nil? style) vertico--affixate)
+    (cons 'around (funcall vertico--affixate candidate))]
    [(eq? style 'none) '()]
    [(and (nil? style) (eq? (minibuffer-completion-category) 'file))
     (marginalia-annotate-file (minibuffer-completion-file candidate))]
@@ -100,9 +123,15 @@
 
 (define (vertico--insert-row candidate annotation)
   "Insert CANDIDATE and its ANNOTATION, which looks the same wherever it is."
-  (insert candidate)
-  (when (pair? annotation)
-    (vertico--insert-annotation candidate annotation)))
+  (cond
+   [(and (pair? annotation) (eq? (car annotation) 'around))
+    (insert (vertico--candidate-string (cadr annotation)))
+    (insert candidate)
+    (insert (vertico--candidate-string (caddr annotation)))]
+   [else
+    (insert candidate)
+    (when (pair? annotation)
+      (vertico--insert-annotation candidate annotation))]))
 
 (define (vertico--mark-row start end chars index selected)
   "Make the text from START to END, a name of CHARS first, the row for INDEX."
@@ -140,7 +169,7 @@
   "Widen the annotation column to fit ROWS, in steps of ten."
   (for-each
    (lambda (row)
-     (when (pair? (cdr row))
+     (when (and (pair? (cdr row)) (not (eq? (cadr row) 'around)))
        (let ([width (+ (string-length (car row))
                        (string-length (vertico--annotation-key (cdr row))))])
          (setq vertico--annotation-column
@@ -150,7 +179,7 @@
 
 ;; How many of COUNT candidates there is room for below the input.
 (define (vertico--fitting count)
-  (max-int 1 (min-int count (- (minibuffer-fitting-lines) 1))))
+  (max-int 1 (min-int count (minibuffer-rows-left))))
 
 (define (vertico--join-rows texts)
   "Return TEXTS with a newline between them, keeping their faces."
@@ -314,6 +343,7 @@ TEXT has its faces; it is for annotations at COLUMN, or not made yet.")
   (when vertico-mode--enabled
     (setq vertico--scroll 0)
     (setq vertico--annotation-column 20)
+    (setq vertico--affixate (vertico--find-affixate))
     (clrhash vertico--rows)
     (make-local-variable 'vertico-minibuffer-mode)
     (setq vertico-minibuffer-mode t)

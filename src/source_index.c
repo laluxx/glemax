@@ -6,10 +6,14 @@
  *     {"mapcar", 2, 0, 0, mapcar},
  *     DEFINE_SEARCH(search_forward, "search-forward", false, true)
  *
- * What is wanted is the function that the registration names.  */
+ * What is wanted is the function that the registration names.
+ *
+ * Text that is only in a buffer counts as well: that of a buffer without a
+ * file, which goes by its name, and a file as it is being edited. */
 
 #define _GNU_SOURCE
 #include "source_index.h"
+#include "buffer.h"
 #include "lisp.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -30,11 +34,14 @@ typedef struct {
   char *path;
   const char *text, *end;
   bool c;
+  bool monad; /* May have definitions of Monad, which are not in parentheses */
+  bool copy;  /* The text is allocated, not mapped */
 } File;
 
 typedef struct {
   File *files;
   size_t count, capacity;
+  bool core; /* The library of Monad is among them */
 } Files;
 
 /// Files
@@ -44,13 +51,63 @@ static bool has_suffix(const char *name, const char *suffix) {
   return length > wanted && strcmp(name + length - wanted, suffix) == 0;
 }
 
+static File *new_file(Files *files) {
+  if (files->count == files->capacity) {
+    size_t capacity = files->capacity ? files->capacity * 2 : 256;
+    File *grown = realloc(files->files, capacity * sizeof(*grown));
+    if (!grown)
+      return NULL;
+    files->files = grown;
+    files->capacity = capacity;
+  }
+  return &files->files[files->count++];
+}
+
+static bool is_source(const char *path) {
+  return has_suffix(path, ".c") || has_suffix(path, ".mon") ||
+         has_suffix(path, ".el");
+}
+
+static void add_buffer(Files *files, Buffer *buffer, const char *path) {
+  size_t length = 0;
+  char *text = rope_to_string(buffer->rope, &length);
+  File *file = text ? new_file(files) : NULL;
+  if (!file) {
+    free(text);
+    return;
+  }
+  *file = (File){.path = strdup(path),
+                 .text = text,
+                 .end = text + length,
+                 .c = has_suffix(path, ".c"),
+                 .monad = !has_suffix(path, ".el"),
+                 .copy = true};
+}
+
+/* The buffer where the text of PATH is newer than in the file, or NULL. */
+static Buffer *edited_buffer(const char *path) {
+  Buffer *buffer = all_buffers;
+  if (buffer)
+    do {
+      if (buffer->modified && buffer->filename &&
+          strcmp(buffer->filename, path) == 0)
+        return buffer;
+      buffer = buffer->next;
+    } while (buffer && buffer != all_buffers);
+  return NULL;
+}
+
 static void add_file(Files *files, const char *path) {
-  bool c = has_suffix(path, ".c");
-  if (!c && !has_suffix(path, ".mon") && !has_suffix(path, ".el"))
+  if (!is_source(path))
     return;
   for (size_t i = 0; i < files->count; i++)
     if (strcmp(files->files[i].path, path) == 0)
       return;
+  Buffer *edited = edited_buffer(path);
+  if (edited) {
+    add_buffer(files, edited, path);
+    return;
+  }
   int descriptor = open(path, O_RDONLY | O_CLOEXEC);
   if (descriptor < 0)
     return;
@@ -63,18 +120,47 @@ static void add_file(Files *files, const char *path) {
   close(descriptor);
   if (text == MAP_FAILED)
     return;
-  if (files->count == files->capacity) {
-    size_t capacity = files->capacity ? files->capacity * 2 : 256;
-    File *grown = realloc(files->files, capacity * sizeof(*grown));
-    if (!grown) {
-      munmap(text, (size_t)status.st_size);
-      return;
-    }
-    files->files = grown;
-    files->capacity = capacity;
+  File *file = new_file(files);
+  if (!file) {
+    munmap(text, (size_t)status.st_size);
+    return;
   }
-  files->files[files->count++] =
-      (File){strdup(path), text, (const char *)text + status.st_size, c};
+  *file = (File){.path = strdup(path),
+                 .text = text,
+                 .end = (const char *)text + status.st_size,
+                 .c = has_suffix(path, ".c"),
+                 .monad = has_suffix(path, ".mon")};
+}
+
+/* Does BUFFER hold code of Lisp or Monad? */
+static bool holds_code(Buffer *buffer) {
+  static Lisp name;
+  Lisp mode = buffer_local_value(lisp_cached_symbol(&name, "major-mode"),
+                                 buffer);
+  const char *text = lisp_is_symbol(mode) ? lisp_symbol_name(mode) : "";
+  static const char *const modes[] = {"scratch-mode", "monad-mode",
+                                      "lisp-interaction-mode",
+                                      "emacs-lisp-mode", "scheme-mode"};
+  bool code = false;
+  for (size_t i = 0; i < sizeof(modes) / sizeof(*modes); i++)
+    code |= strcmp(text, modes[i]) == 0;
+  lisp_drop(&mode);
+  return code;
+}
+
+/* What was typed, and may be saved nowhere */
+static void add_buffers(Files *files) {
+  Buffer *buffer = all_buffers;
+  if (buffer)
+    do {
+      if (holds_code(buffer)) {
+        if (buffer->filename)
+          add_file(files, buffer->filename);
+        else if (buffer->name && buffer->name[0] != ' ')
+          add_buffer(files, buffer, buffer->name);
+      }
+      buffer = buffer->next;
+    } while (buffer && buffer != all_buffers);
 }
 
 static int visible(const struct dirent *entry) {
@@ -120,9 +206,58 @@ static const char *root_directory(void) {
   return root;
 }
 
+/* DIRECTORY and what is below, but not the parts that only test it */
+static void add_tree(Files *files, const char *directory) {
+  static const char *const skipped[] = {"Compiler", "bootstrap", "docs",
+                                        "prelude",  "proofs",    "releases",
+                                        "tests",    "Test",      "tools"};
+  add_directory(files, directory);
+  struct dirent **entries;
+  int count = scandir(directory, &entries, visible, alphasort);
+  for (int i = 0; i < count; i++) {
+    char path[PATH_MAX];
+    bool skip = entries[i]->d_type != DT_DIR;
+    for (size_t k = 0; k < sizeof(skipped) / sizeof(*skipped); k++)
+      skip |= strcmp(entries[i]->d_name, skipped[k]) == 0;
+    if (!skip && snprintf(path, sizeof(path), "%s/%s", directory,
+                          entries[i]->d_name) < (int)sizeof(path))
+      add_tree(files, path);
+    free(entries[i]);
+  }
+  if (count >= 0)
+    free(entries);
+}
+
+/* The library of Monad, and the compiler that has its primitives */
+static void open_core(Files *files) {
+  if (files->core)
+    return;
+  files->core = true;
+  const char *core = getenv("MONAD_CORE");
+  char path[PATH_MAX], name[PATH_MAX + 32];
+  if (!core || !realpath(core, path))
+    return;
+  static const char *const parts[] = {"/prelude", "", "/Compiler"};
+  for (size_t i = 0; i < sizeof(parts) / sizeof(*parts); i++) {
+    snprintf(name, sizeof(name), "%s%s", path, parts[i]);
+    add_tree(files, name);
+  }
+  snprintf(name, sizeof(name), "%s/../src/runtime.c", path);
+  char *real = realpath(name, NULL);
+  if (real)
+    add_file(files, real);
+  free(real);
+  snprintf(name, sizeof(name), "%s/../src/codegen.c", path);
+  real = realpath(name, NULL);
+  if (real)
+    add_file(files, real);
+  free(real);
+}
+
 static void open_files(Files *files, Lisp directories) {
   static const char *const own[] = {"lisp", "lisp/progmodes", "src"};
   char path[PATH_MAX + 32];
+  add_buffers(files);
   for (size_t i = 0; i < sizeof(own) / sizeof(*own); i++) {
     snprintf(path, sizeof(path), "%s/%s", root_directory(), own[i]);
     add_directory(files, path);
@@ -148,7 +283,10 @@ static void open_files(Files *files, Lisp directories) {
 static void close_files(Files *files) {
   for (size_t i = 0; i < files->count; i++) {
     File *file = &files->files[i];
-    munmap((void *)file->text, (size_t)(file->end - file->text));
+    if (file->copy)
+      free((void *)file->text);
+    else
+      munmap((void *)file->text, (size_t)(file->end - file->text));
     free(file->path);
   }
   free(files->files);
@@ -260,6 +398,7 @@ typedef struct {
   const File *file;
   const char *start, *end;
   char name[128]; // Of the C function
+  const char *comment; // Where the comment above starts, or NULL
 } Definition;
 
 /* The function NAME that FILE defines: a name on a line that starts one. */
@@ -283,7 +422,7 @@ static bool find_c_function(const File *file, const char *name,
     if (after >= file->end || *after != '{')
       continue;
     const char *end = skip_group(file, after);
-    *definition = (Definition){file, start, end ? end : file->end, ""};
+    *definition = (Definition){file, start, end ? end : file->end, "", NULL};
     snprintf(definition->name, sizeof(definition->name), "%s", name);
     return true;
   }
@@ -370,7 +509,7 @@ static bool find_made_function(const Files *files, const File *file,
       continue;
     if (!find_named_function(files, file, made, after,
                              definition))
-      *definition = (Definition){file, line, after, ""};
+      *definition = (Definition){file, line, after, "", NULL};
     return true;
   }
   return false;
@@ -486,7 +625,7 @@ static int find_c_definition(const Files *files, const File *file,
     }
     const char *start = line_start(file, head);
     if (*open == '(' && kind == KIND_FUNCTION && start == head) {
-      *definition = (Definition){file, start, line_end(file, close), ""};
+      *definition = (Definition){file, start, line_end(file, close), "", NULL};
       return 2;
     }
     if (kind == KIND_FUNCTION && *open == '(' &&
@@ -497,11 +636,168 @@ static int find_c_definition(const Files *files, const File *file,
     if (!best) {
       while (start < file->end && isspace((unsigned char)*start))
         start++;
-      *definition = (Definition){file, start, line_end(file, close), ""};
+      *definition = (Definition){file, start, line_end(file, close), "", NULL};
       best = 1;
     }
   }
   return best;
+}
+
+/* The function of Monad's runtime for NAME, which its compiler lists:
+ *
+ *     env_insert_builtin(ctx->env, "car", 1, 0, "Get first ...", NULL);
+ */
+static int find_builtin(const Files *files, const File *file, const char *name,
+                        Definition *definition) {
+  char quoted[256], c_name[256];
+  int length = snprintf(quoted, sizeof(quoted), "\"%s\"", name);
+  if (length >= (int)sizeof(quoted))
+    return 0;
+  const char *at = file->text, *line = NULL;
+  while ((at = memmem(at, (size_t)(file->end - at), quoted, (size_t)length))) {
+    line = skip_space(file, line_start(file, at));
+    if (strncmp(line, "env_insert_builtin", 18) == 0)
+      break;
+    at += length;
+  }
+  if (!at)
+    return 0;
+  static const char *const prefixes[] = {"rt_list_", "rt_", "rt_value_",
+                                         "__rt_"};
+  for (size_t i = 0; i < sizeof(prefixes) / sizeof(*prefixes); i++) {
+    snprintf(c_name, sizeof(c_name), "%s%s", prefixes[i], name);
+    size_t used = strlen(c_name);
+    if (used && c_name[used - 1] == '?')
+      c_name[used - 1] = '\0';
+    for (char *c = c_name; *c; c++)
+      if (*c == '-')
+        *c = '_';
+    if (find_c_function_anywhere(files, file, c_name, definition))
+      return 2;
+  }
+  *definition = (Definition){.file = file, .start = line,
+                             .end = line_end(file, line)};
+  return 1;
+}
+
+static bool declaring_word(const char *start, const char *end) {
+  static const char *const words[] = {
+      "define", "primitive", "method", "pattern", "opaque", "data",
+      "type",   "record",    "class",  "layout",  "alias",  "infix"};
+  for (size_t i = 0; i < sizeof(words) / sizeof(*words); i++)
+    if (same(start, end, words[i]))
+      return true;
+  return false;
+}
+
+/* Is NAME among what the declaration FROM, a keyword of Monad and the names
+ * after it, defines?
+ *
+ *     define intersections ⋂ :: Eq a => {{a}} -> Maybe {a}
+ *     define [∅ :: {a}] empty-set
+ *     data Maybe a */
+static bool declares(const File *file, const char *from, const char *name) {
+  const char *end = line_end(file, from), *at = from;
+  bool first = true, found = false;
+  while (at < end) {
+    while (at < end && *at == ' ')
+      at++;
+    if (at >= end)
+      break;
+    if (opens(*at)) {
+      const char *word = at + 1, *stop = name_end(file, word);
+      return first && same(word, stop, name);
+    }
+    const char *stop = name_end(file, at);
+    if (stop == at || same(at, stop, "::") || same(at, stop, ":"))
+      return found && stop > at;
+    if (same(at, stop, name)) {
+      if (first)
+        return true;
+      found = true; /* If a type follows */
+    }
+    first = false;
+    at = stop;
+  }
+  return false;
+}
+
+/* The declaration of NAME without parentheses, as in the library of Monad: 3,
+ * or 2 for a constructor or a method that belongs to one, or 0. */
+static int find_monad_definition(const File *file, const char *name,
+                                 Definition *definition) {
+  size_t length = strlen(name);
+  const char *at = file->text, *best = NULL;
+  int rank = 0;
+  while (rank < 3 &&
+         (at = memmem(at, (size_t)(file->end - at), name, length))) {
+    const char *found = at;
+    at += length;
+    if (found == file->text || name_char(found[-1], false) ||
+        (at < file->end && name_char(*at, false)))
+      continue;
+    const char *line = line_start(file, found), *stop = name_end(file, line);
+    if (stop > line) {
+      bool keyword = declaring_word(line, stop);
+      const char *names = stop;
+      if (keyword && same(line, stop, "class")) { /* class Eq a => Ord a */
+        const char *arrow =
+            memmem(line, (size_t)(line_end(file, line) - line), "=>", 2);
+        names = arrow && arrow < found ? arrow + 2 : names;
+      }
+      if (keyword && declares(file, names, name)) {
+        best = line;
+        rank = 3;
+        continue;
+      }
+    }
+    /* | Just a, {LT EQ GT}, or an indented `name :: type' */
+    const char *before = found;
+    while (before > line && before[-1] == ' ')
+      before--;
+    const char *next = at;
+    while (next < file->end && *next == ' ')
+      next++;
+    bool constructor = before > line && strchr("|={", before[-1]);
+    bool method = before == line && found > line && file->end - next > 2 &&
+                  next[0] == ':' && next[1] == ':';
+    if (rank || (!constructor && !method))
+      continue;
+    const char *owner = line; /* The line that starts the declaration */
+    while (owner > file->text && !name_char(*owner, false))
+      owner = line_start(file, owner - 1);
+    const char *owner_end = name_end(file, owner);
+    if (constructor
+            ? same(owner, owner_end, "data") || same(owner, owner_end, "type")
+            : same(owner, owner_end, "class")) {
+      best = owner;
+      rank = 2;
+    }
+  }
+  if (!best)
+    return 0;
+  /* It goes on until something else starts a line. */
+  const char *end = line_end(file, best);
+  for (const char *line = end; line < file->end;) {
+    line++;
+    if (line < file->end && *line != ' ' && *line != '\t' && *line != '\n')
+      break;
+    const char *stop = line_end(file, line);
+    if (skip_space(file, line) < stop)
+      end = stop;
+    line = stop;
+  }
+  const char *comment = best;
+  while (comment > file->text) { /* | What it does */
+    const char *line = line_start(file, comment - 1);
+    if (*line != '|')
+      break;
+    comment = line;
+  }
+  *definition = (Definition){
+      .file = file, .start = best, .end = end,
+      .comment = comment < best ? comment : NULL};
+  return rank;
 }
 
 /* Does the word that starts a form define a KIND? */
@@ -519,6 +815,8 @@ static bool definer(const char *start, const char *end, Kind kind,
       "define-obsolete-variable-alias"};
   if (same(start, end, "define"))
     return kind == KIND_FUNCTION || (kind == KIND_VARIABLE && !parenthesis);
+  if (parenthesis && !same(start, end, "define-syntax"))
+    return false; // `(defalias (car X) ...)' does not define `car'
   if (kind == KIND_FACE)
     return same(start, end, "defface");
   const char *const *words = kind == KIND_FUNCTION ? functions : variables;
@@ -572,7 +870,7 @@ static int find_lisp_definition(const File *file, const char *name, Kind kind,
       continue;
     const char *end = skip_group(file, start);
     *definition = (Definition){file, start, end ? end : line_end(file, start),
-                               ""};
+                               "", NULL};
     best = rank;
   }
   return best;
@@ -611,41 +909,79 @@ static const char *name_argument(const char *function, Lisp name) {
   return lisp_c_string(name);
 }
 
+/* How well FILE defines NAME, in 0...6.  Lisp comes first: it may replace a
+ * function of C. */
+static int define_in(const Files *files, const File *file, const char *name,
+                     Kind wanted, Definition *definition) {
+  if (file->c) {
+    static const int ranks[] = {0, 1, 5};
+    return ranks[find_c_definition(files, file, name, wanted, definition)];
+  }
+  static const int ranks[] = {0, 2, 4, 6}, declared[] = {0, 0, 3, 6};
+  int rank = ranks[find_lisp_definition(file, name, wanted, definition)];
+  if (rank && wanted == KIND_VARIABLE && has_suffix(file->path, "/init.mon"))
+    rank = 1; // That is where it is changed
+  Definition other;
+  if (file->monad && rank < 6 && wanted != KIND_FACE) {
+    int more = declared[find_monad_definition(file, name, &other)];
+    if (more > rank) {
+      *definition = other;
+      rank = more;
+    }
+  }
+  return rank;
+}
+
+/* Find NAME in FILES, and then in the library of Monad, whose files are added
+ * to them. */
+static bool find_definition(Files *files, const char *name, Kind wanted,
+                            Definition *found, bool *in_core) {
+  int best = 0;
+  Definition other;
+  for (size_t i = 0; i < files->count && best < 6; i++) {
+    int rank = define_in(files, &files->files[i], name, wanted, &other);
+    if (rank > best) {
+      best = rank;
+      *found = other;
+    }
+  }
+  *in_core = false;
+  if (best || wanted == KIND_FACE)
+    return best > 0;
+  size_t own = files->count;
+  open_core(files);
+  for (size_t i = own; i < files->count && best < 6; i++) {
+    const File *file = &files->files[i];
+    int rank = file->c ? find_builtin(files, file, name, &other)
+                       : define_in(files, file, name, wanted, &other);
+    if (rank > best) {
+      best = rank;
+      *found = other;
+    }
+  }
+  *in_core = best > 0;
+  return best > 0;
+}
+
 /* (source-definition NAME KIND &optional DIRECTORIES)
- * The value is (FILE START END C-NAME CODE), or nil.  START is before the
- * comment above a function of C, and CODE where it starts itself.  Lisp comes first: it may
- * replace a function of C. */
+ * The value is (FILE START END C-NAME CODE), or nil.  FILE is the name of a
+ * buffer if there is no file.  START is before the comment above the
+ * definition, and CODE where it starts itself. */
 static Lisp source_definition(Lisp symbol, Lisp kind, Lisp directories) {
   const char *name = name_argument("source-definition", symbol);
   if (!*name)
     return lisp_own(LISP_NIL);
-  Kind wanted = kind_argument(kind);
   Files files = {0};
   open_files(&files, directories);
-  Definition found = {0}, other;
-  int best = 0;
-  for (size_t i = 0; i < files.count && best < 6; i++) {
-    const File *file = &files.files[i];
-    int rank = 0;
-    if (!file->c) {
-      static const int ranks[] = {0, 2, 4, 6};
-      rank = ranks[find_lisp_definition(file, name, wanted, &other)];
-      if (rank && wanted == KIND_VARIABLE && has_suffix(file->path, "/init.mon"))
-        rank = 1; // That is where it is changed
-    } else {
-      static const int ranks[] = {0, 1, 5};
-      rank = ranks[find_c_definition(&files, file, name, wanted, &other)];
-    }
-    if (rank > best) {
-      best = rank;
-      found = other;
-    }
-  }
+  Definition found = {0};
+  bool in_core;
   Lisp result = lisp_own(LISP_NIL);
-  if (best) {
+  if (find_definition(&files, name, kind_argument(kind), &found, &in_core)) {
     const File *file = found.file;
-    const char *start =
-        file->c && *found.name ? with_comment(file, found.start) : found.start;
+    const char *start = found.comment ? found.comment
+                        : file->c && *found.name
+                            ? with_comment(file, found.start)
+                            : found.start;
     Lisp items[] = {lisp_string(file->path),
                     lisp_from_size_t(characters(file->text, start)),
                     lisp_from_size_t(characters(file->text, found.end)),
@@ -715,7 +1051,9 @@ static void lisp_references(const File *file, const char *name,
       at = after;
     } else if (opens(*at) && *at != '{') {
       if (depth++ == 0) {
-        form = at;
+        /* Else it belongs to a declaration; see `monad_references' */
+        bool own = !file->monad || at == file->text || at[-1] == '\n';
+        form = own ? at : NULL;
         count = 0;
       }
       at++;
@@ -744,6 +1082,43 @@ static void lisp_references(const File *file, const char *name,
     } else {
       at++;
     }
+  }
+}
+
+/* Those in declarations that are not in parentheses */
+static void monad_references(const File *file, const char *name,
+                             Items *references) {
+  size_t length = strlen(name);
+  const char *at = file->text, *form = NULL, *first = NULL;
+  int count = 0;
+  for (bool more = true; more;) {
+    at = memmem(at, (size_t)(file->end - at), name, length);
+    more = at != NULL;
+    const char *start = NULL;
+    if (at) { // The line that starts the declaration
+      start = line_start(file, at);
+      while (start > file->text && isspace((unsigned char)*start))
+        start = line_start(file, start - 1);
+    }
+    if (count && start != form) {
+      add_item(references, reference(file, first, count,
+                                     form_head(file, form - 1), form));
+      count = 0;
+    }
+    if (!at)
+      break;
+    const char *found = at, *stop = name_end(file, start);
+    at += length;
+    form = start;
+    if ((found > file->text && name_char(found[-1], false)) ||
+        (at < file->end && name_char(*at, false)) ||
+        (!declaring_word(start, stop) && !same(start, stop, "instance")) ||
+        memchr(line_start(file, found), ';',
+               (size_t)(found - line_start(file, found))) ||
+        (found < line_end(file, start) && declares(file, stop, name)))
+      continue;
+    if (count++ == 0)
+      first = found;
   }
 }
 
@@ -803,11 +1178,19 @@ static Lisp source_references(Lisp symbol, Lisp directories) {
   const char *name = name_argument("source-references", symbol);
   Files files = {0};
   open_files(&files, directories);
+  Definition found = {0};
+  bool in_core;
+  /* The library of Monad uses its own functions, and is of no interest for
+   * others.  This adds it if it has to. */
+  if (*name && !find_definition(&files, name, KIND_FUNCTION, &found, &in_core))
+    find_definition(&files, name, KIND_VARIABLE, &found, &in_core);
   Items all = {0};
   for (size_t i = 0; *name && i < files.count; i++) {
     Items references = {0};
     const File *file = &files.files[i];
     (file->c ? c_references : lisp_references)(file, name, &references);
+    if (file->monad)
+      monad_references(file, name, &references);
     if (references.count) {
       Lisp rest = list_of(references.items, references.count);
       Lisp path = lisp_string(file->path);
@@ -903,7 +1286,12 @@ static Lisp source_text(Lisp name, Lisp start, Lisp end) {
     lisp_wrong_type_arg("source-text", 1, name);
   size_t first = lisp_to_size_t(start), last = lisp_to_size_t(end);
   Files files = {0};
-  add_file(&files, lisp_c_string(name));
+  Buffer *buffer =
+      *lisp_c_string(name) == '/' ? NULL : get_buffer(lisp_c_string(name));
+  if (buffer)
+    add_buffer(&files, buffer, lisp_c_string(name));
+  else
+    add_file(&files, lisp_c_string(name));
   if (!files.count)
     lisp_errorf("source-text", "Cannot read %s", lisp_c_string(name));
   const File *file = files.files;

@@ -889,6 +889,44 @@ void glemax_monad_image_cell_set(GlemaxMonadImage *image, const char *name,
     monad_live_evaluator_binding_set(image->evaluator, name, converted);
 }
 
+static RuntimeValue *runtime_rest(RuntimeValue *list) {
+  return list && list->type == RT_LIST &&
+                 !rt_list_is_empty_list(list->data.list_val)
+             ? rt_list_cdr_value(list->data.list_val)
+             : NULL;
+}
+
+static RuntimeValue *runtime_first(RuntimeValue *list) {
+  return list && list->type == RT_LIST &&
+                 !rt_list_is_empty_list(list->data.list_val)
+             ? rt_list_car(list->data.list_val)
+             : NULL;
+}
+
+void glemax_monad_image_extend_list(GlemaxMonadImage *image, const char *name,
+                                    const char *store, size_t slot,
+                                    size_t slots, size_t skip,
+                                    const Lisp *items, size_t count) {
+  RuntimeValue *stored = NULL;
+  monad_live_evaluator_binding_value(image->evaluator, store, &stored);
+  RuntimeValue *lists[16] = {NULL};
+  for (size_t i = 0; i < slots && i < 16; i++, stored = runtime_rest(stored))
+    lists[i] = runtime_first(stored);
+  RuntimeValue *list = skip == SIZE_MAX ? NULL : lists[slot];
+  for (; list && skip && skip != SIZE_MAX; skip--)
+    list = runtime_rest(list);
+  if (!list)
+    list = rt_value_nil();
+  while (count--)
+    list = rt_value_cons(lisp_to_runtime(items[count], 1), list);
+  lists[slot] = list;
+  RuntimeValue *all = rt_value_nil();
+  for (size_t i = slots; i--;)
+    all = rt_value_cons(lists[i] ? lists[i] : rt_value_nil(), all);
+  monad_live_evaluator_binding_set(image->evaluator, store, all);
+  monad_live_evaluator_binding_set(image->evaluator, name, list);
+}
+
 Lisp glemax_monad_image_cell_value(GlemaxMonadImage *image, const char *name) {
   RuntimeValue *value = NULL;
   monad_live_evaluator_binding_value(image->evaluator, name, &value);
@@ -2186,11 +2224,14 @@ static void source_position_advance(SourcePosition *position, const char *to) {
 }
 
 /* Is the text a `defvar' of a variable that has a value already, and so keeps
- * it?  The image that is being recorded defines all anew. */
-static bool defvar_of_bound_variable(const char *begin, const char *end) {
+ * it?  An image defines all anew, when it is made and when it is loaded. */
+static bool defvar_of_bound_variable(const GlemaxMonadImage *image,
+                                     const char *begin, const char *end) {
   static const char head[] = "(defvar ";
   size_t skip = sizeof(head) - 1;
-  if (lisp_core_recording_image() || (size_t)(end - begin) <= skip ||
+  if (lisp_core_recording_image() ||
+      monad_live_evaluator_follows_image(image->evaluator) ||
+      (size_t)(end - begin) <= skip ||
       strncmp(begin, head, skip) != 0)
     return false;
   const char *name = skip_blank(begin + skip, end);
@@ -2226,7 +2267,7 @@ static bool eval_monad_file_form(GlemaxMonadImage *image, const char *path,
     return true;
   }
 
-  if (defvar_of_bound_variable(begin, end))
+  if (defvar_of_bound_variable(image, begin, end))
     return true;
   if (!define_setq_targets(image, position->start, begin, end,
                            path_is_elisp(path)))
@@ -2587,15 +2628,61 @@ static bool eval_monad_file_batch(GlemaxMonadImage *image, const char *path,
   bool ok = monad_live_evaluator_batch_end(evaluator, compiled);
   *finished = ok || (compiled && monad_live_evaluator_batch_ran(evaluator));
   monad_live_evaluator_release_diagnostics(evaluator, *finished);
+  if (!*finished && getenv("GLEMAX_TRACE_COMPILER"))
+    fprintf(stderr, "%s cannot be one batch: %.600s\n", path,
+            glemax_monad_image_last_diagnostic(image)
+                ? glemax_monad_image_last_diagnostic(image)
+                : "no reason");
   return ok;
+}
+
+/* The Emacs Lisp being evaluated, and what it was expanded to. */
+static const char *elisp_source, *elisp_expansion;
+
+static char *expand_with_late_calls(const GlemaxMonadImage *image,
+                                    const char *path, const char *source) {
+  if (source != elisp_expansion || !elisp_source)
+    return NULL;
+  char *name = NULL, *error = NULL, *ran = NULL;
+  if (asprintf(&name, "%s (late)", path) < 0)
+    return NULL;
+  const char *ran_then = NULL;
+  const char *baked = image->started
+                          ? NULL
+                          : elisp_cache_find(name, elisp_source, &ran_then);
+  if (baked)
+    elisp_run_again(ran_then);
+  char *plain;
+  if (baked) {
+    plain = strdup(baked);
+  } else {
+    elisp_call_late(true);
+    plain = elisp_expand_recording(elisp_source, &error, &ran);
+    elisp_call_late(false);
+    if (plain && lisp_core_recording_image())
+      elisp_cache_add(name, elisp_source, plain, ran ? ran : "");
+  }
+  free(name);
+  free(error);
+  free(ran);
+  char *expanded = plain ? expand_mode_definitions(plain) : NULL;
+  if (!expanded)
+    return plain;
+  free(plain);
+  return expanded;
 }
 
 static bool eval_monad_file_source(GlemaxMonadImage *image, const char *path,
                                    const char *source) {
   bool finished;
   bool ok = eval_monad_file_batch(image, path, source, &finished);
-  if (!finished)
-    ok = eval_monad_file_forms(image, path, source, true);
+  if (!finished) {
+    char *late = path_is_elisp(path)
+                     ? expand_with_late_calls(image, path, source)
+                     : NULL;
+    ok = eval_monad_file_forms(image, path, late ? late : source, true);
+    free(late);
+  }
   /* Reflection metadata is published once per module: copying the binding
    * table after every form would be quadratic.  A module that failed may have
    * defined something before that. */
@@ -2617,7 +2704,10 @@ static bool eval_expanded_source(GlemaxMonadImage *image, const char *name,
 bool glemax_monad_image_eval_source(GlemaxMonadImage *image, const char *name,
                                     const char *source) {
   char *plain = NULL;
+  const char *outer_source = elisp_source, *outer_expansion = elisp_expansion;
+  elisp_source = NULL;
   if (source && path_is_elisp(name)) {
+    elisp_source = source;
     char *error = NULL;
     const char *ran = NULL;
     char *evaluated = NULL;
@@ -2641,7 +2731,10 @@ bool glemax_monad_image_eval_source(GlemaxMonadImage *image, const char *name,
       fprintf(stderr, "%s\n", plain);
   }
   char *expanded = source ? expand_mode_definitions(source) : NULL;
-  bool ok = eval_expanded_source(image, name, expanded ? expanded : source);
+  elisp_expansion = expanded ? expanded : source;
+  bool ok = eval_expanded_source(image, name, elisp_expansion);
+  elisp_source = outer_source;
+  elisp_expansion = outer_expansion;
   free(expanded);
   free(plain);
   return ok;

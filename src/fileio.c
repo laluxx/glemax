@@ -1,3 +1,4 @@
+#include "util.h"
 #include "fileio.h"
 #include "buffer.h"
 #include "lisp.h"
@@ -95,6 +96,9 @@ bool fileio_save_buffer(Buffer *buf, char *err, size_t err_cap) {
             ok = false;
         }
     }
+
+    if (ok && bytes)
+        byte_len = show_zeros(bytes, byte_len);
 
     size_t off = 0;
     while (ok && off < byte_len) {
@@ -247,12 +251,20 @@ static Lisp lisp_expand_file_name(Lisp name_lisp, Lisp directory_lisp) {
 }
 
 
+/* The file that NAME means here, to be freed. */
+static char *expanded_path(Lisp name) {
+    Lisp path = lisp_expand_file_name(name, LISP_NIL);
+    char *text = lisp_to_locale_string(path);
+    lisp_drop(&path);
+    return text;
+}
+
 static Lisp lisp_file_exists_p(Lisp filename) {
     if (!lisp_is_string(filename)) {
         lisp_wrong_type_arg("file-exists?", 1, filename);
     }
 
-    char *path = lisp_to_locale_string(filename);
+    char *path = expanded_path(filename);
     struct stat st;
     int exists = stat(path, &st) == 0;
     free(path);
@@ -263,7 +275,7 @@ static Lisp lisp_file_exists_p(Lisp filename) {
 static Lisp lisp_file_directory_p(Lisp filename) {
     if (!lisp_is_string(filename))
         lisp_wrong_type_arg("file-directory?", 1, filename);
-    char *path = lisp_to_locale_string(filename);
+    char *path = expanded_path(filename);
     struct stat st;
     bool directory = stat(path, &st) == 0 && S_ISDIR(st.st_mode);
     free(path);

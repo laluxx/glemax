@@ -6,22 +6,10 @@
     (if (> (window-width) 160) (split-window-right) (split-window-below)))
   (other-window 1))
 
-(defun switch-to-buffer-other-window (buffer)
-  "Select the buffer specified by BUFFER-OR-NAME in another window."
-  (interactive (list (read-buffer "Switch to buffer in other window: "
-                                  (other-buffer))))
-  (let* ((buffer (if (stringp buffer) (get-buffer-create buffer) buffer))
-         (window (get-buffer-window buffer)))
-    (if (and window (not (eq window (selected-window))))
-        (select-window window)
-      (window--other-for-display)
-      (switch-to-buffer buffer))))
-(define pop-to-buffer switch-to-buffer-other-window)
-
 (defun find-file-other-window (filename)
   "Edit file FILENAME, in another window."
   (interactive "FFind file in other window: ")
-  (switch-to-buffer-other-window (find-file-noselect filename)))
+  (funcall 'switch-to-buffer-other-window (find-file-noselect filename)))
 
 (defun find-file-read-only (filename)
   "Edit file FILENAME but don't allow changes."
@@ -61,17 +49,6 @@ If the current buffer now contains an empty file that you just visited
                 (concat "ls " (if verbose "-l " "-CF ")
                         (shell-quote-argument dir)))))
     (with-help-window--fill "*Directory*" (concat "Directory " dir "\n" text))))
-
-(defun delete-windows-on (&optional buffer-or-name)
-  "Delete all windows showing BUFFER-OR-NAME."
-  (interactive (list (read-buffer "Delete windows on (buffer): "
-                                  (current-buffer))))
-  (let ((buffer (get-buffer (or buffer-or-name (current-buffer)))))
-    (dolist (window (window-list))
-      (when (eq (window-buffer window) buffer)
-        (if (> (length (window-list)) 1)
-            (delete-window window)
-          (switch-to-buffer (other-buffer)))))))
 
 (defun other-window-backward (count)
   "Select another window in the reverse of the cyclic ordering of windows."

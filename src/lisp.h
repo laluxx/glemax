@@ -320,6 +320,8 @@ void lisp_set_value(Lisp sym, Lisp value);
 /* Call helpers.  Results are owned; errors throw. */
 Lisp lisp_call(Lisp proc, size_t argc, const Lisp *argv);
 Lisp lisp_call_named(const char *name, size_t argc, const Lisp *argv);
+/* The same, or nothing while no library has defined it yet. */
+void lisp_call_if_defined(const char *name, size_t argc, const Lisp *argv);
 
 /* Run the hook variable NAME (a list of procedures or symbols).  Tolerant by
  * design: an unbound hook or a non-list value runs nothing. */

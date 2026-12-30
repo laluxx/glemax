@@ -25,7 +25,7 @@ NAME is a character (a number).")
 (defun register-read-with-preview (prompt)
   "Read and return a register name.
 Prompt with the string PROMPT."
-  (let ((key (read-key prompt)))
+  (let ((key (read-key--notation prompt)))
     (message nil)
     (cond ((member key '("C-g" "ESC")) (signal 'quit nil))
           ((equal key "SPC") 32)

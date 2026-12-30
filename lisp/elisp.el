@@ -98,6 +98,9 @@
 (defun bignump (_object) nil)
 (defun number-or-marker-p (object) (or (numberp object) (markerp object)))
 (defun integer-or-marker-p (object) (or (integerp object) (markerp object)))
+(defun make-record (type slots init)
+  "Create a new record of TYPE with SLOTS slots, all INIT."
+  (apply #'record type (make-list slots init)))
 (defun arrayp (object) (or (stringp object) (vectorp object)))
 (defun sequencep (object) (or (listp object) (arrayp object)))
 (defun seqp (object) (sequencep object))
@@ -121,11 +124,8 @@
         ((floatp object) 'float)
         ((stringp object) 'string)
         ((consp object) 'cons)
-        ((vectorp object)
-         (if (and (> (length object) 0) (symbolp (aref object 0)) (aref object 0)
-                  (fboundp (intern (format "%s-p" (aref object 0)))))
-             (aref object 0)
-           'vector))
+        ((vectorp object) 'vector)
+        ((recordp object) (aref object 0))
         ((hash-table-p object) 'hash-table)
         ((bufferp object) 'buffer)
         ((markerp object) 'marker)
@@ -134,6 +134,59 @@
         ((framep object) 'frame)
         ((symbolp object) 'symbol)
         (t 'function)))
+
+;;;; Reading
+
+(defvar standard-input t
+  "Stream for `read' to get characters from.")
+
+(defun elisp--read-string (text start)
+  "Return the object that TEXT has at START, and where it ends."
+  (condition-case err (read-from-string text start)
+    (error (if (string-match-p "unterminated\\|[Ee]nd of file\\|empty"
+                               (error-message-string err))
+               (signal 'end-of-file nil)
+             (signal (car err) (cdr err))))))
+
+(defun elisp--read-buffer (buffer)
+  (with-current-buffer buffer
+    (while (looking-at "[ \t\n\r\f]\\|;.*")
+      (goto-char (match-end 0)))
+    (when (eobp) (signal 'end-of-file nil))
+    ;; The object is usually short, and the buffer may be long.
+    (let* ((start (point)) (length 4096) (result nil))
+      (while (null result)
+        (let ((end (min (point-max) (+ start length))))
+          (setq result
+                (if (= end (point-max))
+                    (elisp--read-string
+                     (buffer-substring-no-properties start end) 0)
+                  (condition-case nil
+                      (let ((found (elisp--read-string
+                                    (buffer-substring-no-properties start end) 0)))
+                        ;; An atom at the end may be cut off.
+                        (and (< (cdr found) (- end start 1)) found))
+                    (error nil))))
+          (setq length (* length 8))))
+      (goto-char (+ start (cdr result)))
+      (car result))))
+
+(defun elisp--read (&optional stream)
+  "Read one Lisp expression as text from STREAM, return as Lisp object.
+STREAM or the value of `standard-input' may be a buffer (read from point
+and advance it), a marker, a string, or t (read text line from minibuffer)."
+  (let ((stream (or stream standard-input)))
+    (cond ((bufferp stream) (elisp--read-buffer stream))
+          ((markerp stream)
+           (with-current-buffer (marker-buffer stream)
+             (save-excursion
+               (goto-char stream)
+               (prog1 (elisp--read-buffer (current-buffer))
+                 (set-marker stream (point))))))
+          ((stringp stream) (car (elisp--read-string stream 0)))
+          ((eq stream t) (car (elisp--read-string
+                               (read-from-minibuffer "Lisp expression: ") 0)))
+          (t (error "Invalid function: %S" stream)))))
 
 ;;;; Numbers
 
@@ -556,6 +609,10 @@
   "Whether OBJECT is of TYPE, as `cl-typep' of Emacs says."
   (cond ((eq type t) t)
         ((null type) nil)
+        ((and (symbolp type) (get type 'cl-deftype-handler))
+         (cl-typep object (funcall (get type 'cl-deftype-handler))))
+        ((and (consp type) (get (car type) 'cl-deftype-handler))
+         (cl-typep object (apply (get (car type) 'cl-deftype-handler) (cdr type))))
         ((consp type)
          (cond ((eq (car type) 'or) (cl-some (lambda (x) (cl-typep object x)) (cdr type)))
                ((eq (car type) 'and) (cl-every (lambda (x) (cl-typep object x)) (cdr type)))
@@ -675,11 +732,15 @@ Empty input stands for DEFAULT."
 (defun file-name-absolute-p (filename)
   (and (string-match "\\`[~/]" filename) t))
 
+(defvar elisp--required nil
+  "Features that are being loaded: one that needs itself has to do without.")
 (defun require (feature &optional filename noerror)
   "If FEATURE is not there yet, load it from FILENAME."
-  (cond ((featurep feature) feature)
+  (cond ((or (featurep feature) (memq feature elisp--required)) feature)
         (t (let ((file (locate-library (or filename (symbol-name feature)))))
-             (cond (file (load file) feature)
+             (cond (file (let ((elisp--required (cons feature elisp--required)))
+                           (load file))
+                         feature)
                    (noerror nil)
                    (t (signal 'file-missing
                               (list "Cannot open load file" (symbol-name feature)))))))))
@@ -845,8 +906,59 @@ Empty input stands for DEFAULT."
       (format "%s<%d>" name n))))
 (defun generate-new-buffer (name &optional _quiet)
   (get-buffer-create (generate-new-buffer-name name)))
-(defun buffer-disable-undo (&optional _buffer) nil)
-(defun buffer-enable-undo (&optional _buffer) nil)
+(defvar buffer-undo-list nil "The changes that `undo' can undo, the last one first; t for none.")
+(defvar undo--published-lists nil
+  "The values of `buffer-undo-list' that C gave last.  See `undo_list_publish'.")
+(defun buffer-disable-undo (&optional buffer)
+  "Make BUFFER stop keeping undo information."
+  (interactive)
+  (with-current-buffer (if buffer (get-buffer buffer) (current-buffer))
+    (setq buffer-undo-list nil)
+    (setq buffer-undo-list t)))
+(defun buffer-enable-undo (&optional buffer)
+  "Start keeping undo information for BUFFER."
+  (interactive)
+  (with-current-buffer (if buffer (get-buffer buffer) (current-buffer))
+    (when (eq buffer-undo-list t) (setq buffer-undo-list nil))))
+(defun undo-ignore-read-only (&optional arg)
+  "Perform `undo', ignoring the buffer's read-only status.
+A numeric ARG serves as a repeat count."
+  (interactive "P")
+  (dlet ((inhibit-read-only t)) (undo arg)))
+(defvar undo-no-redo nil "If t, `undo' doesn't go through redo entries.")
+(defvar undo-in-progress nil "Non-nil while performing an undo.")
+(defvar undo-inhibit-record-point nil)
+(defvar amalgamating-undo-limit 20
+  "The maximum number of changes to possibly amalgamate when undoing changes.")
+
+(defun prepare-change-group (&optional buffer)
+  "Return a handle for the current buffer's state, for a change group."
+  (if buffer (list (cons buffer (with-current-buffer buffer buffer-undo-list)))
+    (list (cons (current-buffer) buffer-undo-list))))
+(defun activate-change-group (handle)
+  "Activate a change group made with `prepare-change-group' (which see)."
+  (dolist (elt handle)
+    (with-current-buffer (car elt)
+      (when (eq buffer-undo-list t) (setq buffer-undo-list nil)))))
+(defun accept-change-group (handle)
+  "Finish a change group made with `prepare-change-group' (which see)."
+  (dolist (elt handle)
+    (with-current-buffer (car elt)
+      (when (eq (cdr elt) t) (setq buffer-undo-list t)))))
+(defun cancel-change-group (handle)
+  "Finish a change group made with `prepare-change-group' (which see).
+This undoes all of the changes that were made since."
+  (dolist (elt handle)
+    (with-current-buffer (car elt)
+      (save-restriction
+        (widen)
+        (undo--back-to (if (eq (cdr elt) t) nil (cdr elt)))
+        (when (eq (cdr elt) t) (setq buffer-undo-list t))))))
+(defun undo-amalgamate-change-group (handle)
+  "Amalgamate changes in change-group since HANDLE."
+  (dolist (elt handle)
+    (with-current-buffer (car elt)
+      (undo--join-since (if (eq (cdr elt) t) nil (cdr elt))))))
 (defun restore-buffer-modified-p (flag) (set-buffer-modified-p flag))
 (defun subst-char-in-region (start end from to &optional _noundo)
   (save-excursion
@@ -943,39 +1055,6 @@ Empty input stands for DEFAULT."
     (while (and (not found) at (< at end))
       (if (not (eq (get-text-property at property) value)) (setq found at)
         (setq at (next-single-property-change at property nil end))))
-    found))
-(cl-defstruct (prop-match) beginning end value)
-(defun elisp--property-matches (wanted value predicate)
-  (cond ((null predicate) (not (equal wanted value)))
-        ((eq predicate t) (equal wanted value))
-        (t (funcall predicate wanted value))))
-(defun text-property-search-forward (property &optional value predicate not-current)
-  "Move past the next text whose PROPERTY matches VALUE, and return a `prop-match'."
-  (let ((at (point)) (found nil))
-    (when (and not-current (< at (point-max)) (get-text-property at property)
-               (elisp--property-matches value (get-text-property at property) predicate))
-      (setq at (or (next-single-property-change at property) (point-max))))
-    (while (and (not found) at (< at (point-max)))
-      (let ((here (get-text-property at property))
-            (next (or (next-single-property-change at property) (point-max))))
-        (if (and here (elisp--property-matches value here predicate))
-            (setq found (make-prop-match :beginning at :end next :value here))
-          (setq at next))))
-    (when found (goto-char (prop-match-end found)))
-    found))
-(defun text-property-search-backward (property &optional value predicate not-current)
-  "Move to the previous text whose PROPERTY matches VALUE, and return a `prop-match'."
-  (let ((at (point)) (found nil))
-    (when (and not-current (> at (point-min)) (get-text-property (1- at) property)
-               (elisp--property-matches value (get-text-property (1- at) property) predicate))
-      (setq at (or (previous-single-property-change at property) (point-min))))
-    (while (and (not found) at (> at (point-min)))
-      (let ((here (get-text-property (1- at) property))
-            (next (or (previous-single-property-change at property) (point-min))))
-        (if (and here (elisp--property-matches value here predicate))
-            (setq found (make-prop-match :beginning next :end at :value here))
-          (setq at next))))
-    (when found (goto-char (prop-match-beginning found)))
     found))
 (defun copy-overlay (overlay)
   "Return an overlay with the place and properties of OVERLAY."
@@ -1074,9 +1153,38 @@ They can start with keywords, such as `:parent' and `:full'."
 
 ;;;; Faces, icons and customization
 
+(defun elisp--string-trim (string left left-regexp right right-regexp)
+  "Remove what matches LEFT-REGEXP and RIGHT-REGEXP from the ends of STRING.
+LEFT and RIGHT say which end; without a regexp it is white space that goes."
+  (let ((start (if (and left (string-match (concat "\\`\\(?:" (or left-regexp "[ \t\n\r]+") "\\)") string))
+                   (match-end 0) 0)))
+    (when (> start 0) (setq string (substring string start)))
+    (let ((end (and right (string-match-p (concat "\\(?:" (or right-regexp "[ \t\n\r]+") "\\)\\'") string))))
+      (if end (substring string 0 end) string))))
+(defvar defining-kbd-macro nil "Non-nil while a keyboard macro is being defined.")
 (defun facep (face) (and (symbolp face) face (face-known-p face)))
+(defvar elisp--faces-by-background (make-hash-table :test 'eq)
+  "The faces that look different on a light and a dark background.
+Each has the list of what `defface' was given for it.")
+(defvar elisp--faces-background nil
+  "The background, `light' or `dark', that those faces were made for.")
+(defun elisp--depends-on-background-p (spec)
+  (cl-some (lambda (clause)
+             (and (consp clause) (consp (car clause)) (assq 'background (car clause))))
+           spec))
+(defun elisp--theme-changed ()
+  "Choose anew how faces look, if the background became light or dark."
+  (let ((background (elisp--background)))
+    (unless (eq background elisp--faces-background)
+      (setq elisp--faces-background background)
+      (maphash (lambda (face definition)
+                 (face--forget face)
+                 (elisp--defface face (car definition) (nth 1 definition)))
+               elisp--faces-by-background))))
 (defun elisp--defface (name spec doc)
   "Define the face NAME from SPEC as `defface' writes it: ((CONDITION PLIST)...)."
+  (when (elisp--depends-on-background-p spec)
+    (puthash name (list spec doc) elisp--faces-by-background))
   (let ((chosen nil))
     (dolist (clause spec)
       (when (and (not chosen) (elisp--display-matches (car clause)))
@@ -1150,7 +1258,6 @@ They can start with keywords, such as `:parent' and `:full'."
 (defun time-subtract (a b) (- (float-time a) (float-time b)))
 (defun time-add (a b) (+ (float-time a) (float-time b)))
 (defun time-to-seconds (&optional time) (float-time time))
-(defun hack-local-variables (&rest _ignored) nil)
 (defun completion-table-dynamic (function &optional _switch)
   (lambda (string predicate action)
     (complete-with-action action (funcall function string) string predicate)))
@@ -1221,7 +1328,6 @@ They can start with keywords, such as `:parent' and `:full'."
 (defun help-buffer () "The name of the help buffer." "*Help*")
 (defun help-setup-xref (_item _interactive) nil)
 (defun help-print-return-message (&optional _function) nil)
-(defun command-remapping (_command &optional _position _keymaps) nil)
 (defun current-active-maps (&optional _olp _position)
   "The keymaps that are in use, innermost first."
   (delq nil (list (current-local-map) (current-global-map))))
@@ -1244,8 +1350,11 @@ They can start with keywords, such as `:parent' and `:full'."
 (defun read-language-name (_key _prompt &optional default) (or default "English"))
 (defvar user-emacs-directory user-glemax-directory)
 (defun locate-user-emacs-file (name &optional _old)
-  "The file NAME in the directory of the user."
-  (expand-file-name name user-emacs-directory))
+  "The file NAME in the directory of the user.
+NAME can be a list: the first of its files that exists, or else the first."
+  (let ((names (mapcar (lambda (name) (expand-file-name name user-emacs-directory))
+                       (if (listp name) name (list name)))))
+    (or (seq-find 'file-exists-p names) (car names))))
 (defvar data-directory (or (locate-data-file "") "etc/"))
 (defvar tutorial-directory (expand-file-name "tutorials/" data-directory))
 (defvar paragraph-start "\f\\|[ \t]*$"
@@ -1259,9 +1368,6 @@ They can start with keywords, such as `:parent' and `:full'."
 ;;;; What files of Emacs mention, and need not do anything here
 
 (defun make-obsolete-variable (name &rest _ignored) name)
-(defun minibuffer-completion-help (&rest _ignored)
-  "Do nothing: the candidates are always shown."
-  nil)
 (defun viper-tutorial (_level) (user-error "There is no Viper mode"))
 (defun warn (format &rest arguments)
   "Show a warning made from FORMAT and ARGUMENTS."
@@ -1278,7 +1384,6 @@ They can start with keywords, such as `:parent' and `:full'."
 (defun describe-function-1 (function)
   "Insert the documentation of FUNCTION in the current buffer."
   (insert (or (documentation function) "Not documented.") "\n"))
-(defvar buffer-undo-list nil)
 (defvar buffer-auto-save-file-name nil)
 (defvar line-move-ignore-invisible t)
 (defvar local-minor-modes nil)

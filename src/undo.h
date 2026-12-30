@@ -12,160 +12,126 @@ typedef struct Buffer Buffer;
 typedef struct UndoState UndoState;
 typedef struct UndoRecordPool UndoRecordPool;
 
-extern bool last_command_was_undo;
-
-// Undo record types
+/* The elements of `buffer-undo-list', by what they are in Lisp */
 typedef enum {
-  UNDO_INSERT, // (BEG . END)                           - insertion from BEG to
-               // END
-  UNDO_DELETE, // (TEXT . POSITION)                     - deletion of TEXT at
-               // abs(POSITION)
-  UNDO_BOUNDARY, // nil                                   - separates command
-                 // sequences
-  UNDO_POSITION, // integer                               - point was at
-                 // POSITION
-  UNDO_MODTIME,  // (t . TIMESTAMP)                       - buffer unmodified
-                 // marker
-  UNDO_PROPERTY, // (nil PROPERTY VALUE BEG . END)        - text property change
-  UNDO_APPLY,    // (apply FUN-NAME . ARGS)               - custom undo function
-  UNDO_APPLY_SEL, // (apply DELTA BEG END FUN-NAME . ARGS) - selective undo
-  UNDO_MARKER     // (MARKER . DISTANCE)                   - marker adjustment
+  UNDO_INSERT,    /* (START . END) */
+  UNDO_DELETE,    /* (TEXT . POSITION), negative if point was after TEXT */
+  UNDO_BOUNDARY,  /* nil */
+  UNDO_POSITION,  /* POSITION */
+  UNDO_MODTIME,   /* (t . TIME): the buffer was not modified until then */
+  UNDO_PROPERTY,  /* (nil PROPERTY VALUE START . END) */
+  UNDO_APPLY,     /* (apply FUNCTION . ARGUMENTS) */
+  UNDO_APPLY_SEL, /* (apply DELTA START END FUNCTION . ARGUMENTS) */
+  UNDO_MARKER,    /* (MARKER . ADJUSTMENT), after the deletion it is for */
 } UndoType;
 
-// Individual undo record
-typedef struct UndoRecord {
-  UndoState *owner;
-  UndoType type;
-  union {
-    // For UNDO_INSERT: (BEG . END)
-    struct {
-      size_t beg;
-      size_t end;
-    } insert;
+typedef struct UndoRecord UndoRecord;
 
-    // For UNDO_DELETE: (TEXT . POSITION)
-    // POSITION > 0 means point was at front
-    // POSITION < 0 means point was at end
+/* What `undo-equiv-table' of Emacs has for a list, or `pending-undo-list'. */
+typedef struct {
+  enum {
+    UNDO_NO_LIST,
+    UNDO_LIST,      /* The changes from RECORD on */
+    UNDO_ALL,       /* t: nothing is left to undo */
+    UNDO_EMPTY,     /* The undo command changed nothing. */
+    UNDO_IN_REGION, /* It was one in a region. */
+  } kind;
+  UndoRecord *record;
+} UndoMark;
+
+struct UndoRecord {
+  UndoRecord *next; /* The change before this one */
+  UndoType type;
+  bool selected; /* Made for an undo in the region */
+  UndoMark redone; /* If an undo made this list: what is left after that */
+  Lisp list;       /* This record and those before it as Lisp sees them */
+  size_t published; /* How many those are, if the image has them as they are */
+  union {
+    struct {
+      size_t beg, end;
+    } insert;
     struct {
       char *text;
-      size_t len;
-      ssize_t position;            // signed!
-      TextPropSnapshot properties; // properties deleted with TEXT
+      size_t length, characters;
+      size_t position;
+      bool point_after;
+      TextPropSnapshot properties;
     } del;
-
-    // For UNDO_POSITION: just the position
+    size_t position;
+    struct timespec modtime;
     struct {
-      size_t pos; // CHANGED FROM 'position' to 'pos' (wrapped in struct)
-    } position_marker;
-
-    // For UNDO_MODTIME: (t . TIMESTAMP)
-    // TIMESTAMP = 0 means unknown time
-    // TIMESTAMP = -1 means file did not exist
-    struct {
-      time_t timestamp;
-    } modtime;
-
-    // For UNDO_PROPERTY: (nil PROPERTY VALUE BEG . END)
-    struct {
-      Lisp property;
-      Lisp value;
-      size_t beg;
-      size_t end;
+      Lisp property, value;
+      size_t beg, end;
     } property;
-
-    // For UNDO_APPLY: (apply FUN-NAME . ARGS)
     struct {
-      Lisp fun_name;
-      Lisp args;
-    } apply;
-
-    // For UNDO_APPLY_SEL: (apply DELTA BEG END FUN-NAME . ARGS)
-    struct {
+      Lisp function, arguments;
       ssize_t delta;
-      size_t beg;
-      size_t end;
-      Lisp fun_name;
-      Lisp args;
-    } apply_sel;
-
-    // For UNDO_MARKER: (MARKER . DISTANCE)
+      size_t beg, end;
+    } apply;
     struct {
       Lisp marker;
-      ssize_t distance;
+      ssize_t adjustment;
     } marker;
   };
-
-  struct UndoRecord *next;
-} UndoRecord;
-
-// Undo state for buffer
-struct UndoState {
-  UndoRecord *list;              // Current undo list (most recent first)
-  UndoRecord *list_tail;         // For efficient appending
-  size_t list_length;            // Number of records
-  size_t list_byte_size;         // Total bytes in deleted text
-  bool in_progress;              // True when executing undo
-  bool enabled;                  // Can be disabled (buffer-undo-list = t)
-  bool boundary_needed;          // True if next edit needs boundary
-  size_t last_boundary_position; // Point at last boundary
-  time_t last_modtime_recorded;  // Last modification time recorded
-  UndoRecord *free_records;      // Reusable nodes returned by undo
-  UndoRecordPool *record_pools;  // Amortized allocation storage
 };
 
-// Core undo functions
-void undo_init(Buffer *buf);
+typedef enum {
+  UNDO_CAUSE_NONE,
+  UNDO_CAUSE_EXPLICIT,
+  UNDO_CAUSE_COMMAND,
+  UNDO_CAUSE_TIMER,
+  UNDO_CAUSE_AMALGAMATE,
+} UndoCause;
+
+struct UndoState {
+  UndoRecord *list; /* The newest first */
+  bool enabled;     /* Else `buffer-undo-list' is t. */
+  uint64_t serial;  /* Differs once the list does */
+  size_t new_bytes; /* Since the list was last checked for its size */
+  bool changed;     /* Since the last boundary was looked at */
+  UndoCause cause;  /* Of the last boundary */
+  int amalgamated;  /* So many commands went into the last unit */
+  bool amalgamating; /* This buffer was among those they changed. */
+  UndoRecord *free_records;
+  UndoRecordPool *record_pools;
+};
+
+void undo_init(Buffer *buffer);
 void undo_cleanup(UndoState *state);
+void undo_clear(Buffer *buffer);
+void undo_disable(Buffer *buffer);
+void undo_enable(Buffer *buffer);
+bool undo_enabled(const Buffer *buffer);
 void undo_reset_hotpath_profile(void);
 uint64_t undo_record_pool_allocations(void);
 
-// Recording undo information (exactly as Emacs does)
-void undo_record_insert(Buffer *buf, size_t beg, size_t end);
-void undo_record_delete(Buffer *buf, const char *text, size_t len,
-                        ssize_t position);
-void undo_record_delete_owned(Buffer *buf, char *text, size_t len,
-                              ssize_t position);
-void undo_record_position(Buffer *buf, size_t position);
-void undo_record_modtime(Buffer *buf, time_t timestamp);
-void undo_record_property(Buffer *buf, Lisp prop, Lisp value, size_t beg,
-                          size_t end);
-void undo_record_apply(Buffer *buf, Lisp fun_name, Lisp args);
-void undo_record_apply_selective(Buffer *buf, ssize_t delta, size_t beg,
-                                 size_t end, Lisp fun_name, Lisp args);
-void undo_record_marker(Buffer *buf, Lisp marker, ssize_t distance);
+/* Make `buffer-undo-list' in the image that of BUFFER. */
+void undo_list_publish(const Buffer *buffer);
 
-// Undo boundaries
-void undo_boundary(Buffer *buf);
-void undo_boundary_if_needed(Buffer *buf);
+/// Changes, before they are made
 
-// Executing undo - the primitive-undo function
-Lisp primitive_undo(int count, Lisp list, Buffer *buf);
+void undo_record_insert(Buffer *buffer, size_t beg, size_t end);
+/* Takes over TEXT. */
+void undo_record_delete(Buffer *buffer, char *text, size_t length,
+                        size_t characters, size_t position);
+void undo_record_property(Buffer *buffer, size_t beg, size_t end,
+                          Lisp property);
 
-// High-level undo commands
-void undo_command(int arg);
-void undo_only_command(int arg);
+/// Commands
 
-// Undo list management
-void undo_truncate(Buffer *buf);
-void undo_amalgamate(Buffer *buf);
-Lisp undo_list_to_lisp(Buffer *buf);
-void undo_list_from_lisp(Buffer *buf, Lisp list);
+void undo_boundary(Buffer *buffer);
+/* DEPTH counts the command loops around that of the command. */
+void undo_before_command(const char *name, size_t depth);
+void undo_after_command(size_t depth);
+void undo_timer_tick(void);
+/* The command is one of those of which up to 20 are undone together. */
+void undo_amalgamate(void);
 
-// Undo state queries
-bool undo_list_empty(Buffer *buf);
-bool undo_in_region(Buffer *buf);
-Lisp buffer_undo_list_lisp(Buffer *buf);
+/* The value of `buffer-undo-list' */
+Lisp undo_list_value(const Buffer *buffer);
+void undo_list_set(Buffer *buffer, Lisp value);
 
-// Disable/enable undo
-void undo_disable(Buffer *buf);
-void undo_enable(Buffer *buf);
-bool undo_enabled(Buffer *buf);
+/* Call FUNCTION, whose changes are not recorded. */
+Lisp undo_silently(Lisp function, size_t count, const Lisp *arguments);
 
-// Helpers
-size_t get_undo_limit(void);
-size_t get_undo_strong_limit(void);
-size_t get_undo_outer_limit(void);
-bool get_undo_ask_before_discard(void);
-
-// Monad bindings initialization
 void init_undo_bindings(void);

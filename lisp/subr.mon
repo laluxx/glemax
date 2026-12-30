@@ -151,9 +151,6 @@ Return the documentation property associated with `var'."
   "Non-nil if searches should ignore case.
 A search string with capital letters is always matched exactly.")
 
-(define case-replace t
-  "Non-nil means `query-replace' should preserve case in replacements.")
-
 (define sentence-end-double-space t
   "Non-nil means a single space does not end a sentence.")
 
@@ -217,6 +214,9 @@ debugger if one of its condition symbols appears in the list.")
 
 ;;; Reading from the user
 
+(defun minibuffer--read (prompt initial history)
+  (read-from-minibuffer prompt initial history))
+
 (defun read-string (prompt &optional initial history default inherit)
   "Read a string from the minibuffer, prompting with string PROMPT.
 If non-nil, INITIAL is a string to insert before reading.  HISTORY names a
@@ -256,7 +256,7 @@ Return t if answer is \"y\" and nil if it is \"n\"."
     (while (eq answer 'none)
       (let ((key (if (and noninteractive (not (executing-kbd-macro-p)))
                      (read-from-minibuffer shown)
-                   (read-key shown))))
+                   (read-key--notation shown))))
         (cond ((member key '("y" "Y" "SPC")) (setq answer t))
               ((member key '("n" "N" "DEL" "<backspace>")) (setq answer nil))
               ((member key '("C-g" "ESC")) (message nil) (signal 'quit nil))
@@ -339,20 +339,16 @@ non-nil."
 (define bufferp buffer?)
 
 (defun completing-read (prompt collection &optional predicate require-match
-                               initial history default)
+                               initial history default inherit-input-method)
   "Read a string in the minibuffer, with completion.
 PROMPT is the prompt string.
-COLLECTION is a list of possible completions (strings or symbols).
+COLLECTION is a list, a hash table or a function; see `try-completion'.
+PREDICATE limits it.  If REQUIRE-MATCH is nil, anything may be entered.
 INITIAL is what the minibuffer starts with, HISTORY the variable that keeps
-the history, and DEFAULT what empty input stands for."
-  (let ((offered (if (consp default) (car default) default)))
-    (minibuffer--set-default offered)
-    (let ((text (unwind-protect
-                    (read-from-minibuffer-with-completion
-                     prompt (or initial "") collection nil
-                     (or history 'minibuffer-history))
-                  (minibuffer--set-default nil))))
-      (if (and offered (equal text "")) offered text))))
+the history, and DEFAULT what empty input stands for.
+What reads is the value of `completing-read-function'."
+  (funcall (symbol-value 'completing-read-function) prompt collection predicate
+           require-match initial history default inherit-input-method))
 
 (defun buffer-names--visible ()
   (filter (lambda (name) (not (string-prefix-p " " name)))
@@ -375,7 +371,7 @@ the history, and DEFAULT what empty input stands for."
 
 (defun read-command (prompt)
   "Read the name of a command and return as a symbol."
-  (intern (completing-read prompt (command-names))))
+  (intern (completing-read prompt (command-names) nil t)))
 
 (defun key-prefix-p (keys)
   "Return non-nil if KEYS is the beginning of longer key sequences."
@@ -388,11 +384,11 @@ the history, and DEFAULT what empty input stands for."
 (defun read-key-sequence (prompt)
   "Read a sequence of keystrokes and return it as a string.
 The sequence is as long as it has to be to name a binding."
-  (let* ((keys (read-key prompt)) (more t))
+  (let* ((keys (read-key--notation prompt)) (more t))
     (while more
       (setq more (key-prefix-p keys))
       (when more
-        (setq keys (concat keys " " (read-key (concat prompt keys "-"))))))
+        (setq keys (concat keys " " (read-key--notation (concat prompt keys "-"))))))
     keys))
 
 (defun interactive-read (code prompt)
@@ -402,7 +398,7 @@ The sequence is as long as it has to be to name a binding."
         ((equal code "d") (point))
         ((equal code "m") (or (mark) (user-error "The mark is not set now")))
         ((equal code "c")
-         (let ((key (read-key prompt)))
+         (let ((key (read-key--notation prompt)))
            (cond ((equal key "SPC") 32) ((equal key "RET") 13)
                  ((equal key "TAB") 9) ((equal key "ESC") 27)
                  ((= (length key) 1) (string-to-char key))
@@ -456,7 +452,7 @@ The sequence is as long as it has to be to name a binding."
 Return the directory, or nil if there is none."
   (let ((dir (file-name-directory (expand-file-name file))) (found nil))
     (while (and dir (not found))
-      (if (file-exists-p (concat dir name))
+      (if (if (stringp name) (file-exists-p (concat dir name)) (funcall name dir))
           (setq found dir)
         (setq dir (and (not (equal dir "/"))
                        (file-name-directory
@@ -486,21 +482,11 @@ If START is a string, write it instead."
   "Execute shell command COMMAND and return its output as a string."
   (cdr (shell-command--run command nil default-directory)))
 
-(defun shell-quote-argument (argument)
+(defun shell-quote-argument (argument &optional posix)
   "Quote ARGUMENT for passing as argument to a shell."
   (if (string-match "^[-0-9a-zA-Z_./=@:]+$" argument)
       argument
     (concat "'" (replace-regexp-in-string "'" "'\\\\''" argument) "'")))
-
-(defun executable-find (command)
-  "Search for COMMAND in the PATH and return the absolute file name."
-  (let ((found nil))
-    (dolist (dir (split-string (or (getenv "PATH") "") ":" t))
-      (let ((file (concat dir "/" command)))
-        (when (and (not found) (file-executable-p file)
-                   (not (file-directory-p file)))
-          (setq found file))))
-    found))
 
 (defun with-help-window--fill (name text &optional mode)
   "Show TEXT in the buffer NAME in some window, read-only, and return it."
@@ -514,7 +500,7 @@ If START is a string, write it instead."
     (set-buffer-modified-p nil)
     (%buffer-set-read-only t)
     (set-buffer old)
-    (display-buffer buffer)
+    (funcall 'display-buffer buffer)
     buffer))
 
 (defun point-marker ()

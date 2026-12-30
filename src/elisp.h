@@ -14,6 +14,9 @@ bool path_is_elisp(const char *path);
 char *elisp_expand(const char *source, char **error);
 /* The same.  *RAN, also to be freed or NULL, is what had to be evaluated for
  * that: macros and the files they are in. */
+/* While LATE, the functions of a file call each other by name, so that one
+ * that does not compile is of no concern to the others. */
+void elisp_call_late(bool late);
 char *elisp_expand_recording(const char *source, char **error, char **ran);
 /* Evaluate that again, for its effects. */
 void elisp_run_again(const char *ran);

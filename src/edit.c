@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "undo.h"
 #include "electric.h"
 #include "line_numbers.h"
 #include "hooks.h"
@@ -199,7 +200,6 @@ void insert_times(const char *text, int insert_count) {
     return;
 
   size_t insert_pos = current_buffer->pt;
-  undo_record_position(current_buffer, current_buffer->pt);
 
   const char *payload = text;
   char *owned_payload = NULL;
@@ -246,7 +246,7 @@ void quoted_insert() {
   int arg = get_prefix_arg();
   quoted_insert_arg = (arg == 0 || arg == 1) ? 1 : abs(arg);
   quoted_insert_pending = true;
-  message("C-q-");
+  echo_message("C-q-");
 }
 
 bool quoted_insert_interceptor(int key, int action, int mods) {
@@ -279,7 +279,6 @@ static void delete_overwritten(int count) {
     column++;
   }
   if (end > start) {
-    undo_record_position(current_buffer, start);
     buffer_edit_delete(current_buffer, start, end - start, USER_EDIT_FLAGS);
   }
 }
@@ -305,6 +304,8 @@ static void insert_typed(void) {
   if (!last_notation) /* Called from Lisp before any key was typed */
     return;
   int times = abs(get_prefix_arg());
+  if (times < 2)
+    undo_amalgamate();
   const char *text = strcmp(last_notation, "SPC") == 0   ? " "
                      : strcmp(last_notation, "TAB") == 0 ? "\t"
                                                          : last_notation;
@@ -364,7 +365,6 @@ static size_t delete_impl(size_t pos, size_t count) {
   if (!count)
     return pos;
 
-  undo_record_position(current_buffer, current_buffer->pt);
   if (!buffer_edit_delete(current_buffer, pos, count,
                           BUFFER_EDIT_RECORD_UNDO |
                               BUFFER_EDIT_CHECK_READ_ONLY |
@@ -384,6 +384,8 @@ static size_t delete_impl(size_t pos, size_t count) {
 
 void delete_backward_char() {
   int arg = get_prefix_arg();
+  if (abs(arg) < 2)
+    undo_amalgamate();
   if (arg == 0)
     return;
 
@@ -410,6 +412,8 @@ void delete_backward_char() {
 
 void delete_char() {
   int arg = get_prefix_arg();
+  if (abs(arg) < 2)
+    undo_amalgamate();
   if (arg == 0)
     return;
 
@@ -436,6 +440,8 @@ void newline() {
     message("Repetition argument has to be non-negative");
     return;
   }
+  if (arg < 2)
+    undo_amalgamate();
 
   for (int i = 0; i < arg; i++) {
     insert("\n");
@@ -1239,7 +1245,10 @@ void kill_line() {
       }
     }
 
-    bool kill_whole_line = lisp_get_bool("kill-whole-line", false);
+    /* A command has the same name, unless the user has set the option. */
+    Lisp option = lisp_lookup("kill-whole-line", NULL);
+    bool kill_whole_line = lisp_is_true(option) && !lisp_is_procedure(option);
+    lisp_drop(&option);
 
     // Special case: kill_whole_line and at beginning of line
     if (kill_whole_line && current_buffer->pt == line_beginning_position(1)) {
@@ -1650,7 +1659,6 @@ void capitalize_word() {
   int count = abs(arg);
 
   size_t original_point = current_buffer->pt;
-  buffer_edit_transaction_begin(current_buffer);
 
   for (int i = 0; i < count; i++) {
     size_t start_pos = current_buffer->pt;
@@ -1737,7 +1745,6 @@ void capitalize_word() {
         NULL, &inserted_chars);
     free(text);
     if (!changed) {
-      buffer_edit_transaction_end(current_buffer);
       return;
     }
     word_end = start_pos + inserted_chars;
@@ -1756,7 +1763,6 @@ void capitalize_word() {
   if (direction < 0) {
     set_point(original_point);
   }
-  buffer_edit_transaction_end(current_buffer);
 }
 
 // Shared implementation for upcase-word / downcase-word.  The two commands are
@@ -1771,7 +1777,6 @@ static void case_word(bool up) {
   int count = abs(arg);
 
   size_t original_point = current_buffer->pt;
-  buffer_edit_transaction_begin(current_buffer);
 
   for (int i = 0; i < count; i++) {
     size_t start_pos = current_buffer->pt;
@@ -1827,7 +1832,6 @@ static void case_word(bool up) {
         NULL, &inserted_chars);
     free(text);
     if (!changed) {
-      buffer_edit_transaction_end(current_buffer);
       return;
     }
     word_end = start_pos + inserted_chars;
@@ -1846,7 +1850,6 @@ static void case_word(bool up) {
   if (direction < 0) {
     set_point(original_point);
   }
-  buffer_edit_transaction_end(current_buffer);
 }
 
 void downcase_word() { case_word(false); }
@@ -2153,37 +2156,40 @@ void count_lines_page() {
 
 /// TRANSPOSE
 
+/* `transpose-subr-1': the ranges change places, in steps after which markers at
+ * the ends of either are still there. */
 static bool replace_swapped_ranges(size_t first_start, size_t first_end,
                                    size_t second_start, size_t second_end) {
   if (first_start >= first_end || second_start >= second_end ||
       first_end > second_start)
     return false;
-
-  BufferFragment first, middle, second, replacement;
+  size_t first_length = first_end - first_start;
+  size_t second_length = second_end - second_start;
+  BufferFragment first, second;
   buffer_fragment_init(&first);
-  buffer_fragment_init(&middle);
   buffer_fragment_init(&second);
-  buffer_fragment_init(&replacement);
-
-  bool ok = buffer_fragment_capture(current_buffer, first_start,
-                                    first_end - first_start, &first) &&
-            buffer_fragment_capture(current_buffer, first_end,
-                                    second_start - first_end, &middle) &&
+  bool ok = buffer_fragment_capture(current_buffer, first_start, first_length,
+                                    &first) &&
             buffer_fragment_capture(current_buffer, second_start,
-                                    second_end - second_start, &second) &&
-            buffer_fragment_append(&replacement, &second) &&
-            buffer_fragment_append(&replacement, &middle) &&
-            buffer_fragment_append(&replacement, &first);
+                                    second_length, &second);
   if (ok) {
-    undo_record_position(current_buffer, current_buffer->pt);
-    ok = buffer_edit_replace_fragment(current_buffer, first_start,
-                                      second_end - first_start, &replacement,
-                                      USER_EDIT_FLAGS);
+    set_point(first_end);
+    ok = buffer_edit_insert_fragment(current_buffer, first_end, &second,
+                                     USER_EDIT_FLAGS);
   }
-
-  buffer_fragment_free(&replacement);
+  if (ok) {
+    set_point(first_end + second_length);
+    buffer_edit_delete(current_buffer, first_start, first_length,
+                       USER_EDIT_FLAGS);
+    size_t boundary = second_start + second_length - first_length;
+    set_point(boundary);
+    ok = buffer_edit_insert_fragment(current_buffer, boundary, &first,
+                                     USER_EDIT_FLAGS);
+    set_point(boundary + first_length);
+    buffer_edit_delete(current_buffer, boundary + first_length, second_length,
+                       USER_EDIT_FLAGS);
+  }
   buffer_fragment_free(&second);
-  buffer_fragment_free(&middle);
   buffer_fragment_free(&first);
   return ok;
 }
@@ -2234,36 +2240,18 @@ void transpose_chars() {
     return;
   }
 
-  BufferFragment moved;
-  buffer_fragment_init(&moved);
-  if (!buffer_fragment_capture(current_buffer, pos - 1, 1, &moved))
-    return;
-
-  buffer_edit_transaction_begin(current_buffer);
-  undo_record_position(current_buffer, pos);
-  if (!buffer_edit_delete(current_buffer, pos - 1, 1, USER_EDIT_FLAGS)) {
-    buffer_edit_transaction_end(current_buffer);
-    buffer_fragment_free(&moved);
-    return;
-  }
-  set_point(pos - 1);
-
-  size_t target = current_buffer->pt;
-  size_t remaining = buffer_end(current_buffer);
+  size_t count = (size_t)abs(arg);
   if (arg > 0) {
-    for (int i = 0; i < arg && target < remaining; i++)
-      target++;
+    if (count > text_len - pos)
+      count = text_len - pos;
+    if (replace_swapped_ranges(pos - 1, pos, pos, pos + count))
+      set_point(pos + count);
   } else {
-    for (int i = 0; i < -arg && target > 0; i++)
-      target--;
+    if (count > pos - 1)
+      count = pos - 1;
+    if (replace_swapped_ranges(pos - 1 - count, pos - 1, pos - 1, pos))
+      set_point(pos - count);
   }
-  set_point(target);
-
-  if (buffer_edit_insert_fragment(current_buffer, target, &moved,
-                                  USER_EDIT_FLAGS))
-    set_point(target + moved.chars);
-  buffer_edit_transaction_end(current_buffer);
-  buffer_fragment_free(&moved);
 }
 
 void transpose_words() {
@@ -2398,9 +2386,7 @@ void transpose_words() {
   if (!captured)
     goto transpose_words_negative_done;
 
-  buffer_edit_transaction_begin(current_buffer);
   transaction_started = true;
-  undo_record_position(current_buffer, current_buffer->pt);
   if (!buffer_edit_delete(current_buffer, delete_start, word_end - delete_start,
                           USER_EDIT_FLAGS))
     goto transpose_words_negative_done;
@@ -2425,7 +2411,6 @@ void transpose_words() {
 
 transpose_words_negative_done:
   if (transaction_started)
-    buffer_edit_transaction_end(current_buffer);
   buffer_fragment_free(&payload);
   buffer_fragment_free(&separator);
   buffer_fragment_free(&word);

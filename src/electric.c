@@ -332,7 +332,6 @@ static void wrap_region(Class class, const char *text, const char *pair,
   size_t point = current_buffer->pt;
   size_t mark = (size_t)current_buffer->region.mark;
   size_t typed = (size_t)times;
-  buffer_edit_transaction_begin(current_buffer);
   if (class == STRING || (class == CLOSE ? point >= mark : mark >= point)) {
     if (mark >= point) {
       insert_at(mark, pair, times);
@@ -352,7 +351,6 @@ static void wrap_region(Class class, const char *text, const char *pair,
     insert_at(point, pair, times);
     set_point(mark + 2 * typed);
   }
-  buffer_edit_transaction_end(current_buffer);
   deactivate_mark();
 }
 

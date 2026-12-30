@@ -19,10 +19,13 @@
 
 (define occur-mode-map (make-sparse-keymap))
 (define next-error-last-buffer nil "The most recent buffer with locations.")
+(define next-error-function nil "Function to use to find the next error in the current buffer.")
+(make-variable-buffer-local 'next-error-function)
 
 (define-derived-mode occur-mode fundamental-mode "Occur"
   "Major mode for output from \\[occur]."
   (use-local-map occur-mode-map)
+  (set (make-local-variable 'next-error-function) 'next-error--by-locations)
   (setq truncate-lines t))
 
 (define occur--arguments nil "The last arguments of `occur', for `g'.")
@@ -169,23 +172,12 @@ It serves as a menu to find any of the occurrences in this buffer.
 (define-key occur-mode-map "M-n" occur-next)
 (define-key occur-mode-map "M-p" occur-prev)
 (define-key occur-mode-map "g" occur-revert)
-(define-key occur-mode-map "q" quit-window)
+(define-key occur-mode-map "q" 'quit-window)
 
-(defun next-error--locations-p (buffer)
-  (with-current-buffer buffer
-    (memq major-mode '(occur-mode grep-mode xref--xref-buffer-mode))))
-
-;;; Next error
+;;; Going to places
 ;;
 ;; A buffer with locations is one whose lines have an `occur-target', a marker,
 ;; or a `location', (FILE LINE COLUMN).
-
-(defun next-error--source ()
-  "Return the buffer whose locations `next-error' visits."
-  (cond ((next-error--locations-p (current-buffer)) (current-buffer))
-        ((and next-error-last-buffer (buffer-live-p next-error-last-buffer))
-         next-error-last-buffer)
-        (t (user-error "No buffers contain error message locations"))))
 
 (defun next-error--at-point ()
   (or (get-text-property (line-beginning-position) 'occur-target)
@@ -204,46 +196,28 @@ It serves as a menu to find any of the occurrences in this buffer.
       (switch-to-buffer-other-window (marker-buffer target))
       (goto-char (marker-position target)))))
 
-(defun next-error (&optional arg reset)
-  "Visit next `next-error' message and corresponding source code.
-A prefix ARG specifies how many error messages to move;
-negative means move back to previous error messages.
-Just \\[universal-argument] as a prefix means start at the first error."
-  (interactive "P")
-  (let* ((source (next-error--source)) (start (or reset (consp arg)))
-         (count (if (or (null arg) (consp arg)) 1 (prefix-numeric-value arg)))
-         (step (if (< count 0) -1 1)) (left (abs count)) (target nil))
-    (setq next-error-last-buffer source)
-    (with-current-buffer source
-      (when start (goto-char (point-min)))
-      (let ((window (get-buffer-window source)) (here (point)))
-        (when (and window (not start))
-          (goto-char (window-point window)))
-        (while (> left 0)
-          (let ((moving t))
-            (while moving
-              (let ((at (line-beginning-position)))
-                (forward-line step)
-                (cond ((or (= at (line-beginning-position)) (eobp))
-                       (goto-char here)
-                       (user-error (if (> step 0) "Moved past last error"
-                                     "Moved back before first error")))
-                      ((next-error--at-point) (setq moving nil))))))
-          (setq left (- left 1)))
-        (setq target (next-error--at-point))
-        (goto-char (line-beginning-position))
-        (when window (set-window-point window (point)))))
-    (next-error--visit target)))
-
-(defun previous-error (&optional n)
-  "Visit previous `next-error' message and corresponding source code."
-  (interactive "p")
-  (next-error (- 0 (or n 1))))
-
-(defun first-error (&optional n)
-  "Restart at the first error, and visit corresponding source code."
-  (interactive "p")
-  (next-error (or n 1) t))
+(defun next-error--by-locations (count &optional reset)
+  "Move COUNT places on in this buffer, and visit what is there.
+A `next-error-function'."
+  (let* ((source (current-buffer)) (window (get-buffer-window source))
+         (step (if (< count 0) -1 1)) (left (abs count)) (here (point)))
+    (when reset (goto-char (point-min)))
+    (when (and window (not reset)) (goto-char (window-point window)))
+    (while (> left 0)
+      (let ((moving t))
+        (while moving
+          (let ((at (line-beginning-position)))
+            (forward-line step)
+            (cond ((or (= at (line-beginning-position)) (eobp))
+                   (goto-char here)
+                   (user-error (if (> step 0) "Moved past last error"
+                                 "Moved back before first error")))
+                  ((next-error--at-point) (setq moving nil))))))
+      (setq left (- left 1)))
+    (let ((target (next-error--at-point)))
+      (goto-char (line-beginning-position))
+      (when window (set-window-point window (point)))
+      (next-error--visit target))))
 
 ;;; Hi-lock
 

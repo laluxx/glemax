@@ -821,7 +821,6 @@ static bool replace_all(Replacing *r) {
   /* From the end, so that the positions before stay right. */
   bool changed = true;
   size_t shift = 0, last_end = r->at, removed = 0;
-  buffer_edit_transaction_begin(current_buffer);
   for (size_t i = count; i-- > 0;) {
     size_t inserted = 0;
     if (changed && (changes[i].end > changes[i].start || changes[i].new.length))
@@ -833,7 +832,6 @@ static bool replace_all(Replacing *r) {
     removed += changes[i].end - changes[i].start;
     free(changes[i].new.text);
   }
-  buffer_edit_transaction_end(current_buffer);
   free(changes);
   if (count && changed) {
     r->replaced += (int)count;
@@ -896,99 +894,6 @@ const char *read_key(void) {
   recursive_edit();
   reading_key = false;
   return key_read;
-}
-
-static bool one_of(const char *key, const char *const *keys) {
-  for (; *keys; keys++)
-    if (strcmp(key, *keys) == 0)
-      return true;
-  return false;
-}
-
-static void show_match(size_t start, size_t end, bool shown) {
-  Lisp face = lisp_from_locale_symbol("isearch");
-  if (shown)
-    textprop_add_face(current_buffer, start, end, face);
-  else
-    textprop_remove_face(current_buffer, start, end, face);
-  lisp_drop(&face);
-}
-
-static Lisp query(const char *who, Lisp from, Lisp to, Lisp delimited,
-                  Lisp start_value, Lisp end_value, bool regexp) {
-  static const char *const act[] = {"y", "SPC", "Y", NULL};
-  static const char *const skip[] = {"n", "<delete>", "<backspace>", "N", "DEL",
-                                     NULL};
-  static const char *const quit[] = {"q", "RET", "<return>", "C-g", "ESC",
-                                     "<escape>", NULL};
-  Replacing r =
-      replacing(who, from, to, delimited, start_value, end_value, regexp);
-  Buffer *buffer = current_buffer;
-  bool cancelled = false;
-  size_t start, end;
-  Text new = {0};
-  deactivate_mark();
-  while (next_replacement(&r, &start, &end, &new)) {
-    set_point(end);
-    show_match(start, end, true);
-    message("Query replacing %s%s with %s: (y, n, !, ., or q)",
-            regexp ? "regexp " : "", lisp_c_string(from), lisp_c_string(to));
-    const char *key = read_key();
-    if (current_buffer != buffer) {
-      free(new.text);
-      return LISP_NIL;
-    }
-    show_match(start, end, false);
-    bool last_one = strcmp(key, ".") == 0;
-    size_t length = end - start;
-    if (one_of(key, act) || last_one) {
-      if (!replace_in_buffer(start, end, &new, &length)) {
-        free(new.text);
-        return LISP_NIL;
-      }
-      r.replaced++;
-      set_point(start + length);
-      pass_replacement(&r, start, end, length);
-    } else if (one_of(key, skip))
-      pass_replacement(&r, start, end, length);
-    else if (strcmp(key, "!") == 0) {
-      free(new.text);
-      new.text = NULL;
-      r.at = start;
-      if (!replace_all(&r))
-        return LISP_NIL;
-      break;
-    } else {
-      cancelled = strcmp(key, "C-g") == 0;
-      if (!one_of(key, quit))
-        message("Unknown answer: %s", key);
-      free(new.text);
-      new.text = NULL;
-      if (!one_of(key, quit))
-        continue;
-      break;
-    }
-    free(new.text);
-    new.text = NULL;
-    if (last_one)
-      break;
-  }
-  free(new.text);
-  if (cancelled)
-    message("Quit");
-  else
-    report_replaced(&r);
-  return LISP_NIL;
-}
-
-static Lisp query_replace(Lisp from, Lisp to, Lisp delimited, Lisp start,
-                          Lisp end) {
-  return query("query-replace", from, to, delimited, start, end, false);
-}
-
-static Lisp query_replace_regexp(Lisp from, Lisp to, Lisp delimited, Lisp start,
-                                 Lisp end) {
-  return query("query-replace-regexp", from, to, delimited, start, end, true);
 }
 
 /// Lines that match
@@ -1111,16 +1016,6 @@ void init_search_bindings(void) {
        "Replace things after point matching REGEXP with TO-STRING.\nIn "
        "TO-STRING, `\\&' stands for whatever matched, and `\\N' for its group "
        "N."},
-      {"query-replace", 2, 3, (Lisp(*)())query_replace,
-       "sQuery replace: \nsWith: ",
-       "Replace some occurrences of FROM-STRING with TO-STRING, asking about "
-       "each.\n\nType y or SPC to replace it, n or DEL to skip it, ! to "
-       "replace all the rest,\n. to replace this one and stop, and q or RET to "
-       "stop."},
-      {"query-replace-regexp", 2, 3, (Lisp(*)())query_replace_regexp,
-       "sQuery replace regexp: \nsWith: ",
-       "Replace some things after point matching REGEXP with TO-STRING, asking "
-       "about each."},
       {"how-many", 1, 2, (Lisp(*)())how_many, "sHow many matches for regexp: ",
        "Print and return the number of matches for REGEXP following point."},
       {"count-matches", 1, 2, (Lisp(*)())how_many,

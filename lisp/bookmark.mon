@@ -217,4 +217,4 @@ The list is displayed in a buffer named `*Bookmark List*'."
 (define-key bookmark-bmenu-mode-map "r" bookmark-bmenu-rename)
 (define-key bookmark-bmenu-mode-map "n" next-line)
 (define-key bookmark-bmenu-mode-map "p" previous-line)
-(define-key bookmark-bmenu-mode-map "q" quit-window)
+(define-key bookmark-bmenu-mode-map "q" 'quit-window)

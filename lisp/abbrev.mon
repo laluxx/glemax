@@ -168,23 +168,6 @@ replaced by its expansion."
                 (unless (member word words) (setq words (cons word words)))))))))
     (reverse words)))
 
-(defun completion--in-region (start end candidates)
-  "Complete the text from START to END to one of CANDIDATES."
-  (let* ((text (buffer-substring start end))
-         (matches (all-completions text candidates)))
-    (cond
-     ((null matches) (message "No match"))
-     ((and (null (cdr matches)) (equal (car matches) text))
-      (message "Sole completion"))
-     (t (let* ((common (try-completion text candidates))
-               (choice (if (and (stringp common)
-                                (> (length common) (length text)))
-                           common
-                         (completing-read "Complete: " matches nil nil text))))
-          (delete-region start end)
-          (goto-char start)
-          (insert choice))))))
-
 (defun completion--symbol-start ()
   (save-excursion
     (while (and (not (bobp))
@@ -197,24 +180,6 @@ replaced by its expansion."
   (interactive "P")
   (let ((start (completion--symbol-start)) (end (point)))
     (if (= start end) (user-error "No possible abbreviation preceding point")
-      (completion--in-region start end
-                             (dabbrev--words (buffer-substring start end))))))
+      (completion-in-region start end
+                            (dabbrev--words (buffer-substring start end))))))
 
-(defun completion-at-point ()
-  "Perform completion on the text around point.
-In Lisp the candidates are the functions and the variables, in other
-modes the words of the buffers."
-  (interactive)
-  (let ((start (completion--symbol-start)) (end (point)))
-    (cond
-     ((= start end) (message "Nothing to complete"))
-     ((memq major-mode '(monad-mode emacs-lisp-mode lisp-interaction-mode))
-      (completion--in-region
-       start end
-       (append (mapcar (lambda (c) (format "%s" c))
-                       (%find-function-completion-candidates))
-               (mapcar (lambda (c) (format "%s" c))
-                       (%find-variable-completion-candidates)))))
-     (t (completion--in-region
-         start end (dabbrev--words (buffer-substring start end)))))))
-(define complete-symbol completion-at-point)

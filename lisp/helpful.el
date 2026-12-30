@@ -307,7 +307,7 @@ If narrowing is in effect, widen if POS isn't in the narrowed area."
 
 (defun helpful--visit (path pos sym)
   "Visit PATH in this window, at POS if that is not nil, and point out SYM."
-  (find-file path)
+  (switch-to-buffer (find-function--buffer path))
   (when pos
     (helpful--show-place pos sym)))
 
@@ -963,7 +963,8 @@ unescaping too."
 (defun helpful--source-mode (path)
   "Return the major mode for the code of PATH."
   (cond ((s-ends-with-p ".c" path) 'c-mode)
-        ((s-ends-with-p ".mon" path) 'monad-mode)
+        ((or (s-ends-with-p ".mon" path) (not (string-prefix-p "/" path)))
+         'monad-mode)
         (t 'emacs-lisp-mode)))
 
 (defun helpful--code-start (definition)
@@ -1930,7 +1931,7 @@ In the source code this is the same character in its file."
                            start 'helpful-pos-is-start)
                           (point-min))))
         (let ((offset (- (point) start)) (sym helpful--sym))
-          (find-file path)
+          (switch-to-buffer (find-function--buffer path))
           (helpful--goto-char-widen (+ pos offset))
           (recenter)
           (helpful--flash-region (line-beginning-position)

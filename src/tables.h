@@ -5,6 +5,7 @@
 
 typedef struct Vector {
   size_t count;
+  bool record; /* Its first item names its type */
   Lisp items[];
 } Vector;
 
@@ -17,3 +18,9 @@ bool vector_equal(Lisp a, Lisp b);
 char *table_describe(Lisp value, bool display);
 
 void init_table_bindings(void);
+
+/* The keys that PREDICATE accepts with their values, or all; a new list. */
+Lisp lisp_hash_table_keys(Lisp table, Lisp predicate);
+
+/* Whether a key of TABLE is NAME, or a symbol with that name. */
+bool lisp_hash_table_has(Lisp table, const char *name, bool ignore_case);

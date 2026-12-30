@@ -61,6 +61,14 @@ typedef Node *(*Macro)(Node *form);
 /* The macro NAME, or NULL.  FORM, the call or NULL, must have its arguments. */
 Macro elisp_macro(const char *name, const Node *form);
 
+/* Generic functions of this file, and those that exist already */
+void elisp_note_generic(const char *name);
+bool elisp_has_generic(const char *name);
+
+/* The slots of a structure, for those that include it */
+void elisp_note_structure(const char *name, const Node *slots);
+Node *elisp_structure_slots(const char *name);
+
 Node *elisp_place_set(Node *place, Node *value); /* (setf PLACE VALUE) */
 
 /* The function NAME takes MINIMUM to MAXIMUM arguments, -1 for any number, of

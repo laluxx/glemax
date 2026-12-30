@@ -153,6 +153,8 @@
          (let ((positive (car (rx--translate form))))
            (cons (concat (upcase (substring positive 0 2)) (substring positive 2))
                  'atom)))
+        ((or (characterp form) (and (stringp form) (= (length form) 1)))
+         (rx--set (list form) t))
         (t (error "Illegal argument to rx `not': %S" form))))
 
 (defun rx--repeat (forms operator &optional lazy)
@@ -235,7 +237,7 @@ it does not need one."
 
 (defun rx--constant-p (form)
   "Is FORM the same whenever it is translated?"
-  (cond ((not (consp form)) t)
+  (cond ((or (not (consp form)) (not (symbolp (car form)))) t)
         ((memq (car form) '(literal regexp regex eval))
          (stringp (car (cdr form))))
         (t (all #'rx--constant-p (cdr form)))))

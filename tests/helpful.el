@@ -39,7 +39,7 @@
 (helpful-test-has (buffer-string) "is a function alias for buffer?")
 
 (helpful-callable 'car)
-(helpful-test-has (buffer-string) "car is a function built into Monad."
+(helpful-test-has (buffer-string) "car is a function defined in runtime.c."
                   "Get first element of list")
 
 ;; What was made without a file

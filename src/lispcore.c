@@ -2,6 +2,7 @@
  * value helpers, global environment, definition index, property registry,
  * the error protocol, printing, and the reader. */
 
+#include "util.h"
 #include "string_props.h"
 #include "marker.h"
 #include "buffer.h"
@@ -33,6 +34,14 @@ static bool batch_mode;
 static bool monad_core_disabled;
 static GlemaxMonadImage *editor_monad_image;
 static const char *current_loading_source;
+
+/* The files that are being loaded, innermost first.  One that needs itself
+ * through another, as `project' and `xref' do, is not started again. */
+typedef struct LoadingFile {
+  const char *path;
+  const struct LoadingFile *outer;
+} LoadingFile;
+static const LoadingFile *loading_files;
 static void die(const char *what, monad_error_t *error);
 
 typedef struct {
@@ -219,11 +228,21 @@ Lisp lisp_string_n(const char *bytes, size_t n) {
     bytes = "";
     n = 0;
   }
+  char *hidden = NULL;
+  if (n && memchr(bytes, 0, n)) {
+    hidden = malloc(n + 1);
+    if (!hidden)
+      abort();
+    memcpy(hidden, bytes, n);
+    n = hide_zeros(&hidden, n);
+    bytes = hidden;
+  }
   Lisp value = NULL;
   monad_error_t error = {0};
   if (monad_value_make_string(lisp_space(), bytes, n, &value, &error) !=
       MONAD_OK)
     die("could not create string", &error);
+  free(hidden);
   return value;
 }
 
@@ -1044,6 +1063,8 @@ void lisp_forget_definition(const char *name) {
 }
 
 char *lisp_proc_name(Lisp proc) {
+  if (proc && lisp_is_symbol(proc) && !lisp_nil_p(proc))
+    return strdup(lisp_symbol_name(proc));
   if (lisp_is_procedure(proc)) {
     const char *name = NULL;
     size_t minimum = 0, maximum = 0;
@@ -1279,6 +1300,16 @@ Lisp lisp_call_named(const char *name, size_t argc, const Lisp *argv) {
   Lisp result = lisp_call(proc, argc, argv);
   lisp_drop(&proc);
   return result;
+}
+
+void lisp_call_if_defined(const char *name, size_t argc, const Lisp *argv) {
+  Lisp function = lisp_lookup(name, NULL);
+  bool defined = lisp_is_procedure(function);
+  lisp_drop(&function);
+  if (!defined)
+    return;
+  Lisp ignored = lisp_call_named(name, argc, argv);
+  lisp_drop(&ignored);
 }
 
 /* ── Printing ──────────────────────────────────────────────────────────── */
@@ -1930,6 +1961,21 @@ static Lisp read_string_literal(Reader *r) {
       case 'r':
         lisp_sb_append_n(&sb, "\r", 1);
         break;
+      case 'f':
+        lisp_sb_append_n(&sb, "\f", 1);
+        break;
+      case 'v':
+        lisp_sb_append_n(&sb, "\v", 1);
+        break;
+      case 'a':
+        lisp_sb_append_n(&sb, "\a", 1);
+        break;
+      case 'b':
+        lisp_sb_append_n(&sb, "\b", 1);
+        break;
+      case 'e':
+        lisp_sb_append_n(&sb, "\033", 1);
+        break;
       case EOF:
         lisp_sb_free(&sb);
         lisp_errorf("read", "unterminated string literal");
@@ -2391,6 +2437,11 @@ static bool load_monad_file(const char *path, bool reload) {
       free(canonical);
       return true;
     }
+  for (const LoadingFile *file = loading_files; file; file = file->outer)
+    if (strcmp(file->path, key) == 0) {
+      free(canonical);
+      return true;
+    }
   struct timespec started = {0};
   bool profile = getenv("GLEMAX_MODULE_TIMINGS") != NULL;
   if (profile) {
@@ -2399,7 +2450,9 @@ static bool load_monad_file(const char *path, bool reload) {
   }
   const char *previous_loading_source = current_loading_source;
   current_loading_source = key;
+  loading_files = &(LoadingFile){key, loading_files};
   bool loaded = glemax_monad_image_load_file(editor_monad_image, path);
+  loading_files = loading_files->outer;
   current_loading_source = previous_loading_source;
   if (profile) {
     struct timespec ended;

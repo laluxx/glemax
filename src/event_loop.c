@@ -1,5 +1,7 @@
 #include "event_loop.h"
 #include "file_watch.h"
+#include "subprocess.h"
+#include "undo.h"
 #include "frame.h"
 #include "glemax.h"
 #include "keystrokes.h"
@@ -96,7 +98,9 @@ bool event_loop_step(void) {
   events_seen = obs_event_count();
   if (events)
     something_changed();
-  if (file_watch_dispatch()) {
+  undo_timer_tick();
+  bool files_changed = file_watch_dispatch();
+  if (subprocess_dispatch() || files_changed) {
     events = true;
     something_changed();
   }

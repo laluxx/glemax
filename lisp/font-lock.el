@@ -106,6 +106,12 @@
           (remove-text-properties at next '(face nil font-lock--done nil mouse-face nil)))
         (setq at next)))))
 
+(defun font-lock-eval-keywords (keywords)
+  "Evaluate KEYWORDS if a function (funcall) or variable (eval) name."
+  (while (and keywords (symbolp keywords))
+    (setq keywords (if (fboundp keywords) (funcall keywords) (symbol-value keywords))))
+  keywords)
+
 (defun font-lock-set-defaults ()
   "Take the keywords from `font-lock-defaults'."
   (unless font-lock--defaults-done
@@ -114,7 +120,7 @@
       (let* ((first (car font-lock-defaults))
              (words (if (and (consp first) (symbolp (car first))) (car first) first)))
         (setq font-lock-keywords
-              (append (font-lock--value words) font-lock-keywords nil))
+              (append (font-lock-eval-keywords words) font-lock-keywords nil))
         (setq font-lock-keywords-case-fold-search (nth 2 font-lock-defaults))))))
 
 (defun font-lock-fontify-region (start end &optional _loudly)

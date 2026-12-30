@@ -1,3 +1,4 @@
+#include "popup.h"
 #include "fontify.h"
 #include "line_numbers.h"
 #include "wm.h"
@@ -201,6 +202,15 @@ void window_destroy(Window *win) {
   free(win);
 }
 
+/* Take WINDOW out of its tree, which then can be destroyed without it. */
+static void detach_window(Window *window) {
+  if (window->parent && window->parent->left == window)
+    window->parent->left = NULL;
+  else if (window->parent)
+    window->parent->right = NULL;
+  window->parent = NULL;
+}
+
 bool is_leaf_window(Window *win) {
   return win && win->split_type == SPLIT_NONE;
 }
@@ -368,6 +378,8 @@ static void save_window_recursive(Window *win, WindowSnapshot *snapshots,
 
   snapshots[my_index].split_type = win->split_type;
   snapshots[my_index].split_ratio = win->split_ratio;
+  snapshots[my_index].generation = win->foreign_generation;
+  snapshots[my_index].fixed_size = win->fixed_size;
   snapshots[my_index].buffer = win->buffer;
   snapshots[my_index].point = win->point;
   snapshots[my_index].is_selected = win->is_selected;
@@ -419,14 +431,27 @@ WindowConfiguration save_window_configuration() {
   return config;
 }
 
-Window *restore_window_recursive(WindowSnapshot *snapshots, int index,
-                                 Window *parent) {
+/* A window that is still there is used again, as Lisp may refer to it. */
+static Window *restore_window_recursive(WindowSnapshot *snapshots, int index,
+                                        Window *parent, Window *const *live,
+                                        int live_count) {
   if (index < 0)
     return NULL;
 
   WindowSnapshot *snap = &snapshots[index];
-  Window *win = window_create(parent, snap->buffer);
+  Window *win = NULL;
+  for (int i = 0; snap->left_index < 0 && i < live_count; i++)
+    if (live[i]->foreign_generation == snap->generation)
+      win = live[i];
+  if (win) {
+    detach_window(win);
+    win->parent = parent;
+    win->buffer = snap->buffer;
+  } else {
+    win = window_create(parent, snap->buffer);
+  }
 
+  win->fixed_size = snap->fixed_size;
   win->split_type = snap->split_type;
   win->split_ratio = snap->split_ratio;
   win->point = snap->point;
@@ -436,10 +461,12 @@ Window *restore_window_recursive(WindowSnapshot *snapshots, int index,
   win->wheel_scroll_remainder = snap->wheel_scroll_remainder;
 
   if (snap->left_index >= 0) {
-    win->left = restore_window_recursive(snapshots, snap->left_index, win);
+    win->left = restore_window_recursive(snapshots, snap->left_index, win, live,
+                                         live_count);
   }
   if (snap->right_index >= 0) {
-    win->right = restore_window_recursive(snapshots, snap->right_index, win);
+    win->right = restore_window_recursive(snapshots, snap->right_index, win, live,
+                                          live_count);
   }
 
   return win;
@@ -449,14 +476,15 @@ void restore_window_configuration(WindowConfiguration *config) {
   if (!config->windows)
     return;
 
-  // Destroy current window tree
-  if (selected_frame->wm.root) {
-    window_destroy(selected_frame->wm.root);
-  }
-
-  // Restore from snapshot
-  selected_frame->wm.root =
-      restore_window_recursive(config->windows, config->root_index, NULL);
+  Window *old = selected_frame->wm.root, *live[MAX_LEAF_WINDOWS];
+  int live_count = old ? collect_leaf_windows(old, live, MAX_LEAF_WINDOWS) : 0;
+  Window *root = restore_window_recursive(config->windows, config->root_index,
+                                          NULL, live, live_count);
+  /* What is left of the old tree goes, unless all of it was one window. */
+  if (old != root)
+    window_destroy(old);
+  selected_frame->wm.root = root;
+  selected_frame->wm.previous_window = NULL;
 
   /* The snapshot preserves topology and per-window state, but its root
    * rectangle belongs to the moment the minibuffer was entered.  A native
@@ -604,107 +632,14 @@ void debug_print_windows() {
          selected_frame->wm.selected->y);
 }
 
-// TODO Handle ARG
-void split_window_below() {
-  if (!is_leaf_window(selected_frame->wm.selected))
-    return;
-  if (is_minibuffer_window(selected_frame->wm.selected)) {
-    message("Attempt to split minibuffer window");
-    return;
-  }
-
-  if (selected_frame->wm.selected->height < MIN_WINDOW_SIZE * 2)
-    return;
-
-  Window *top = window_create(selected_frame->wm.selected, current_buffer);
-  Window *bottom = window_create(selected_frame->wm.selected, current_buffer);
-
-  if (!top || !bottom) {
-    if (top)
-      window_destroy(top);
-    if (bottom)
-      window_destroy(bottom);
-    return;
-  }
-
-  top->point = selected_frame->wm.selected->point;
-  bottom->point = selected_frame->wm.selected->point;
-  top->scrollx = selected_frame->wm.selected->scrollx;
-  top->scrolly = selected_frame->wm.selected->scrolly;
-  bottom->scrollx = selected_frame->wm.selected->scrollx;
-  bottom->scrolly = selected_frame->wm.selected->scrolly;
-
-  selected_frame->wm.selected->is_selected = false;
-  selected_frame->wm.selected->split_type = SPLIT_HORIZONTAL;
-  selected_frame->wm.selected->left = top;
-  selected_frame->wm.selected->right = bottom;
-
-  top->is_selected = true;
-  selected_frame->wm.selected = top;
-  current_buffer = top->buffer;
-  current_buffer->pt = top->point;
-
-  selected_frame->wm.window_count++;
-  wm_recalculate_layout();
-
-  // NOTE The top window is already scrolled
-  // Because it’s the active window
-  update_window_scroll(bottom);
-
-  if (debug_them_windows)
-    debug_print_windows();
-}
-
-// NOTE Emacs seem to check if any new wraped lines occur
-// and adds a scroll offset to compesate so the current window doesn’t move down
-// when splitting
-// TODO Handle ARG
-void split_window_right() {
-  if (!is_leaf_window(selected_frame->wm.selected))
-    return;
-  if (is_minibuffer_window(selected_frame->wm.selected)) {
-    message("Attempt to split minibuffer window");
-    return;
-  }
-
-  if (selected_frame->wm.selected->width < MIN_WINDOW_SIZE * 2)
-    return;
-
-  Window *left = window_create(selected_frame->wm.selected, current_buffer);
-  Window *right = window_create(selected_frame->wm.selected, current_buffer);
-
-  if (!left || !right) {
-    if (left)
-      window_destroy(left);
-    if (right)
-      window_destroy(right);
-    return;
-  }
-
-  left->point = selected_frame->wm.selected->point;
-  right->point = selected_frame->wm.selected->point;
-  left->scrollx = selected_frame->wm.selected->scrollx;
-  left->scrolly = selected_frame->wm.selected->scrolly;
-  right->scrollx = selected_frame->wm.selected->scrollx;
-  right->scrolly = selected_frame->wm.selected->scrolly;
-
-  selected_frame->wm.selected->split_type = SPLIT_VERTICAL;
-  selected_frame->wm.selected->left = left;
-  selected_frame->wm.selected->right = right;
-
-  left->is_selected = true;
-  selected_frame->wm.selected = left;
-
-  selected_frame->wm.window_count++;
-  wm_recalculate_layout();
-  if (debug_them_windows)
-    debug_print_windows();
-}
-
-Window *split_frame(WindowSide side, Buffer *buffer) {
+/* Put a new window that shows BUFFER on SIDE of WINDOW, which can have others
+ * inside.  It gets SIZE pixels, or half of the space if that is 0.  WINDOW is
+ * still itself, with less space. */
+Window *split_window(Window *window, WindowSide side, float size,
+                     Buffer *buffer) {
   WindowManager *wm = &selected_frame->wm;
-  Window *root = wm->root;
-  Window *parent = window_create(NULL, root->buffer);
+  Window *outer = window->parent;
+  Window *parent = window_create(outer, window->buffer);
   Window *made = window_create(parent, buffer);
   if (!parent || !made) {
     window_destroy(parent);
@@ -712,20 +647,82 @@ Window *split_frame(WindowSide side, Buffer *buffer) {
     return NULL;
   }
   bool first = side == WINDOW_ABOVE || side == WINDOW_LEFT;
-  parent->split_type = side == WINDOW_BELOW || side == WINDOW_ABOVE
-                           ? SPLIT_HORIZONTAL
-                           : SPLIT_VERTICAL;
-  parent->left = first ? made : root;
-  parent->right = first ? root : made;
-  parent->x = root->x;
-  parent->y = root->y;
-  parent->width = root->width;
-  set_window_height(parent, window_full_height(root));
-  root->parent = parent;
-  wm->root = parent;
+  bool stacked = side == WINDOW_BELOW || side == WINDOW_ABOVE;
+  parent->split_type = stacked ? SPLIT_HORIZONTAL : SPLIT_VERTICAL;
+  parent->left = first ? made : window;
+  parent->right = first ? window : made;
+  parent->x = window->x;
+  parent->y = window->y;
+  parent->width = window->width;
+  parent->fixed_size = window->fixed_size;
+  window->fixed_size = 0;
+  set_window_height(parent, window_full_height(window));
+  if (size > 0) {
+    /* The ratio is the part of the one at the left or at the bottom. */
+    float ratio = part_ratio(size, stacked ? parent->height : parent->width);
+    bool counted = side == WINDOW_BELOW || side == WINDOW_LEFT;
+    parent->split_ratio = counted ? ratio : 1.0f - ratio;
+  }
+  window->parent = parent;
+  if (!outer)
+    wm->root = parent;
+  else if (outer->left == window)
+    outer->left = parent;
+  else
+    outer->right = parent;
   wm->window_count++;
   wm_recalculate_layout();
   return made;
+}
+
+/* As the command of Emacs: ARG is the size of the selected window, or if it is
+ * negative, of the new one. */
+static Window *split_selected(WindowSide side, bool command) {
+  Window *window = selected_frame->wm.selected;
+  if (!is_leaf_window(window))
+    return NULL;
+  if (is_minibuffer_window(window)) {
+    message("Attempt to split minibuffer window");
+    return NULL;
+  }
+  bool stacked = side == WINDOW_BELOW;
+  float whole = stacked ? window->height : window->width;
+  if (whole < MIN_WINDOW_SIZE * 2) {
+    message("Window %s too small for splitting", window->buffer->name);
+    return NULL;
+  }
+  float size = 0;
+  if (command && prefix_arg_is_set()) {
+    int arg = get_prefix_arg();
+    float unit =
+        stacked ? selected_frame->line_height : selected_frame->column_width;
+    size = arg < 0 ? (float)-arg * unit : whole - (float)arg * unit;
+    if (size < unit * 2 || whole - size < unit * 2) {
+      message("Size %d of new window is too %s", arg,
+              size < unit * 2 == (arg < 0) ? "small" : "large");
+      return NULL;
+    }
+  }
+  window->point = current_buffer->pt;
+  Window *made = split_window(window, side, size, current_buffer);
+  if (!made)
+    return NULL;
+  made->point = window->point;
+  made->scrollx = window->scrollx;
+  made->scrolly = window->scrolly;
+  memcpy(made->history, window->history, sizeof(made->history));
+  if (stacked)
+    update_window_scroll(made);
+  if (debug_them_windows)
+    debug_print_windows();
+  return made;
+}
+
+void split_window_below() { split_selected(WINDOW_BELOW, true); }
+void split_window_right() { split_selected(WINDOW_RIGHT, true); }
+
+Window *split_frame(WindowSide side, Buffer *buffer) {
+  return split_window(selected_frame->wm.root, side, 0, buffer);
 }
 
 void window_fix_lines(Window *window, int lines) {
@@ -797,190 +794,24 @@ void fit_window_to_buffer(Window *win) {
   wm_recalculate_layout();
 }
 
-// TODO Implement window_splittable_p and use it in those function
-bool window_try_horizontal_split(Window *win) {
-  if (is_minibuffer_window(win)) {
-    return false;
-  }
-
-  // Get split-height-threshold (for horizontal splits)
-  Lisp threshold_var = lisp_c_lookup("split-height-threshold");
-  if (lisp_is_false(threshold_var)) {
-    return false;
-  }
-
-  Lisp threshold_val = lisp_variable_ref(threshold_var);
-  if (!lisp_is_integer(threshold_val)) {
-    return false;
-  }
-
-  size_t split_height_threshold = lisp_to_size_t(threshold_val);
-  size_t height_in_lines = (size_t)(win->height / selected_frame->line_height);
-
-  if (split_height_threshold > 0 && height_in_lines < split_height_threshold) {
-    return false;
-  }
-
-  if (win->height < MIN_WINDOW_SIZE * 2) {
-    return false;
-  }
-
-  split_window_below(); // Horizontal split = top/bottom
-  return true;
+void window_note_used(Window *window) {
+  static uint64_t uses;
+  if (!window)
+    return;
+  if (!uses || window->use_time != uses)
+    window->use_time = ++uses;
 }
 
-bool window_try_vertical_split(Window *win) {
-  if (is_minibuffer_window(win)) {
-    return false;
-  }
-
-  // Get split-width-threshold (for vertical splits)
-  Lisp threshold_var = lisp_c_lookup("split-width-threshold");
-  if (lisp_is_false(threshold_var)) {
-    return false;
-  }
-
-  Lisp threshold_val = lisp_variable_ref(threshold_var);
-  if (!lisp_is_integer(threshold_val)) {
-    return false;
-  }
-
-  size_t split_width_threshold = lisp_to_size_t(threshold_val);
-  size_t width_in_cols = (size_t)(win->width / selected_frame->column_width);
-
-  if (split_width_threshold > 0 && width_in_cols < split_width_threshold) {
-    return false;
-  }
-
-  if (win->width < MIN_WINDOW_SIZE * 2) {
-    return false;
-  }
-
-  split_window_right(); // Vertical split = left/right
-  return true;
-}
-
-Window *split_window_sensibly() {
-  Window *win = selected_frame->wm.selected;
-
-  // Get split-window-preferred-direction
-  Lisp direction_var = lisp_c_lookup("split-window-preferred-direction");
-  Lisp direction = lisp_variable_ref(direction_var);
-
-  bool try_horizontal_first = false; // horizontal = top/bottom
-
-  if (lisp_is_symbol(direction)) {
-    static Lisp s_horizontal = 0, s_longest = 0;
-    Lisp horizontal_sym = lisp_cached_symbol(&s_horizontal, "horizontal");
-    Lisp longest_sym = lisp_cached_symbol(&s_longest, "longest");
-
-    if (lisp_is_eq(direction, horizontal_sym)) {
-      try_horizontal_first = true; // Try top/bottom first
-    } else if (lisp_is_eq(direction, longest_sym)) {
-      // For 'longest, split along longest dimension
-      // If width > height, split vertically (left/right)
-      // If height > width, split horizontally (top/bottom)
-      try_horizontal_first = (selected_frame->height > selected_frame->width);
-    }
-    // Default (vertical) means try_horizontal_first = false
-  }
-
-  bool success = false;
-
-  if (try_horizontal_first) {
-    // Try horizontal (top/bottom) first, then vertical (left/right)
-    if (window_try_horizontal_split(win)) {
-      success = true;
-    } else if (window_try_vertical_split(win)) {
-      success = true;
-    }
-  } else {
-    // Try vertical (left/right) first, then horizontal (top/bottom)
-    if (window_try_vertical_split(win)) {
-      success = true;
-    } else if (window_try_horizontal_split(win)) {
-      success = true;
-    }
-  }
-
-  // Last resort: if this is the only window, try horizontal split (top/bottom)
-  // disregarding split-height-threshold
-  if (!success && selected_frame->wm.window_count == 1 &&
-      !is_minibuffer_window(win)) {
-    if (win->height >= MIN_WINDOW_SIZE * 2) {
-      split_window_below();
-      success = true;
-    }
-  }
-
-  if (!success) {
-    message("Window too small to split");
-    return NULL;
-  }
-
-  // Return the newly created window (which is now selected)
-  return selected_frame->wm.selected;
-}
-
-// TODO Doesn't support display-buffer-alist yet (that's a lot more complex)
-// TODO Doesn't support ACTION argument yet
+/* Show BUFFER in some window, as `display-buffer' of Lisp chooses. */
 Window *display_buffer(Buffer *buffer) {
   if (!buffer)
     return NULL;
-
-  // 1. If buffer is already displayed in a window, return that window
-  Window *leaves[MAX_LEAF_WINDOWS];
-  int count =
-      collect_leaf_windows(selected_frame->wm.root, leaves, MAX_LEAF_WINDOWS);
-
-  for (int i = 0; i < count; i++) {
-    if (leaves[i]->buffer == buffer) {
-      return leaves[i];
-    }
-  }
-
-  // 2. Buffer not displayed, need to find/create a window for it
-  Window *original_selected = selected_frame->wm.selected;
-  Window *target_window = NULL;
-
-  // Get the split-window-preferred-function variable
-  Lisp split_func_var = lisp_c_lookup("split-window-preferred-function");
-  Lisp split_func_sym = lisp_variable_ref(split_func_var);
-
-  // The variable contains a quoted symbol, so look up the actual function
-  if (lisp_is_symbol(split_func_sym)) {
-    // Convert symbol to C string
-    char *func_name =
-        lisp_to_locale_string(lisp_symbol_to_string(split_func_sym));
-    Lisp actual_func_var = lisp_c_lookup(func_name);
-    Lisp actual_func = lisp_variable_ref(actual_func_var);
-    free(func_name);
-
-    if (lisp_is_true(lisp_procedure_p(actual_func))) {
-      // Call the function (e.g., split-window-sensibly)
-      Lisp result = lisp_call_0(actual_func);
-
-      // Check if it returned a window (not #f)
-      if (lisp_is_true(result)) {
-        // Split succeeded - use the OTHER window (next-window)
-        target_window = next_window(selected_frame->wm.selected);
-      }
-    }
-  }
-
-  // If split failed, use next window
-  if (!target_window) {
-    target_window = next_window(original_selected);
-  }
-
-  // Display buffer in target window
-  window_show_buffer(target_window, buffer);
-
-  // Keep original selection
-  current_buffer = original_selected->buffer;
-  current_buffer->pt = original_selected->point;
-
-  return target_window;
+  Lisp object = get_or_make_buffer_object(buffer);
+  Lisp shown = lisp_call_named("display-buffer", 1, &object);
+  Window *window =
+      lisp_is_true(window_p(shown)) ? lisp_to_window(shown) : NULL;
+  lisp_drop(&shown);
+  return window;
 }
 
 void remove_window(Window *window) {
@@ -1042,23 +873,19 @@ void delete_other_windows() {
   if (selected_frame->wm.window_count <= 1)
     return;
 
-  float x = selected_frame->wm.root->x;
-  float y = selected_frame->wm.root->y;
-  float width = selected_frame->wm.root->width;
-  float height = selected_frame->wm.root->height;
-
-  window_destroy(selected_frame->wm.root);
-
-  selected_frame->wm.root = window_create(NULL, current_buffer);
-  selected_frame->wm.root->x = x;
-  selected_frame->wm.root->y = y;
-  selected_frame->wm.root->width = width;
-  set_window_height(selected_frame->wm.root, height);
-  selected_frame->wm.root->is_selected = true;
-
-  selected_frame->wm.selected = selected_frame->wm.root;
-  selected_frame->wm.window_count = 1;
-  current_buffer = current_buffer;
+  WindowManager *wm = &selected_frame->wm;
+  Window *window = wm->selected, *root = wm->root;
+  detach_window(window);
+  window->x = root->x;
+  window->y = root->y;
+  window->width = root->width;
+  window->fixed_size = 0;
+  set_window_height(window, window_full_height(root));
+  window_destroy(root);
+  wm->root = window;
+  wm->window_count = 1;
+  wm->previous_window = NULL;
+  wm_recalculate_layout();
 }
 
 static void set_second_child_ratio(Window *win, float share) {
@@ -1661,14 +1488,6 @@ static float maximum_minibuffer_height(void) {
          (float)lines * selected_frame->line_height;
 }
 
-int minibuffer_fitting_lines(void) {
-  float height = maximum_minibuffer_height();
-  if (context.drawExtent.height == 0 || selected_frame->line_height <= 0.0f)
-    return INT_MAX; // There is no display
-  int lines = (int)(height / selected_frame->line_height);
-  return lines > 1 ? lines : 1;
-}
-
 /* What the height of the minibuffer follows from. */
 typedef struct {
   Buffer *buffer;
@@ -1741,6 +1560,21 @@ static const TextRows *measure_minibuffer_text(Buffer *buffer, Font *plain,
   rope_iter_destroy(&iter);
   last = rows;
   return &last;
+}
+
+int minibuffer_rows_left(void) {
+  float height = maximum_minibuffer_height();
+  if (context.drawExtent.height == 0 || selected_frame->line_height <= 0.0f)
+    return INT_MAX; // There is no display
+  static int wrapped; // Lines of the input, with the rows not yet below it
+  const Window *window = selected_frame->wm.minibuffer_window;
+  if (window && window->buffer && !minibuffer_shows_candidates())
+    wrapped = (int)measure_minibuffer_text(
+                  window->buffer, get_face_font(get_face(FACE_DEFAULT)),
+                  window_text_width(window))
+                  ->breaks;
+  int lines = (int)(height / selected_frame->line_height) - 1 - wrapped;
+  return lines > 1 ? lines : 1;
 }
 
 float calculate_minibuffer_height() {
@@ -1870,6 +1704,7 @@ void wm_draw(WindowManager *wm) {
   draw_window(wm->root);
   draw_window_dividers(wm);
   draw_window(wm->minibuffer_window);
+  popup_draw();
 }
 
 /// Window related editing functions

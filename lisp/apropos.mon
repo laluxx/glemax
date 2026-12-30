@@ -105,7 +105,7 @@
         (apropos--insert-result-rows results help-echo))
     (apropos-mode)
     (set-buffer old-buffer)
-    (display-buffer buffer)))
+    (funcall 'display-buffer buffer)))
 
 (define (apropos--insert-type-results query results)
   (apropos--insert-results

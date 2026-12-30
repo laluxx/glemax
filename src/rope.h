@@ -308,7 +308,7 @@ uint32_t utf8_decode(const char *str, size_t len, size_t *bytes_read) {
 }
 
 size_t utf8_encode(uint32_t cp, char *out) {
-  if (cp <= 0x7F) {
+  if (cp && cp <= 0x7F) { // 0 takes two bytes: see `hide_zeros'
     out[0] = cp;
     return 1;
   }

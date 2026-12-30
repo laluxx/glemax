@@ -24,4 +24,7 @@ bool keymap_command_is_later(Lisp command);
  * pressed here; owned. */
 Lisp keymap_key_notation(Lisp key);
 
+/* MAP goes away. */
+void keymap_forget_remaps(const KeyChordMap *map);
+
 void init_keymaps(void);

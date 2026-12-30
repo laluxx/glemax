@@ -1160,17 +1160,6 @@ These are the ones that `dired-omit-files' and `dired-omit-extensions' tell."
   (when (String? (buffer-local-value 'dired-directory (current-buffer)))
     (dired-revert)))
 
-(define (quit-window)
-  "Return to the buffer that opened this Dired listing."
-  (interactive "")
-  (let ([previous (buffer-local-value 'dired--previous-buffer
-                                      (current-buffer))])
-    (if (and (buffer-live-p previous)
-             (not (eq? previous (current-buffer))))
-        (switch-to-buffer previous)
-        (kill-buffer-and-window))))
-
-
 (define dired-mode-map (make-sparse-keymap))
 (define dired-mode-hook '())
 
@@ -1299,7 +1288,7 @@ These are the ones that `dired-omit-files' and `dired-omit-extensions' tell."
                 dired-view-file dired-display-file dired-mark-directories
                 dired-mark-executables dired-unmark-all-files
                 dired-sort-toggle dired-hide-details-mode dired-summary
-                quit-window))
+                'quit-window))
 
 (define (dired-up-directory )
   (interactive "")
@@ -1353,7 +1342,7 @@ These are the ones that `dired-omit-files' and `dired-omit-extensions' tell."
 (define-key dired-mode-map "s"      dired-sort-toggle)
 (define-key dired-mode-map "("      dired-hide-details-mode)
 (define-key dired-mode-map "?"      dired-summary)
-(define-key dired-mode-map "q"      quit-window)
+(define-key dired-mode-map "q"      'quit-window)
 
 ;; Retain the global directory jump binding from the Scheme startup layer.
 (keymap-global-set "C-x C-j" dired-jump)

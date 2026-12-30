@@ -1,6 +1,7 @@
 /* Editing commands: the kill ring, whitespace, lines, regions, comments,
  * filling, and files. */
 #define _GNU_SOURCE
+#include "util.h"
 #include "hooks.h"
 #include "visit.h"
 #include "editing.h"
@@ -211,7 +212,6 @@ const Kill *current_kill(int n, bool move) {
 /* Insert KILL at point, and leave the mark at its other end. */
 static void insert_kill(const Kill *kill, bool point_at_start) {
   size_t start = current_buffer->pt;
-  undo_record_position(current_buffer, start);
   size_t inserted = replace(start, start, kill->text, strlen(kill->text));
   if (kill->spans && inserted)
     textprop_apply_spans(current_buffer, start, kill->spans, kill->span_count);
@@ -265,11 +265,9 @@ static Lisp yank_pop(Lisp count) {
     return LISP_NIL;
   size_t mark = (size_t)current_buffer->region.mark, point = current_buffer->pt;
   bool before = point < mark;
-  buffer_edit_transaction_begin(current_buffer);
   bool changed = buffer_edit_replace(
       current_buffer, before ? point : mark, before ? mark - point : point - mark,
       "", 0, EDIT_FLAGS, NULL, NULL);
-  buffer_edit_transaction_end(current_buffer);
   if (!changed && mark != point)
     return LISP_NIL;
   set_point(before ? point : mark);
@@ -418,7 +416,6 @@ static void join_before(size_t at) {
 }
 
 static Lisp delete_indentation(Lisp next) {
-  buffer_edit_transaction_begin(current_buffer);
   if (current_buffer->region.active && !given(next)) {
     size_t start, end;
     region_bounds(&start, &end);
@@ -433,7 +430,6 @@ static Lisp delete_indentation(Lisp next) {
     set_point(line_start(current_buffer->pt));
     join_before(current_buffer->pt);
   }
-  buffer_edit_transaction_end(current_buffer);
   return LISP_NIL;
 }
 
@@ -475,7 +471,6 @@ static Lisp delete_trailing_whitespace(Lisp start_value, Lisp end_value) {
   size_t length;
   char *text = copy_text(start, end, &length);
   /* From the end, so that the positions before stay right. */
-  buffer_edit_transaction_begin(current_buffer);
   size_t at = end, i = length;
   if (whole && end == text_end()) { /* Empty lines at the end, too */
     size_t keep = i, keep_at = at;
@@ -511,7 +506,6 @@ static Lisp delete_trailing_whitespace(Lisp start_value, Lisp end_value) {
     while (i > 0 && (text[i] & 0xC0) == 0x80);
     at--;
   }
-  buffer_edit_transaction_end(current_buffer);
   free(text);
   return LISP_NIL;
 }
@@ -622,7 +616,6 @@ static Lisp indent_rigidly(Lisp start_value, Lisp end_value, Lisp count) {
   size_t line = line_index_at_pos(current_buffer, r.start);
   if (line_start_for_line(current_buffer, line) < r.start)
     line++;
-  buffer_edit_transaction_begin(current_buffer);
   size_t end = r.end;
   for (; line < buffer_line_count(current_buffer); line++) {
     size_t at = line_start_for_line(current_buffer, line);
@@ -635,7 +628,6 @@ static Lisp indent_rigidly(Lisp start_value, Lisp end_value, Lisp count) {
       indent_line(at, indentation(at) + by);
     end = end + text_end() - before;
   }
-  buffer_edit_transaction_end(current_buffer);
   return LISP_NIL;
 }
 
@@ -1214,7 +1206,6 @@ static void fill(Range r) {
 static Lisp fill_region(Lisp start, Lisp end) {
   Range r = range("fill-region", start, end);
   size_t at = r.end;
-  buffer_edit_transaction_begin(current_buffer);
   /* From the end, so that the positions before stay right. */
   while (at > r.start) {
     size_t line = line_start(at - 1);
@@ -1228,7 +1219,6 @@ static Lisp fill_region(Lisp start, Lisp end) {
     fill((Range){first > r.start ? first : r.start, at});
     at = first;
   }
-  buffer_edit_transaction_end(current_buffer);
   return LISP_NIL;
 }
 
@@ -1392,9 +1382,7 @@ static void comment_or_uncomment(Range r, int force) {
   size_t first, last;
   lines_of(r, &first, &last);
   bool uncomment = force ? force < 0 : all_commented(&c, first, last);
-  buffer_edit_transaction_begin(current_buffer);
   (uncomment ? uncomment_lines : comment_lines)(&c, first, last);
-  buffer_edit_transaction_end(current_buffer);
   comment_free(&c);
 }
 
@@ -1451,7 +1439,6 @@ static Lisp comment_dwim(Lisp argument) {
       comment_free(&c);
       return LISP_NIL;
     }
-  buffer_edit_transaction_begin(current_buffer);
   size_t at = skip_blanks_back(end);
   erase(at, end);
   if (at > start) { /* After the code, at `comment-column' */
@@ -1472,7 +1459,6 @@ static Lisp comment_dwim(Lisp argument) {
     replace(close, close, c.end, strlen(c.end));
   }
   set_point(at);
-  buffer_edit_transaction_end(current_buffer);
   comment_free(&c);
   return LISP_NIL;
 }
@@ -1671,7 +1657,7 @@ static char *read_file(const char *path, size_t *length) {
   for (size_t got; (got = fread(block, 1, sizeof(block), file)) > 0;)
     put(&content, block, got);
   fclose(file);
-  *length = content.length;
+  *length = hide_zeros(&content.text, content.length);
   return content.text;
 }
 
@@ -1808,29 +1794,6 @@ static Lisp revert_buffer(Lisp ignore_auto, Lisp noconfirm) {
   run_hook("after-revert-hook");
   message("Reverted buffer from %s", current_buffer->filename);
   return LISP_T;
-}
-
-static Lisp save_some_buffers(Lisp all) {
-  Buffer *here = current_buffer;
-  int saved = 0;
-  for (Buffer *buffer = all_buffers; buffer;) {
-    if (buffer->filename && buffer->modified) {
-      char question[1024], error[512] = "";
-      snprintf(question, sizeof(question), "Save file %s?", buffer->filename);
-      if (given(all) || confirmed(question)) {
-        if (!visit_save(buffer, error, sizeof(error)))
-          lisp_errorf("save-some-buffers", "%s", error);
-        saved++;
-      }
-    }
-    buffer = buffer->next;
-    if (buffer == all_buffers)
-      break;
-  }
-  current_buffer = here;
-  message(saved ? "Saved %d file%s" : "(No files need saving)", saved,
-          saved == 1 ? "" : "s");
-  return LISP_NIL;
 }
 
 static Lisp delete_file(Lisp name) {
@@ -2025,8 +1988,6 @@ void init_editing_bindings(void) {
       {"revert-buffer", 0, 2, FN(revert_buffer), "",
        "Replace current buffer text with the text of the visited file on "
        "disk."},
-      {"save-some-buffers", 0, 1, FN(save_some_buffers), "P",
-       "Save some modified file-visiting buffers.  Asks user about each one."},
       {"delete-file", 1, 0, FN(delete_file), "fDelete file: ",
        "Delete file named FILENAME."},
       {"rename-file", 2, 1, FN(rename_file), "fRename file: \nFTo: ",

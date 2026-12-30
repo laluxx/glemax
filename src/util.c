@@ -104,3 +104,42 @@ char *read_entire_file(const char *path, size_t *out_len) {
     *out_len = read;
   return contents;
 }
+
+size_t hide_zeros(char **text, size_t length) {
+  size_t zeros = 0;
+  const char *end = *text + length;
+  for (const char *at = *text;
+       at < end && (at = memchr(at, 0, (size_t)(end - at))); at++)
+    zeros++;
+  if (!zeros)
+    return length;
+  char *grown = realloc(*text, length + zeros + 1);
+  if (!grown)
+    abort();
+  size_t to = length + zeros;
+  grown[to] = '\0';
+  for (size_t from = length; from-- > 0;) {
+    if (grown[from]) {
+      grown[--to] = grown[from];
+    } else {
+      grown[--to] = '\x80';
+      grown[--to] = '\xC0';
+    }
+  }
+  *text = grown;
+  return length + zeros;
+}
+
+size_t show_zeros(char *text, size_t length) {
+  char *first = memmem(text, length, "\xC0\x80", 2);
+  if (!first)
+    return length;
+  size_t to = (size_t)(first - text);
+  for (size_t from = to; from < length; from++) {
+    bool zero = text[from] == '\xC0' && from + 1 < length &&
+                text[from + 1] == '\x80';
+    text[to++] = zero ? '\0' : text[from];
+    from += zero;
+  }
+  return to;
+}

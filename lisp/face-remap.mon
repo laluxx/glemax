@@ -440,11 +440,6 @@ No SPECS disables the mode."
 (define last-command-event f
   "Input event of the last key sequence that called a command.")
 
-(define (set-transient-map map)
-  "Install MAP as the overriding map for subsequent key dispatch."
-  (keymap-set-overriding map)
-  t)
-
 (define (global-text-scale-adjust--direction event)
   (let ([notation (if (String? event) event (format f "~a" event))])
     (cond
@@ -504,7 +499,7 @@ No SPECS disables the mode."
   (setq global-text-scale-adjust--repeat-increment
         (if (< steps 0) (- 0 steps) steps))
   (global-text-scale-adjust--apply steps)
-  (set-transient-map global-text-scale-adjust--transient-map)
+  (funcall 'set-transient-map global-text-scale-adjust--transient-map)
   (face-attribute 'default :height))
 
 (define (global-text-scale-adjust--run [increment : Int] -> Int)

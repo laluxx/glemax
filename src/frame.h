@@ -15,6 +15,7 @@ typedef struct Frame {
     int width;
     int height;
     bool focused;
+  bool resized; // Since the last picture
     WindowManager wm;
     size_t left_fringe_width, right_fringe_width;
     // Canonical X unit.  Width of default font, in pixels.

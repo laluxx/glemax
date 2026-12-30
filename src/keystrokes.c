@@ -35,51 +35,141 @@ KeyChordMap *pending_keymap(void) {
   return keymap.current_chord.length ? &keymap : NULL;
 }
 
-/// The keymap at point
+static bool option(const char *name) {
+  Lisp value = lisp_lookup(name, NULL);
+  bool on = value && !LISP_UNBOUND_P(value) && lisp_true_p(value);
+  lisp_drop(&value);
+  return on;
+}
 
-/* The `keymap' property of the text at point has the first word.  It stays in
- * the stack only while a key is handled or more keys are awaited. */
-static Lisp point_map;
+/// Keymaps that depend on point and on variables
 
-static void remove_point_map(void) {
-  if (!point_map)
-    return;
-  KeyChordMap *map = lisp_to_keymap(point_map);
+/* These have the first word, the last one before the others, in this order:
+ * minor-mode-map-alist, minor-mode-overriding-map-alist,
+ * emulation-mode-map-alists, the `keymap' property of the text at point,
+ * overriding-local-map, overriding-terminal-local-map.  They stay in the stack
+ * only while a key is handled or more keys are awaited. */
+static Lisp passing_maps[MAX_KEYMAP_STACK];
+static size_t passing_map_count;
+
+static void take_from_stack(KeyChordMap *map) {
   for (size_t i = keymap_stack_count; i > 0; i--)
     if (keymap_stack[i - 1] == map) {
       memmove(keymap_stack + i - 1, keymap_stack + i,
               (keymap_stack_count - i) * sizeof(*keymap_stack));
       keymap_stack[keymap_stack_count - 1] = map; /* The top one goes */
       keymap_stack_pop();
-      break;
+      return;
     }
-  lisp_drop(&point_map);
-  point_map = NULL;
 }
 
-static void add_point_map(void) {
+static void remove_passing_maps(void) {
+  while (passing_map_count) {
+    Lisp *map = &passing_maps[--passing_map_count];
+    take_from_stack(lisp_to_keymap(*map));
+    lisp_drop(map);
+  }
+}
+
+static void add_passing_map(Lisp value) {
+  if (!lisp_is_keymap(value) || keymap_stack_count == MAX_KEYMAP_STACK ||
+      passing_map_count == MAX_KEYMAP_STACK)
+    return;
+  KeyChordMap *map = lisp_to_keymap(value);
+  for (size_t i = 0; i < keymap_stack_count; i++)
+    if (keymap_stack[i] == map)
+      return;
+  passing_maps[passing_map_count++] = lisp_own(value);
+  keymap_stack_push(map);
+}
+
+/* The keymaps of an alist (VARIABLE . KEYMAP), the first one last */
+static void add_maps_of_alist(Lisp alist) {
+  if (!lisp_is_cons(alist))
+    return;
+  add_maps_of_alist(lisp_cdr_borrowed(alist));
+  Lisp entry = lisp_car_borrowed(alist);
+  if (!lisp_is_cons(entry) || !lisp_is_keymap(lisp_cdr_borrowed(entry)))
+    return;
+  char *name = lisp_to_locale_string(lisp_car_borrowed(entry));
+  if (name && option(name))
+    add_passing_map(lisp_cdr_borrowed(entry));
+  free(name);
+}
+
+static void add_maps_of_variable(const char *name) {
+  Lisp value = lisp_lookup(name, NULL);
+  if (value && !LISP_UNBOUND_P(value))
+    add_maps_of_alist(value);
+  lisp_drop(&value);
+}
+
+/* Each element is an alist, or a variable with one. */
+static void add_maps_of_emulation(Lisp alists) {
+  if (!lisp_is_cons(alists))
+    return;
+  add_maps_of_emulation(lisp_cdr_borrowed(alists));
+  Lisp alist = lisp_car_borrowed(alists);
+  if (lisp_is_cons(alist)) {
+    add_maps_of_alist(alist);
+  } else if (lisp_is_symbol(alist)) {
+    char *name = lisp_to_locale_string(alist);
+    if (name)
+      add_maps_of_variable(name);
+    free(name);
+  }
+}
+
+/* A keymap, or a list of them of which the first has the first word */
+static void add_overriding(Lisp value) {
+  if (lisp_is_cons(value)) {
+    add_overriding(lisp_cdr_borrowed(value));
+    add_passing_map(lisp_car_borrowed(value));
+  } else {
+    add_passing_map(value);
+  }
+}
+
+static void add_overriding_variable(const char *name) {
+  Lisp value = lisp_lookup(name, NULL);
+  if (value && !LISP_UNBOUND_P(value))
+    add_overriding(value);
+  lisp_drop(&value);
+}
+
+static void add_passing_maps(void) {
   static Lisp name;
   if (!current_buffer)
     return;
-  Lisp value = char_property_at(current_buffer, current_buffer->pt,
-                                lisp_cached_symbol(&name, "keymap"));
-  if (!lisp_is_keymap(value))
-    return;
-  point_map = lisp_own(value);
-  keymap_stack_push(lisp_to_keymap(point_map));
+  add_maps_of_variable("minor-mode-map-alist");
+  add_maps_of_variable("minor-mode-overriding-map-alist");
+  Lisp emulation = lisp_lookup("emulation-mode-map-alists", NULL);
+  if (emulation && !LISP_UNBOUND_P(emulation))
+    add_maps_of_emulation(emulation);
+  lisp_drop(&emulation);
+  add_passing_map(char_property_at(current_buffer, current_buffer->pt,
+                                   lisp_cached_symbol(&name, "keymap")));
+  if (selected_frame && selected_frame->wm.minibuffer_window &&
+      current_buffer == selected_frame->wm.minibuffer_window->buffer) {
+    Lisp maps = lisp_call_named("minibuffer--keymaps", 0, NULL);
+    add_overriding(maps);
+    lisp_drop(&maps);
+  }
+  add_overriding_variable("overriding-local-map");
+  add_overriding_variable("overriding-terminal-local-map");
 }
 
 void use_keymap_at_point(void) {
   if (pending_keymap())
     return;
-  remove_point_map();
-  add_point_map();
+  remove_passing_maps();
+  add_passing_maps();
 }
 
 bool dispatch_key(int key, int action, int modifiers) {
   bool handled = keychord_process_key_with_stack(key, action, modifiers);
   if (!pending_keymap())
-    remove_point_map();
+    remove_passing_maps();
   return handled;
 }
 
@@ -124,12 +214,6 @@ char *key_sequence_description(const char *keys, bool dash) {
   return strdup(text);
 }
 
-static bool option(const char *name) {
-  Lisp value = lisp_lookup(name, NULL);
-  bool on = value && !LISP_UNBOUND_P(value) && lisp_true_p(value);
-  lisp_drop(&value);
-  return on;
-}
 
 static bool is_help_key(const KeyChord *chord, size_t at) {
   return chord->keys[at] == KEY_H && chord->mods[at] == MOD_CONTROL;
@@ -330,9 +414,9 @@ static Lisp lisp_recent_keys(void) {
 static bool intercept_key(int key, int action, int modifiers) {
   /* Every key comes here first; not every one through `dispatch_key'. */
   if (!pending_keymap()) {
-    remove_point_map();
+    remove_passing_maps();
     if (action != RELEASE)
-      add_point_map();
+      add_passing_maps();
   }
   if (action != RELEASE && !(key >= KEY_LEFT_SHIFT && key <= KEY_RIGHT_SUPER)) {
     if (kmacro_repeat_key(key, modifiers))

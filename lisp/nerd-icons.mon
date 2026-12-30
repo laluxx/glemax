@@ -860,14 +860,32 @@
         (setq nerd-icons--glyphs (cons (cons icon glyph) nerd-icons--glyphs))
         glyph))))
 
-(defun nerd-icons--insert-names ()
-  "Return the names of all the icons."
-  (mapcar (lambda (line) (car (split-string line " ")))
-          (cdr (split-string (nerd-icons--all-names) "\n" t))))
+(defvar nerd-icons--known-names nil "The names of all the icons, with their glyphs.")
+
+(defun nerd-icons--insert-table ()
+  "Return a hash table of the glyphs of all the icons by name."
+  (or nerd-icons--known-names
+      (let ((table (make-hash-table :test 'equal)))
+        (dolist (line (cdr (split-string (nerd-icons--all-names) "\n" t)))
+          (let ((space (string-search " " line)))
+            (when space
+              (puthash (substring line 0 space)
+                       (substring line (+ space 1) (+ space 2)) table))))
+        (setq nerd-icons--known-names table))))
+
+(defun nerd-icons--insert-affixation (names)
+  "Return NAMES, each with its glyph before it."
+  (let ((table (nerd-icons--insert-table)))
+    (mapcar (lambda (name) (list name (concat (gethash name table) "  ") "")) names)))
 
 (defun nerd-icons-insert (icon)
   "Insert the glyph of ICON, reading its name."
-  (interactive (list (completing-read "Icon: " (nerd-icons--insert-names) nil t)))
+  (interactive
+   (list (completing-read
+          "Icon: "
+          (funcall 'completion-table-with-metadata (nerd-icons--insert-table)
+                   (list (cons 'affixation-function 'nerd-icons--insert-affixation)))
+          nil t)))
   (insert (nerd-icons-glyph icon)))
 
 ;;; What has which icon

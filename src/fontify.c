@@ -1,3 +1,4 @@
+#include "undo.h"
 #include "fontify.h"
 #include "condition.h"
 #include "edit.h"
@@ -118,7 +119,7 @@ static void fontify(Buffer *buffer, size_t start, size_t end) {
         frame,
         {
           Lisp called = lisp_called_function("jit-lock", lisp_car_borrowed(at));
-          Lisp value = lisp_call(called, 2, arguments);
+          Lisp value = undo_silently(called, 2, arguments);
           lisp_drop(&value);
           lisp_drop(&called);
         },

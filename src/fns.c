@@ -3,6 +3,7 @@
  *
  * Lists are immutable once they are in the image, so the functions that may
  * reuse their argument in Emacs return a new list here. */
+#include <unistd.h>
 #include "elisp.h"
 #include "lisp.h"
 #include "keymaps.h"
@@ -247,6 +248,7 @@ static Lisp copy_sequence(Lisp sequence) {
     for (size_t i = 0; i < vector->count; i++)
       lisp_vec_push(&all, lisp_own(vector->items[i]));
     Lisp copy = vector_create(all.count, all.items);
+    vector_of(copy)->record = vector->record;
     free(all.items);
     return copy;
   }
@@ -478,7 +480,20 @@ static Lisp boundp(Lisp symbol) {
     lisp_wrong_type_arg("boundp", 1, symbol);
   bool found = false;
   Lisp value = lisp_symbol_value(symbol, &found);
-  bool bound = found && !lisp_is_procedure(value);
+  /* Functions and variables share their names.  What a variable holds has the
+   * name of another function, or none. */
+  bool bound = found;
+  if (bound && lisp_is_procedure(value)) {
+    const char *name = NULL;
+    size_t minimum, maximum;
+    monad_error_t error = {0};
+    (void)monad_value_procedure_info(value, &name, &minimum, &maximum, &error);
+    char builtin[256];
+    snprintf(builtin, sizeof(builtin), "builtin-%s", lisp_symbol_name(symbol));
+    Lisp function = lisp_host_primitive(builtin);
+    bound = !function && (!name || !*name || name[0] == '<');
+    lisp_drop(&function);
+  }
   lisp_drop(&value);
   return lisp_bool(bound);
 }
@@ -772,11 +787,24 @@ static Lisp trimmed(const char *function, Lisp string, bool left, bool right) {
     length--;
   return lisp_string_n(text, length);
 }
-static Lisp string_trim(Lisp s) {
-  return trimmed("string-trim", s, true, true);
+/* Emacs takes regexps for what goes; `elisp--string-trim' knows them. */
+static Lisp trimmed_by(const char *function, Lisp string, Lisp left,
+                       Lisp right, bool from_left, bool from_right) {
+  bool given = lisp_is_string(left) || lisp_is_string(right);
+  if (!given)
+    return trimmed(function, string, from_left, from_right);
+  string_of(function, 1, string);
+  Lisp arguments[] = {string, from_left ? lisp_bool(true) : LISP_NIL,
+                      left ? left : LISP_NIL,
+                      from_right ? lisp_bool(true) : LISP_NIL,
+                      right ? right : LISP_NIL};
+  return lisp_call_named("elisp--string-trim", 5, arguments);
 }
-static Lisp string_trim_left(Lisp s) {
-  return trimmed("string-trim-left", s, true, false);
+static Lisp string_trim(Lisp s, Lisp left, Lisp right) {
+  return trimmed_by("string-trim", s, left, right, true, true);
+}
+static Lisp string_trim_left(Lisp s, Lisp regexp) {
+  return trimmed_by("string-trim-left", s, regexp, NULL, true, false);
 }
 
 static Lisp regexp_quote(Lisp string) {
@@ -797,6 +825,23 @@ static Lisp regexp_quote(Lisp string) {
 static Lisp environment_variable(Lisp name) {
   const char *value = getenv(string_of("getenv", 1, name));
   return value ? lisp_string(value) : lisp_own(LISP_NIL);
+}
+
+extern char **environ;
+
+static Lisp environment_variables(void) {
+  Lisp list = lisp_own(LISP_NIL);
+  for (char **at = environ; at && *at; at++) {
+    Lisp text = lisp_string(*at), longer = lisp_cons(text, list);
+    lisp_drop(&text);
+    lisp_drop(&list);
+    list = longer;
+  }
+  return list;
+}
+
+static Lisp edit_serial(void) {
+  return lisp_from_int((int64_t)current_buffer->edit_serial);
 }
 
 /// File names
@@ -979,10 +1024,13 @@ void init_fns(void) {
       {"string-empty-p", 1, 0, 0, string_empty_p},
       {"string-search", 2, 1, 0, string_search},
       {"string-replace", 3, 0, 0, string_replace},
-      {"string-trim", 1, 0, 0, string_trim},
-      {"string-trim-left", 1, 0, 0, string_trim_left},
+      {"string-trim", 1, 2, 0, string_trim},
+      {"string-trim-left", 1, 1, 0, string_trim_left},
       {"regexp-quote", 1, 0, 0, regexp_quote},
       {"getenv", 1, 0, 0, environment_variable},
+      {"buffer--edit-serial", 0, 0, 0, edit_serial},
+      {"process--getenv", 1, 0, 0, environment_variable},
+      {"process--own-environment", 0, 0, 0, environment_variables},
       {"file-name-nondirectory", 1, 0, 0, file_name_nondirectory},
       {"file-name-extension", 1, 1, 0, file_name_extension},
       {"file-name-sans-extension", 1, 0, 0, file_name_sans_extension},

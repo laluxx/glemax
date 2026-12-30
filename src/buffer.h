@@ -91,8 +91,6 @@ typedef struct Buffer {
   bool rainbow_delimiters_enabled;
   UndoState *undo_state; // Undo information for this buffer
   Marker *markers;       // intrusive list of moving markers
-  unsigned edit_transaction_depth;
-  bool edit_transaction_changed;
   bool read_only;
   int body_columns; // Show the text centred and this wide; 0: all the window
   bool overwrite; // Typing replaces text: overwrite-mode

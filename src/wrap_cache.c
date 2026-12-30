@@ -28,16 +28,41 @@ static bool add_break(Breaks *breaks, size_t position) {
   return true;
 }
 
+/* How many bytes the line AT takes, with its end, if it is plain text that
+ * surely fits in MOST characters; else 0. */
+static size_t short_line(const char *at, const char *end, size_t most) {
+  size_t room = (size_t)(end - at);
+  const char *stop = memchr(at, '\n', room <= most ? room : most + 1);
+  if (!stop)
+    return 0;
+  unsigned char odd = 0;
+  for (const char *c = at; c < stop; c++)
+    odd |= (unsigned char)((unsigned char)*c - ' ') > '~' - ' ';
+  return odd ? 0 : (size_t)(stop - at) + 1;
+}
+
+static const char *skip_characters(const char *at, const char *end,
+                                   size_t count) {
+  for (; count > 0 && at < end; count--)
+    do
+      at++;
+    while (at < end && ((unsigned char)*at & 0xC0) == 0x80);
+  return at;
+}
+
 /* Add the breaks between START, the beginning of a line, and END.  With WORDS
  * they are after a space if there is one in the row; spaces that do not fit
  * stay at its end. */
 static bool find_breaks(Buffer *buffer, Font *plain, float width, size_t start,
                         size_t end, bool words, Breaks *breaks) {
-  float ascii[128];
+  float ascii[128], widest = 1.0f;
   for (uint32_t c = ' '; c < 128; c++) {
     Character *info = font_get_character(plain, c);
     ascii[c] = info ? info->ax : 0.0f;
+    if (c < 127 && ascii[c] > widest)
+      widest = ascii[c];
   }
+  size_t surely_fit = width > widest ? (size_t)(width / widest) - 1 : 0;
   index_tall_text(buffer);
   Visibility visibility = visibility_of(buffer);
   TextLayout layout = text_layout(buffer);
@@ -45,9 +70,13 @@ static bool find_breaks(Buffer *buffer, Font *plain, float width, size_t start,
   size_t font_end = start, look = visibility.used ? start : SIZE_MAX;
   float x = 0.0f, word_x = 0.0f;
   size_t word = SIZE_MAX; // The first after the last space of the row
-  uint32_t character;
-  rope_iter_t text;
-  rope_iter_init(&text, buffer->rope, start);
+  size_t first_byte = rope_char_to_byte(buffer->rope, start);
+  size_t length = rope_char_to_byte(buffer->rope, end) - first_byte;
+  char *text = malloc(length + 1);
+  if (!text)
+    return false;
+  rope_copy_bytes(buffer->rope, first_byte, length, text, length);
+  const char *next = text, *text_end = text + length;
   bool ok = true;
   for (size_t at = start; ok && at < end; at++) {
     if (at >= look) {
@@ -56,18 +85,32 @@ static bool find_breaks(Buffer *buffer, Font *plain, float width, size_t start,
       if (visible > at) {
         if (dots)
           x += ellipsis_width(buffer, font);
+        next = skip_characters(next, text_end, visible - at);
         at = visible;
         if (at >= end)
           break;
-        rope_iter_destroy(&text);
-        rope_iter_init(&text, buffer->rope, at);
       }
       look = next_hidden(&visibility, at, end);
     }
     if (at >= font_end)
       font = font_of_text(buffer, at, plain, &font_end);
-    if (!rope_iter_next_char(&text, &character))
+    if (x == 0.0f && font == plain && !layout.replaced) {
+      size_t limit = font_end < look ? font_end : look;
+      size_t line = short_line(next, text_end, surely_fit);
+      if (line && at + line <= limit) {
+        next += line;
+        at += line - 1;
+        word = SIZE_MAX;
+        continue;
+      }
+    }
+    if (next >= text_end)
       break;
+    size_t bytes = 1;
+    uint32_t character = (unsigned char)*next;
+    if (character >= 0x80)
+      character = utf8_decode(next, (size_t)(text_end - next), &bytes);
+    next += bytes ? bytes : 1;
     if (character == '\n') {
       x = 0.0f;
       word = SIZE_MAX;
@@ -96,7 +139,7 @@ static bool find_breaks(Buffer *buffer, Font *plain, float width, size_t start,
       word_x = x;
     }
   }
-  rope_iter_destroy(&text);
+  free(text);
   return ok;
 }
 

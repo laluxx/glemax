@@ -3,6 +3,7 @@
 #include "visit.h"
 #include "minibuf.h"
 #include "kmacro.h"
+#include "tables.h"
 #include "vertico.h"
 #include "buffer.h"
 #include "buffer_edit.h"
@@ -366,7 +367,9 @@ static void quit_unless(const char *input) {
     lisp_throw("quit", LISP_NIL);
 }
 
-static Lisp lisp_read_file_name(Lisp prompt, Lisp directory) {
+/* (read-file-name--read PROMPT &optional DIRECTORY INITIAL); completion.el
+ * makes `read-file-name' of it. */
+static Lisp lisp_read_file_name(Lisp prompt, Lisp directory, Lisp initial) {
   if (!lisp_is_string(prompt))
     lisp_wrong_type_arg("read-file-name", 1, prompt);
   char *prompt_text = lisp_to_locale_string(prompt);
@@ -408,6 +411,14 @@ static Lisp lisp_read_file_name(Lisp prompt, Lisp directory) {
       }
     }
   }
+  if (lisp_is_string(initial)) {
+    char *whole;
+    if (asprintf(&whole, "%s%s", initial_directory ? initial_directory : "",
+                 lisp_c_string(initial)) < 0)
+      abort();
+    free(initial_directory);
+    initial_directory = whole;
+  }
   char *input = read_from_minibuffer_with_completion_display(
       prompt_text ? prompt_text : "File: ", initial_directory, completion,
       LISP_NIL, history, MINIBUFFER_COMPLETION_FILE_MARGINALIA);
@@ -420,6 +431,17 @@ static Lisp lisp_read_file_name(Lisp prompt, Lisp directory) {
   Lisp result = lisp_from_locale_string(input ? input : "");
   free(input);
   return result;
+}
+
+/* This name is known before completion.el, which has what it does. */
+static Lisp read_file_name(Lisp prompt, Lisp directory, Lisp standard,
+                           Lisp must_match, Lisp initial, Lisp predicate) {
+  Lisp arguments[] = {prompt, directory, standard, must_match, initial,
+                      predicate};
+  for (int i = 0; i < 6; i++)
+    if (!arguments[i])
+      arguments[i] = LISP_NIL;
+  return lisp_call_named("read-file-name-default", 6, arguments);
 }
 
 /* The minibuffer used to obtain this map from the legacy script layer.  The
@@ -1002,9 +1024,31 @@ static Lisp completion_query(GlemaxCompletionAction action, Lisp string,
                              Lisp collection, Lisp predicate) {
   Lisp result = NULL;
   monad_error_t error = {0};
+  /* A function can also be given by its name. */
+  if (lisp_is_symbol(collection) && !lisp_nil_p(collection)) {
+    bool bound = false;
+    Lisp function = lisp_lookup(lisp_symbol_name(collection), &bound);
+    if (bound && lisp_is_procedure(function)) {
+      result = completion_query(action, string, function, predicate);
+      lisp_drop(&function);
+      return result;
+    }
+    lisp_drop(&function);
+  }
+  Lisp keys = NULL;
+  if (lisp_is_host_ref(collection, "hash-table")) {
+    if (action == GLEMAX_COMPLETION_TEST && !lisp_is_true(predicate) &&
+        lisp_is_string(string))
+      return lisp_bool(lisp_hash_table_has(
+          collection, lisp_c_string(string),
+          lisp_get_bool("completion-ignore-case", false)));
+    collection = keys = lisp_hash_table_keys(collection, predicate);
+    predicate = LISP_NIL;
+  }
   monad_status_t status = glemax_completion(
       lisp_space(), action, string, collection, predicate,
       lisp_get_bool("completion-ignore-case", false), &result, &error);
+  lisp_drop(&keys);
   if (status != MONAD_OK)
     lisp_misc_error("completion", error.message, LISP_NIL);
   return result;
@@ -2618,6 +2662,13 @@ char *read_from_minibuffer_with_completion_display(
   MinibufferCompletionDisplay previous_display = completion_display;
   completion_display = display;
   completion_history = hist;
+  static LispBindingCache table_binding, predicate_binding;
+  Lisp outer_table = lisp_lookup("minibuffer-completion-table", NULL),
+       outer_predicate = lisp_lookup("minibuffer-completion-predicate", NULL);
+  lisp_c_define_cached(&table_binding, "minibuffer-completion-table",
+                       lisp_own(collection));
+  lisp_c_define_cached(&predicate_binding, "minibuffer-completion-predicate",
+                       lisp_own(predicate));
 
   // Read from minibuffer with history
   char *result =
@@ -2630,6 +2681,10 @@ char *read_from_minibuffer_with_completion_display(
   completion_predicate = LISP_NIL;
   completion_history = NULL;
   completion_display = previous_display;
+  lisp_c_define_cached(&table_binding, "minibuffer-completion-table",
+                       outer_table ? outer_table : lisp_own(LISP_NIL));
+  lisp_c_define_cached(&predicate_binding, "minibuffer-completion-predicate",
+                       outer_predicate ? outer_predicate : lisp_own(LISP_NIL));
 
   return result;
 }
@@ -3181,6 +3236,8 @@ static Buffer *find_file(const char *filename) {
     {
       TRACE_SCOPE(TRACE_FILE_READ);
       contents = read_entire_file(absolute_path, &file_len);
+      if (contents)
+        file_len = hide_zeros(&contents, file_len);
     }
     if (contents) {
       {
@@ -4268,8 +4325,8 @@ static Lisp lisp_minibuffer_exit_input(void) {
   return LISP_UNSPECIFIED;
 }
 
-static Lisp lisp_minibuffer_fitting_lines(void) {
-  return lisp_from_int(minibuffer_fitting_lines());
+static Lisp lisp_minibuffer_rows_left(void) {
+  return lisp_from_int(minibuffer_rows_left());
 }
 
 static Lisp lisp_minibuffer_completion_index(void) {
@@ -4550,7 +4607,8 @@ void init_minibuf_bindings(void) {
   lisp_c_define_gsubr("read-from-minibuffer-with-library-completion", 3, 2, 0,
                       lisp_read_from_minibuffer_with_library_completion);
 
-  lisp_c_define_gsubr("read-file-name", 1, 1, 0, lisp_read_file_name);
+  lisp_c_define_gsubr("read-file-name", 1, 5, 0, read_file_name);
+  lisp_c_define_gsubr("read-file-name--read", 1, 2, 0, lisp_read_file_name);
   lisp_c_define_gsubr("file-name-completion", 3, 0, 0,
                       lisp_file_name_completion);
   lisp_c_define_gsubr("execute-extended-command", 0, 0, 0,
@@ -4635,8 +4693,8 @@ void init_minibuf_bindings(void) {
                       lisp_minibuffer_set_completion_render_function);
   lisp_c_define_gsubr("minibuffer-exit-input", 0, 0, 0,
                       lisp_minibuffer_exit_input);
-  lisp_c_define_gsubr("minibuffer-fitting-lines", 0, 0, 0,
-                      lisp_minibuffer_fitting_lines);
+  lisp_c_define_gsubr("minibuffer-rows-left", 0, 0, 0,
+                      lisp_minibuffer_rows_left);
   lisp_c_define_gsubr("minibuffer-completion-index", 0, 0, 0,
                       lisp_minibuffer_completion_index);
   lisp_c_define_gsubr("minibuffer-completion-total", 0, 0, 0,

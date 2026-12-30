@@ -93,8 +93,7 @@
            (or (hl-todo--contains-face? face (car value))
                (hl-todo--contains-face? face (cdr value))))))
 
-(define (hl-todo--clear)
-  "Remove hl-todo's face contribution, preserving unrelated faces."
+(define (hl-todo--clear-faces)
   (let ([pos 0] [limit (buffer-size-current)])
     (while (< pos limit)
       (let* ([owned (get-text-property pos 'hl-todo-owned-face)]
@@ -105,6 +104,10 @@
           (remove-text-properties pos (+ pos 1)
                                   '(hl-todo-owned-face))))
       (set! pos (+ pos 1)))))
+
+(define (hl-todo--clear)
+  "Remove hl-todo's face contribution, preserving unrelated faces."
+  (undo--silently hl-todo--clear-faces))
 
 (define (hl-todo--regexp)
   "Build a POSIX extended regexp for the keyword alternatives."
@@ -134,7 +137,7 @@
             (find (cdr items)))))])
     (find hl-todo-keyword-faces)))
 
-(define (hl-todo--add-face start end face)
+(define (hl-todo--put-face start end face)
   (let ([pos start])
     (while (< pos end)
       (let* ([old (get-text-property pos 'face)]
@@ -144,6 +147,9 @@
           (put-text-property pos (+ pos 1) 'hl-todo-owned-face face))
         (put-text-property pos (+ pos 1) 'face new))
       (set! pos (+ pos 1)))))
+
+(define (hl-todo--add-face start end face)
+  (undo--silently (lambda () (hl-todo--put-face start end face))))
 
 (define (hl-todo--word-character? character)
   (and (not (nil? character))

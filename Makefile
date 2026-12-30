@@ -270,6 +270,7 @@ test-monad-source: $(TARGET)
 	@"$(GLEMAX_BIN)" --batch --load tests/emacs-lisp-more.el
 	@"$(GLEMAX_BIN)" --batch --load tests/eval-defvar.mon | grep -F "ok: defvar"
 	@"$(GLEMAX_BIN)" --batch --load tests/isearch-invisible.el
+	@"$(GLEMAX_BIN)" --batch --load tests/undo-list-published.el
 	@GLEMAX_COMPILE=1 "$(GLEMAX_BIN)" --batch --load tests/compiled-division.el 2>/dev/null | grep -F "ok: compiled division"
 	@"$(GLEMAX_BIN)" --batch --load tests/overlays.mon
 	@"$(GLEMAX_BIN)" --batch --load tests/kill-buffer-previous.mon

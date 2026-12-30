@@ -2263,7 +2263,21 @@ static Lisp lisp_defface_impl(Lisp name, Lisp spec, Lisp docstring) {
   return LISP_UNSPECIFIED;
 }
 
+/* FACE has no attributes, until it is defined again. */
+static Lisp forget_face(Lisp name) {
+  char *text = lisp_to_c_string(name);
+  int id = text ? face_id_from_name(text) : -1;
+  free(text);
+  Face *face = id >= 0 ? get_face(id) : NULL;
+  if (face) {
+    face_clear_attributes(face);
+    face_record_definition(face);
+  }
+  return lisp_own(LISP_NIL);
+}
+
 void init_face_bindings(void) {
+  lisp_c_define_gsubr("face--forget", 1, 0, 0, forget_face);
   lisp_c_define_gsubr("make-face", 1, 0, 0, lisp_make_face);
   lisp_c_define_gsubr("set-face-foreground!", 2, 0, 0,
                       lisp_set_face_foreground);

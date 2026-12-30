@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /* The list of ITEMS, which are released, before TAIL. */
 static Lisp list_from(LispVec *items, Lisp tail) {
@@ -27,6 +28,7 @@ Lisp vector_create(size_t count, Lisp const *items) {
   if (!vector)
     abort();
   vector->count = count;
+  vector->record = false;
   for (size_t i = 0; i < count; i++)
     vector->items[i] = items ? items[i] : lisp_own(LISP_NIL);
   return lisp_intern_host_ref("vector", vector, 1);
@@ -48,10 +50,19 @@ bool vector_equal(Lisp a, Lisp b) {
   Vector *left = vector_of(a), *right = vector_of(b);
   if (!left || !right || left->count != right->count)
     return false;
-  for (size_t i = 0; i < left->count; i++)
-    if (!lisp_equal(left->items[i], right->items[i]))
-      return false;
-  return true;
+  if (left == right)
+    return true;
+  static int depth;
+  if (depth >= 200) {
+    depth = 0;
+    lisp_misc_error("equal", "Stack overflow in equal", LISP_NIL);
+  }
+  depth++;
+  bool same = left->record == right->record;
+  for (size_t i = 0; same && i < left->count; i++)
+    same = lisp_equal(left->items[i], right->items[i]);
+  depth--;
+  return same;
 }
 
 static Lisp vector(Lisp list) {
@@ -61,6 +72,21 @@ static Lisp vector(Lisp list) {
   Lisp result = vector_create(items.count, items.items);
   free(items.items);
   return result;
+}
+
+static Lisp as_record(Lisp result) {
+  vector_of(result)->record = true;
+  return result;
+}
+
+static Lisp record(Lisp items) { return as_record(vector(items)); }
+
+/* Its argument; the compiler does not look through this. */
+static Lisp value_itself(Lisp value) { return lisp_own(value); }
+
+static Lisp recordp(Lisp value) {
+  Vector *it = vector_of(value);
+  return lisp_bool(it && it->record);
 }
 
 static int64_t index_of(const char *function, Lisp array, Lisp index,
@@ -116,7 +142,10 @@ static Lisp aset(Lisp array, Lisp index, Lisp value) {
   return lisp_own(value);
 }
 
-static Lisp vectorp(Lisp value) { return lisp_bool(lisp_is_vector(value)); }
+static Lisp vectorp(Lisp value) {
+  Vector *it = vector_of(value);
+  return lisp_bool(it && !it->record);
+}
 
 /// Hash tables
 
@@ -311,6 +340,43 @@ static Lisp hash_table_to_alist(Lisp object) {
   return list;
 }
 
+bool lisp_hash_table_has(Lisp object, const char *name, bool ignore_case) {
+  HashTable *table = table_of("test-completion", 2, object);
+  for (int i = 0; i < table->used; i++) {
+    Lisp key = table->entries[i].key;
+    const char *text = !key                 ? NULL
+                       : lisp_is_string(key) ? lisp_c_string(key)
+                       : lisp_is_symbol(key) ? lisp_symbol_name(key)
+                                             : NULL;
+    if (text && (ignore_case ? strcasecmp(text, name) : strcmp(text, name)) == 0)
+      return true;
+  }
+  return false;
+}
+
+/* The keys that PREDICATE accepts with their values; all if that is nil. */
+Lisp lisp_hash_table_keys(Lisp object, Lisp predicate) {
+  Lisp pairs = lisp_is_true(predicate) ? hash_table_to_alist(object) : NULL;
+  LispVec keys = {0};
+  for (Lisp at = pairs; pairs && lisp_is_cons(at); at = lisp_cdr_borrowed(at)) {
+    Lisp pair = lisp_car_borrowed(at);
+    Lisp arguments[] = {lisp_car_borrowed(pair), lisp_cdr_borrowed(pair)};
+    Lisp accepted = lisp_call(predicate, 2, arguments);
+    if (lisp_is_true(accepted))
+      lisp_vec_push(&keys, lisp_own(arguments[0]));
+    lisp_drop(&accepted);
+  }
+  if (pairs) {
+    lisp_drop(&pairs);
+  } else {
+    HashTable *table = table_of("all-completions", 2, object);
+    for (int i = 0; i < table->used; i++)
+      if (table->entries[i].key)
+        lisp_vec_push(&keys, lisp_own(table->entries[i].key));
+  }
+  return list_from(&keys, LISP_NIL);
+}
+
 /* FUNCTION may change the table. */
 Lisp lisp_hash_map_to_list(Lisp function, Lisp table) {
   Lisp called = lisp_called_function("maphash", function);
@@ -359,7 +425,7 @@ static Lisp sequence_length(Lisp sequence) {
   int64_t count = 0;
   for (; lisp_is_cons(sequence); sequence = lisp_cdr_borrowed(sequence))
     count++;
-  if (!lisp_nil_p(sequence))
+  if (lisp_is_true(sequence))
     lisp_wrong_type_arg("length", 1, sequence);
   return lisp_int(count);
 }
@@ -382,7 +448,7 @@ static void push_elements(LispVec *items, const char *function, int position,
   } else {
     for (; lisp_is_cons(sequence); sequence = lisp_cdr_borrowed(sequence))
       lisp_vec_push(items, lisp_own(lisp_car_borrowed(sequence)));
-    if (!lisp_nil_p(sequence)) {
+    if (lisp_is_true(sequence)) { // The false of Monad is no element either
       lisp_vec_free(items);
       lisp_wrong_type_arg(function, position, sequence);
     }
@@ -460,17 +526,28 @@ char *table_describe(Lisp value, bool display) {
                ? NULL
                : text;
   }
+  /* What is being printed already, as an outer part, is a number. */
+  enum { DEEPEST = 200 };
+  static const Vector *outer[DEEPEST];
+  static int depth;
+  for (int i = 0; i < depth; i++)
+    if (outer[i] == vector)
+      return asprintf(&text, "#%d", i) < 0 ? NULL : text;
+  if (depth == DEEPEST)
+    return strdup("...");
   FILE *out = open_memstream(&text, &size);
   if (!out)
     return NULL;
-  fputc('[', out);
+  outer[depth++] = vector;
+  fputs(vector->record ? "#s(" : "[", out);
   for (size_t i = 0; i < vector->count; i++) {
     char *item = display ? lisp_display_to_string(vector->items[i])
                          : lisp_write_to_string(vector->items[i]);
     fprintf(out, "%s%s", i ? " " : "", item);
     free(item);
   }
-  fputc(']', out);
+  depth--;
+  fputc(vector->record ? ')' : ']', out);
   fclose(out);
   return text;
 }
@@ -483,6 +560,9 @@ void init_table_bindings(void) {
   } functions[] = {
       {"vector", 0, 0, 1, vector},
       {"make-vector", 2, 0, 0, make_vector},
+      {"record", 0, 0, 1, record},
+      {"recordp", 1, 0, 0, recordp},
+      {"elisp--value", 1, 0, 0, value_itself},
       {"vectorp", 1, 0, 0, vectorp},
       {"aref", 2, 0, 0, aref},
       {"aset", 3, 0, 0, aset},

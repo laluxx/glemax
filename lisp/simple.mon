@@ -82,39 +82,6 @@ With argument ARG not nil or 1, move forward ARG - 1 lines first."
         (user-error "Search failed: \"%c\"" char))
       (kill-region start (- (point) direction)))))
 
-(define cycle-spacing--context nil
-  "What `cycle-spacing' found, (BUFFER START POINT-OFFSET SPACES STAGE).")
-
-(defun cycle-spacing (&optional n)
-  "Manipulate whitespace around point in a smart way.
-Repeated calls leave one space, no space, and then the original spacing.
-With argument N, leave N spaces; a negative N deletes newlines too."
-  (interactive "p")
-  (let* ((n (or n 1)) (context cycle-spacing--context)
-         (again (and context (eq last-command 'cycle-spacing)
-                     (eq (car context) (current-buffer))
-                     (= (nth 1 context)
-                        (save-excursion (skip-chars-backward " \t") (point))))))
-    (if (not again)
-        (let* ((set (if (< n 0) " \t\n" " \t"))
-               (start (save-excursion (skip-chars-backward set) (point)))
-               (end (save-excursion (skip-chars-forward set) (point)))
-               (text (buffer-substring start end)))
-          (setq cycle-spacing--context
-                (list (current-buffer) start (- (point) start) text 1))
-          (goto-char start)
-          (delete-region start end)
-          (insert (make-string (abs n) ?\s)))
-      (let ((start (nth 1 context)) (text (nth 3 context)))
-        (delete-region start (save-excursion (skip-chars-forward " \t") (point)))
-        (if (= (nth 4 context) 1)
-            (setq cycle-spacing--context
-                  (list (car context) start (nth 2 context) text 2))
-          (insert text)
-          (goto-char (+ start (nth 2 context)))
-          (setq cycle-spacing--context nil))))
-    (setq this-command 'cycle-spacing)))
-
 (defun not-modified (&optional arg)
   "Mark current buffer as unmodified, not needing to be saved.
 With prefix ARG, mark buffer as modified, so \\[save-buffer] will save."
@@ -164,7 +131,7 @@ A negative ARG encloses the preceding ARG sexps instead."
   (delete-horizontal-space t)
   (dotimes (i (or arg 1))
     (newline)
-    (indent-according-to-mode)))
+    (funcall 'indent-according-to-mode)))
 
 (defun move-past-close-and-reindent ()
   "Move past next `)', delete indentation before it, then indent after it."
@@ -206,7 +173,7 @@ Puts mark after the inserted text."
         (insert text)
         (goto-char at)
         (when (fboundp mode) (funcall mode)))
-      (when display (display-buffer buffer))
+      (when display (funcall 'display-buffer buffer))
       buffer)))
 
 (defun reindent-then-newline-and-indent ()
@@ -216,10 +183,10 @@ Puts mark after the inserted text."
     (newline)
     (save-excursion
       (goto-char end)
-      (indent-according-to-mode)
+      (funcall 'indent-according-to-mode)
       (goto-char (line-end-position))
       (delete-horizontal-space t))
-    (indent-according-to-mode)))
+    (funcall 'indent-according-to-mode)))
 
 (defun indent-region (start end &optional column)
   "Indent each nonblank line in the region.
@@ -238,28 +205,6 @@ A numeric prefix argument specifies a column: indent each line to that column."
             (set-marker last (point)))))))
   (deactivate-mark))
 
-(define indent-for-tab-command--relative
-  '(fundamental-mode text-mode) "Modes where TAB goes to the next indent point.")
-
-(defun indent-for-tab-command (&optional arg)
-  "Indent the current line or region, or insert a tab, as appropriate.
-If the region is active, indent all the lines in it.
-In a program, indent the line as its major mode does; in Python, repeating
-this moves the line one level out.
-In text, go to the next indent point of the line above."
-  (interactive "P")
-  (cond ((mark-active?) (indent-region (region-beginning) (region-end)))
-        ((memq major-mode indent-for-tab-command--relative)
-         (indent-relative))
-        ((and (eq major-mode 'python-mode)
-              (eq last-command 'indent-for-tab-command)
-              (<= (current-column) (current-indentation)))
-         (let ((column (- (current-indentation) python-indent-offset)))
-           (if (< column 0) (indent-according-to-mode)
-             (indent-line-to column))))
-        (t (indent-according-to-mode)
-           (when (< (current-column) (current-indentation))
-             (back-to-indentation)))))
 (defun tab-to-tab-stop ()
   "Insert spaces or tabs to next defined tab-stop column."
   (interactive)
@@ -407,7 +352,7 @@ sequence."
             (erase-buffer)
             (insert output)
             (goto-char (point-min)))
-          (display-buffer buffer))
+          (funcall 'display-buffer buffer))
       (message "%s" text))))
 
 (defun shell-command--report (status output)
@@ -476,7 +421,7 @@ The output appears in the buffer `*Async Shell Command*'."
       (with-current-buffer buffer
         (%buffer-set-read-only nil)
         (erase-buffer))
-      (display-buffer buffer)
+      (funcall 'display-buffer buffer)
       (setq async-shell-command--jobs
             (cons (list (shell-command--start command directory) name command)
                   async-shell-command--jobs))
@@ -672,13 +617,14 @@ The defun visible is the one that contains point or follows point."
   "Offer to save each buffer, then kill this process.
 With prefix ARG, silently save all file-visiting buffers, then kill."
   (interactive "P")
-  (save-some-buffers arg)
+  (funcall 'save-some-buffers arg)
   (when (run-hook-with-args-until-failure 'kill-emacs-query-functions)
   (let ((left (filter (lambda (buffer) (and (buffer-file-name buffer)
                                             (buffer-modified-p buffer)))
                       (buffer-list))))
     (when (and (or (null left)
                    (yes-or-no-p "Modified buffers exist; exit anyway? "))
+               (funcall 'process--exit-query)
                (or (null confirm-kill-emacs)
                    (funcall confirm-kill-emacs "Really exit Emacs? ")))
       (kill-emacs)))))

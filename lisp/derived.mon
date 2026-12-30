@@ -17,22 +17,24 @@
   (let* ([parent-call
           (syntax-list
            (syntax-symbol (syntax-symbol-text parent-mode)))]
-         [quoted-mode
-          (syntax-list (syntax-symbol "quote")
-                       (syntax-symbol (syntax-symbol-text mode)))]
+         [own-body (quote (begin . body))]
+         ;; Not one template: what is substituted there is a value, and the
+         ;; call of the parent would not be made.
          [expanded-body
-          (syntax-list-tail
-           (quote
-             (begin
-               docstring
-               (interactive "")
-               (derived-mode--begin)
-               (kill-all-local-variables)
-               parent-call
-               (setq-impl (quote major-mode) quoted-mode)
-               (setq-impl (quote mode-name) name)
-               (begin . body)
-               (derived-mode--end quoted-mode))))])
+          (syntax-list
+           docstring
+           (syntax-list (syntax-symbol "interactive") "")
+           (syntax-list (syntax-symbol "derived-mode--begin"))
+           (syntax-list (syntax-symbol "kill-all-local-variables"))
+           parent-call
+           (syntax-list (syntax-symbol "setq-impl")
+                        (syntax-list (syntax-symbol "quote") (syntax-symbol "major-mode"))
+                        (syntax-quote mode))
+           (syntax-list (syntax-symbol "setq-impl")
+                        (syntax-list (syntax-symbol "quote") (syntax-symbol "mode-name"))
+                        name)
+           own-body
+           (syntax-list (syntax-symbol "derived-mode--end") (syntax-quote mode)))])
     (syntax-list
      (syntax-symbol "begin")
      (syntax-list

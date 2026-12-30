@@ -1,5 +1,6 @@
 /* The mark, the mark ring of each buffer, and the global one, as in Emacs's
  * simple.el. */
+#include "kmacro.h"
 #include "marks.h"
 #include "edit.h"
 #include "lisp.h"
@@ -42,7 +43,7 @@ void push_mark(size_t position, bool quiet, bool activate) {
   buffer->region.mark = (ssize_t)position;
   if (!global_count || global_ring[0]->buffer != buffer)
     ring_push(global_ring, &global_count, marker_at(buffer, position));
-  if (!quiet && !selected_frame->wm.minibuffer_active)
+  if (!quiet && !selected_frame->wm.minibuffer_active && !kmacro_executing())
     message("Mark set");
   if (activate || !lisp_get_bool("transient-mark-mode", false))
     buffer->region.active = true;

@@ -179,7 +179,6 @@
 (keymap-global-set "M-:" eval-expression)
 (keymap-global-set "C-g" keyboard-quit)
 (keymap-global-set "C-c C-c" kill-glemax)
-(keymap-global-set "C-x C-c" kill-glemax)
 (keymap-global-set "C-x C-e" eval-last-sexp)
 (keymap-global-set "C-x C-b" eval-buffer)
 (keymap-global-set "C-j" newline)
@@ -420,11 +419,10 @@ completion operation."
 
 (define file-name-history '())
 
-(define undo-limit 80000)
-(define undo-strong-limit 120000)
-(define undo-outer-limit 12000000)
+(define undo-limit 160000)
+(define undo-strong-limit 240000)
+(define undo-outer-limit 24000000)
 (define undo-ask-before-discard f)
-(define undo-auto-amalgamate-enabled t)
 
 (define kill-glemax-hook f "Hook run when kill-glemax is called.
 
@@ -558,67 +556,9 @@ When -1, put the region around the last copy.")
 
 
 
-(define split-height-threshold 40 "Minimum height for splitting windows sensibly.
-If this is an integer, `split-window-sensibly' may split a window
-vertically only if it has at least this many lines.  If this is
-f, `split-window-sensibly' is not allowed to split a window
-vertically.  If, however, a window is the only window on its
-frame, or all the other ones are dedicated,
-`split-window-sensibly' may split it vertically disregarding the
-value of this variable.")
-
-
-(define split-width-threshold 160 "Minimum width for splitting windows sensibly.
-If this is an integer, `split-window-sensibly' may split a window
-horizontally only if it has at least this many columns.  If this
-is f, `split-window-sensibly' is not allowed to split a window
-horizontally.")
-
-
-(define split-window-preferred-direction 'longest "The first direction tried when Emacs needs to split a window.
-This variable controls in which order `split-window-sensibly' will try
-to split the window.  That order specially matters when both dimensions
-of the frame are long enough to be split according to
-`split-width-threshold' and `split-height-threshold'.
-If set to `vertical', `split-window-sensibly' tries to split vertically
-first and then horizontally.
-If set to `horizontal' it does the opposite.
-If set to `longest' (the default), the first direction tried depends on
-the frame shape: in landscape orientation it will be like `horizontal',
-but in portrait it will be like `vertical'.  In other words, the longest
-of the two dimension is split first.
-
-If both `split-width-threshold' and `split-height-threshold' cannot be
-satisfied, it will fallback to split vertically.
-
-See `split-window-preferred-function' for more control of the splitting
-strategy.")
-
-
-
-(define split-window-preferred-function 'split-window-sensibly "Function called by `display-buffer' routines to split a window.
-This function is called with a window as single argument and is
-supposed to split that window and return the new window.  If the
-window can (or shall) not be split, it is supposed to return nil.
-The default is to call the function `split-window-sensibly' which
-tries to split the window in a way which seems most suitable.
-You can customize the options `split-height-threshold' and/or
-`split-width-threshold' in order to have `split-window-sensibly'
-prefer either vertical or horizontal splitting.
-
-If you set this to any other function, bear in mind that the
-`display-buffer' routines may call this function two times.  The
-argument of the first call is the largest window on its frame.
-If that call fails to return a live window, the function is
-called again with the least recently used window as argument.  If
-that call fails too, `display-buffer' will use an existing window
-to display its buffer.
-
-The window selected at the time `display-buffer' was invoked is
-still selected when this function is called.  Hence you can
-compare the window argument with the value of `selected-window'
-if you intend to split the selected window instead or if you do
-not want to split the selected window.")
+;; Split only what is really large.
+(setq split-height-threshold 40)
+(setq split-width-threshold 160)
 
 
 
@@ -1165,9 +1105,11 @@ file or an AppImage runs by itself, and others with what their #! line names."
   (let ((file (or (dired--current-file-full-path)
                   (user-error "No file on this line"))))
     (when (file-directory? file) (user-error "%s is a directory" file))
-    (compile--run (laluxx/dired--build-run-command file)
-                  (file-name-directory file)
-                  (format "*run: %s*" (file-name-nondirectory file)))))
+    (let ((command (laluxx/dired--build-run-command file)))
+      (setq default-directory (file-name-directory file))
+      (funcall 'compilation-start command nil
+               (lambda (mode)
+                 (format "*run: %s*" (file-name-nondirectory file)))))))
 (define-key dired-mode-map "r" 'laluxx/dired-run-file-at-point)
 
 ;; Saving a file in a new directory creates that directory.
@@ -1263,6 +1205,62 @@ file or an AppImage runs by itself, and others with what their #! line names."
 (vertico-mode 1)
 (define-key vertico-minibuffer-mode-map "C-c n" vertico-last)
 (define-key vertico-minibuffer-mode-map "C-c p" vertico-first)
+
+;;; Completion at point
+
+(setq tab-always-indent 'complete)
+(setq corfu-cycle t)
+(setq corfu-auto t)
+(setq corfu-scroll-margin 5)
+(setq corfu-bar-width 0.3)
+(setq corfu-margin-formatters '(nerd-icons-corfu-formatter))
+(corfu-history-mode 1)
+(corfu-popupinfo-mode 1)
+(global-corfu-mode 1)
+(set-face-attribute 'corfu-current nil :background "#2a2931" :weight 'bold)
+(set-face-attribute 'corfu-annotations nil :foreground "#615B75")
+(set-face-attribute 'corfu-border nil :background "#2a2931")
+(set-face-attribute 'corfu-bar nil :background "#9587DD")
+
+;;; Compilation
+
+;; MORE IS.. MORE :)
+(setq compilation-buffer-name-function
+      (lambda (mode)
+        (generate-new-buffer-name (concat "*" (downcase mode) "*"))))
+(setq compilation-scroll-output t)
+(setq compilation-ask-about-save nil)
+(setq compilation-max-output-line-length nil)
+(add-hook 'compilation-filter-hook 'ansi-color-compilation-filter) ; Interpret ANSI as colors
+(add-hook 'compilation-mode-hook (lambda () (set (make-local-variable 'truncate-lines) t)))
+(add-hook 'compilation-mode-hook 'compilation-diff-font-lock)
+
+(defun laluxx/save-and-set-compile ()
+  "Save the current buffer if in a `prog-mode', and compile interactively."
+  (interactive)
+  (when (derived-mode-p 'prog-mode)
+    (save-buffer))
+  (call-interactively 'compile))
+
+(global-set-key (kbd "C-x C-c") 'laluxx/save-and-set-compile)
+(global-set-key (kbd "C-x c") 'recompile)
+
+(defun laluxx/compilation-close ()
+  "Kill the buffer of the compilation, and its window."
+  (interactive)
+  (kill-buffer)
+  (delete-window))
+(define-key compilation-mode-map (kbd "C-d") 'laluxx/compilation-close)
+
+;;; Xref
+
+(defun laluxx/recenter-after-xref-if-paren (&rest _)
+  "Show all of the definition that was jumped to."
+  (when (looking-at "(")
+    (let ((end (save-excursion (ignore-errors (forward-sexp 1)) (point))))
+      (unless (pos-visible-in-window-p end)
+        (recenter-top-bottom 0)))))
+(add-hook 'xref-after-jump-hook 'laluxx/recenter-after-xref-if-paren t)
 
 
 

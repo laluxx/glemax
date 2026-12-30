@@ -208,14 +208,17 @@
            [(pair? old) (cons face old)]
            [else (list face old)]))))
 
-(defun rainbow-mode--put-range (start end face)
-  "Apply FACE to every character in the half-open range START..END."
+(defun rainbow-mode--put-each (start end face)
   (let ([pos start])
     (while (< pos end)
       (rainbow-mode--put pos face)
       (set! pos (+ pos 1)))))
 
-(define (rainbow-mode--clear-range start end)
+(defun rainbow-mode--put-range (start end face)
+  "Apply FACE to every character in the half-open range START..END."
+  (undo--silently (lambda () (rainbow-mode--put-each start end face))))
+
+(define (rainbow-mode--clear-each start end)
   (let ([pos start] [limit end])
     (while (< pos limit)
       (let* ([old (get-text-property pos 'face)]
@@ -225,6 +228,9 @@
         (unless (equal? old new)
           (put-text-property pos finish 'face new))
         (set! pos (if (> finish pos) finish (+ pos 1)))))))
+
+(define (rainbow-mode--clear-range start end)
+  (undo--silently (lambda () (rainbow-mode--clear-each start end))))
 
 (defun rainbow-mode--clear ()
   (rainbow-mode--clear-range 0 (buffer-size-current)))

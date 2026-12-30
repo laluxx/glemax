@@ -1,3 +1,4 @@
+#include "popup.h"
 #include "event_loop.h"
 #include "line_numbers.h"
 #include "visit.h"
@@ -101,8 +102,6 @@ Buffer *buffer_create(const char *name) {
   textprop_store_init(&buffer->props);
   buffer->ts_state = NULL;
   buffer->markers = NULL;
-  buffer->edit_transaction_depth = 0;
-  buffer->edit_transaction_changed = false;
 
   buffer->newline_cache.newline_positions = NULL;
   buffer->newline_cache.count = 0;
@@ -643,7 +642,6 @@ void append_to_buffer(Buffer *target, size_t start, size_t end) {
   size_t insert_pos = rope_char_length(target->rope);
   size_t old_point = target->pt;
   size_t inserted_chars = 0;
-  undo_record_position(target, old_point);
   bool changed = buffer_edit_insert(
       target, insert_pos, text, bytes_copied,
       BUFFER_EDIT_RECORD_UNDO | BUFFER_EDIT_CHECK_READ_ONLY, &inserted_chars);
@@ -1385,13 +1383,47 @@ static float draw_deleted_shader_event(Buffer *buffer,
   return total_advance;
 }
 
+/* An icon that is wider than it says.  It waits until the backgrounds that it
+ * reaches over are there. */
+static struct {
+  Font *font;
+  uint32_t character;
+  float x, y, end;
+  Color color;
+} wide_glyph;
+
+/* Before anything is drawn at X in the line at Y; everything is after it if X
+ * is infinite. */
+static inline void draw_wide_glyph_before(float x, float y) {
+  if (!wide_glyph.font || (y == wide_glyph.y && x < wide_glyph.end && x > wide_glyph.x))
+    return;
+  Font *font = wide_glyph.font;
+  wide_glyph.font = NULL;
+  character_ex(font, wide_glyph.character, wide_glyph.x, wide_glyph.y,
+               wide_glyph.color, NULL);
+}
+
 // (no Lisp calls — uses pre-resolved g_ul config)
 static float draw_character_with_face(
     uint32_t ch, float x, float y, Face *face, Font *font, Color fg_color,
     bool draw_underline, Color underline_color, bool draw_strike_through,
     Color strike_through_color, const ObsFaceShaderData *shader_data) {
   (void)face;
-  float advance = character_ex(font, ch, x, y, fg_color, shader_data);
+  Character *drawn = ch >= 0x2000 && !shader_data ? font_get_character(font, ch)
+                                                  : NULL;
+  float advance;
+  if (drawn && (float)(drawn->bl + drawn->bw) > drawn->ax + 1) {
+    draw_wide_glyph_before(INFINITY, y);
+    advance = drawn->ax;
+    wide_glyph.font = font;
+    wide_glyph.character = ch;
+    wide_glyph.x = x;
+    wide_glyph.y = y;
+    wide_glyph.end = x + (float)(drawn->bl + drawn->bw);
+    wide_glyph.color = fg_color;
+  } else {
+    advance = character_ex(font, ch, x, y, fg_color, shader_data);
+  }
 
   if (draw_underline) {
     Character *ci = font_get_character(font, ch);
@@ -1967,6 +1999,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
           : buf_len;
 
   size_t look_for_hidden = visibility.used ? i : SIZE_MAX;
+  const size_t popup_anchor = popup_anchor_in(win);
 
   size_t next_run_end =
       face_run_end < display_run_end ? face_run_end : display_run_end;
@@ -2025,6 +2058,8 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
       }
       if (!rope_iter_next_char(&iter, &ch))
         break;
+      if (i == popup_anchor)
+        popup_note_anchor(x);
 
       if (!deletion_event_drawn && buffer->shader_delete_event &&
           i == buffer->shader_delete_event->start) {
@@ -2519,6 +2554,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
         }
 
         if (y + current_line_height > window_bottom && y < window_top) {
+          draw_wide_glyph_before(draw_x, draw_y);
 
           if (needs_bg &&
               (!at_cursor || !draw_box_cursor || !buffer->cursor.visible)) {
@@ -2769,6 +2805,7 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
     flush_box_span(box_span_start_x, box_span_y, box_span_width,
                    box_span_height, box_span_color, box_line_thickness,
                    box_span_no_left, false);
+  draw_wide_glyph_before(INFINITY, 0);
   rope_iter_destroy(&iter);
 
   // Emit empty-line fringe indicators for visual lines below the buffer end.
@@ -2812,6 +2849,9 @@ void draw_buffer(Buffer *buffer, Window *win, float start_x, float start_y) {
 
   buffer->cursor.x = cursor_x;
   buffer->cursor.y = cursor_y;
+  if (cursor_found && win == selected_frame->wm.selected)
+    popup_note_cursor(cursor_x, cursor_y, cursor_height);
+
   if (!cursor_found) {
     renderer2D_clear_clip_rect();
     return;

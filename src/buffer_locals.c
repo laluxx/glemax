@@ -336,6 +336,8 @@ void set_default(Lisp symbol, Lisp value) {
 Lisp default_value(Lisp symbol) {
   const char *name = lisp_is_symbol(symbol) ? lisp_symbol_name(symbol) : NULL;
   LocalVariable *variable = local_variable(symbol);
+  if (variable)
+    buffer_locals_enter(); // The cell may still be that of another buffer
   examine(variable);
   if (variable && variable->loaded && variable->default_value)
     return lisp_own(variable->default_value);

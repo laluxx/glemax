@@ -247,6 +247,13 @@ static Lisp lisp_marker_buffer(Lisp obj) {
   return marker->buffer ? get_or_make_buffer_object(marker->buffer) : LISP_NIL;
 }
 
+/* Emacs takes the nearest position that BUFFER has. */
+static size_t position_within(const Buffer *buffer, Lisp position) {
+  int64_t at = lisp_c_int(position);
+  int64_t end = buffer ? (int64_t)rope_char_length(buffer->rope) : 0;
+  return (size_t)(at < 0 ? 0 : at > end ? end : at);
+}
+
 static Lisp lisp_set_marker(Lisp obj, Lisp position, Lisp buffer_obj) {
   marker_reap_finalized();
   Marker *marker = lisp_to_marker(obj);
@@ -273,12 +280,7 @@ static Lisp lisp_set_marker(Lisp obj, Lisp position, Lisp buffer_obj) {
     }
     buffer = buffer_from_lisp_checked(buffer_obj);
   }
-  size_t pos = lisp_to_size_t(position);
-  size_t limit = buffer ? rope_char_length(buffer->rope) : 0;
-  if (pos > limit)
-    lisp_throw("args-out-of-range",
-               lisp_list_2(position, lisp_from_size_t(limit)));
-  marker_set(marker, buffer, pos);
+  marker_set(marker, buffer, position_within(buffer, position));
   return lisp_own(obj);
 }
 
@@ -306,12 +308,7 @@ static Lisp lisp_copy_marker(Lisp source, Lisp insertion_type) {
     if (src->buffer)
       marker_set(copy, src->buffer, src->position);
   } else if (lisp_is_integer(source)) {
-    size_t pos = lisp_to_size_t(source);
-    size_t limit = rope_char_length(current_buffer->rope);
-    if (pos > limit)
-      lisp_throw("args-out-of-range",
-                 lisp_list_2(source, lisp_from_size_t(limit)));
-    marker_set(copy, current_buffer, pos);
+    marker_set(copy, current_buffer, position_within(current_buffer, source));
   } else {
     marker_destroy(copy);
     lisp_wrong_type_arg("copy-marker", 1, source);

@@ -77,14 +77,31 @@ and `magic-mode-alist', which determines modes based on file contents.")
         (setq mode (cdr entry))))
     mode))
 
+(defun set-auto-mode--at-end ()
+  "Return the mode that the local variables at the end of the file name."
+  (save-excursion
+    (goto-char (point-max))
+    (let ((case-fold-search t))
+      (if (and (search-backward "Local Variables:" (max (point-min) (- (point-max) 3000)) t)
+               (re-search-forward "^.*\\bmode:[ \t]*\\([-+a-z0-9]+\\)" nil t))
+          (let* ((name (downcase (match-string 1)))
+                 (mode (intern (if (string-suffix-p "-mode" name) name
+                                 (concat name "-mode")))))
+            (if (and (fboundp mode) (not (string-search "minor-mode" name))) mode nil))
+        nil))))
+
 (defun set-auto-mode ()
   "Select major mode appropriate for current buffer.
 A -*- mode -*- line decides, then a `#!' line by `interpreter-mode-alist',
 then the file name by `auto-mode-alist'."
   (when (buffer-file-name)
-    (funcall (or (set-auto-mode--named) (set-auto-mode--interpreter)
+    (funcall (or (set-auto-mode--named) (set-auto-mode--at-end)
+                 (set-auto-mode--interpreter)
                  (set-auto-mode--by-name (buffer-file-name))
                  'fundamental-mode))
+    (condition-case problem (funcall 'hack-local-variables 'no-mode)
+      (error (message "File mode specification error: %s"
+                      (error-message-string problem))))
     t))
 
 (defun normal-mode (&optional find-file)

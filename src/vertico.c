@@ -1,3 +1,4 @@
+#include "candidates.h"
 #include "vertico.h"
 #include "faces.h"
 #include "frame.h"
@@ -19,7 +20,6 @@ static struct {
   /* Results for INPUT.  Candidates omit the first BASE bytes of it. */
   char *input;
   size_t base;
-  Lisp candidates; // Owned list of strings
   char **names;    // The same strings, for access by index
   Lisp *rows;      // The text of those that were shown, or NULL
   int64_t rows_column;
@@ -53,27 +53,6 @@ static char *candidate_text(Lisp item) {
   if (lisp_is_string(item))
     return lisp_to_locale_string(item);
   return lisp_is_symbol(item) ? strdup(lisp_symbol_name(item)) : NULL;
-}
-
-/* Every word of PATTERN occurs in NAME, in any order.  A word without
- * capitals ignores case. */
-static bool matches_words(const char *name, const char *pattern) {
-  for (;;) {
-    pattern += strspn(pattern, " ");
-    size_t length = strcspn(pattern, " ");
-    if (!length)
-      return true;
-    bool exact_case = false;
-    for (size_t i = 0; i < length; i++)
-      exact_case = exact_case || isupper((unsigned char)pattern[i]);
-    const char *at = name;
-    while (*at && (exact_case ? strncmp(at, pattern, length)
-                              : strncasecmp(at, pattern, length)) != 0)
-      at++;
-    if (!*at)
-      return false;
-    pattern += length;
-  }
 }
 
 /* Orderless is asked for in `completion-styles', as in Emacs. */
@@ -175,40 +154,77 @@ static void sort_candidates(Candidate *candidates, int total,
   free(history);
 }
 
-static void move_to_front(Candidate *candidates, int total, const char *name) {
+/* What the table has for QUERY, sorted.  It is kept for the next keys: they
+ * only choose from it. */
+typedef struct Found {
+  char *query;
+  char **names;
+  int count;
+} Found;
+
+static Found found_all, found_exactly;
+
+static void forget_found(Found *found) {
+  for (int i = 0; i < found->count; i++)
+    free(found->names[i]);
+  free(found->names);
+  free(found->query);
+  *found = (Found){0};
+}
+
+static void find(Found *found, const char *input, size_t length, size_t base) {
+  if (found->query && strlen(found->query) == length &&
+      memcmp(found->query, input, length) == 0)
+    return;
+  forget_found(found);
+  found->query = strndup(input, length);
+  Lisp matches = minibuffer_completion_matches(found->query);
+  int capacity = (int)lisp_length(matches);
+  Candidate *candidates =
+      malloc(((size_t)capacity + 1) * sizeof(*candidates));
+  found->names = malloc(((size_t)capacity + 1) * sizeof(char *));
+  if (!candidates || !found->names)
+    abort();
+  for (Lisp tail = matches; lisp_is_pair(tail);
+       tail = lisp_cdr_borrowed(tail)) {
+    char *name = candidate_text(lisp_car_borrowed(tail));
+    if (name)
+      candidates[found->count++] =
+          (Candidate){.name = name, .length = strlen(name), .rank = INT_MAX};
+  }
+  lisp_drop(&matches);
+  sort_candidates(candidates, found->count, input, base);
+  for (int i = 0; i < found->count; i++)
+    found->names[i] = candidates[i].name;
+  free(candidates);
+}
+
+/* Those of FOUND with the words of PATTERN; the strings stay its own. */
+static char **choose(const Found *found, const char *pattern, int *total) {
+  char **names = malloc(((size_t)found->count + 1) * sizeof(char *));
+  if (!names)
+    abort();
+  *total = 0;
+  for (int i = 0; i < found->count; i++)
+    if (!*pattern || candidate_has_words(found->names[i], pattern))
+      names[(*total)++] = found->names[i];
+  return names;
+}
+
+static void move_to_front(char **names, int total, const char *name) {
   for (int i = 1; i < total; i++)
-    if (strcmp(candidates[i].name, name) == 0) {
-      Candidate found = candidates[i];
-      memmove(candidates + 1, candidates, (size_t)i * sizeof(*candidates));
-      candidates[0] = found;
+    if (strcmp(names[i], name) == 0) {
+      char *found = names[i];
+      memmove(names + 1, names, (size_t)i * sizeof(*names));
+      names[0] = found;
       return;
     }
 }
 
-/* Collect what matches INPUT; ORDERLESS matches the words after BASE. */
-static Candidate *match_candidates(const char *input, size_t base,
-                                   bool orderless, int *total) {
-  char *query = orderless ? strndup(input, base) : strdup(input);
-  Lisp matches = minibuffer_completion_matches(query ? query : "");
-  free(query);
-  int capacity = (int)lisp_length(matches);
-  Candidate *candidates =
-      capacity ? malloc((size_t)capacity * sizeof(*candidates)) : NULL;
-  *total = 0;
-  for (Lisp tail = matches; candidates && lisp_is_pair(tail);
-       tail = lisp_cdr_borrowed(tail)) {
-    char *name = candidate_text(lisp_car_borrowed(tail));
-    if (!name)
-      continue;
-    if (orderless && !matches_words(name, input + base)) {
-      free(name);
-      continue;
-    }
-    candidates[(*total)++] =
-        (Candidate){.name = name, .length = strlen(name), .rank = INT_MAX};
-  }
-  lisp_drop(&matches);
-  return candidates;
+/* Whether INPUT may be entered. */
+static bool input_is_valid(const char *input, char **names, int total) {
+  return (total && !vertico.base && strcmp(names[0], input) == 0) ||
+         minibuffer_completion_test(input);
 }
 
 static void forget_rows(void) {
@@ -221,15 +237,10 @@ static void free_results(void) {
   forget_rows();
   free(vertico.rows);
   vertico.rows = NULL;
-  for (int i = 0; i < vertico.total; i++)
-    free(vertico.names[i]);
   free(vertico.names);
   free(vertico.input);
-  if (vertico.candidates)
-    lisp_drop(&vertico.candidates);
   vertico.names = NULL;
   vertico.input = NULL;
-  vertico.candidates = NULL;
   vertico.total = 0;
 }
 
@@ -257,59 +268,47 @@ static void update_candidates(void) {
   size_t base = slash ? (size_t)(slash - input) + 1 : 0;
   const char *field = input + base;
 
+  char *selected = vertico.locked && vertico.index >= 0
+                       ? strdup(vertico.names[vertico.index])
+                       : NULL;
+  bool prompt_locked = vertico.locked && vertico.index < 0;
   int total = 0;
-  Candidate *candidates = NULL;
-  if (*field && orderless_style())
-    candidates = match_candidates(input, base, true, &total);
-  if (!total) {
-    free(candidates);
-    candidates = match_candidates(input, base, false, &total);
+  char **names = NULL;
+  if (orderless_style()) {
+    find(&found_all, input, base, base);
+    names = choose(&found_all, field, &total);
   }
-  if (total)
-    sort_candidates(candidates, total, input, base);
+  if (!total) {
+    free(names);
+    find(&found_exactly, input, strlen(input), base);
+    names = choose(&found_exactly, "", &total);
+  }
   if (completion->initial && *completion->initial)
-    move_to_front(candidates, total, completion->initial);
+    move_to_front(names, total, completion->initial);
   if (*field) {
     size_t length = strlen(field);
     char *directory = completion->directory ? malloc(length + 2) : NULL;
     if (directory) {
       memcpy(directory, field, length);
       memcpy(directory + length, "/", 2);
-      move_to_front(candidates, total, directory);
+      move_to_front(names, total, directory);
       free(directory);
     }
-    move_to_front(candidates, total, field);
+    move_to_front(names, total, field);
   }
 
-  char *selected = vertico.locked && vertico.index >= 0
-                       ? strdup(vertico.names[vertico.index])
-                       : NULL;
-  bool prompt_locked = vertico.locked && vertico.index < 0;
   free_results();
   vertico.input = input;
   vertico.base = base;
-  vertico.names = total ? malloc((size_t)total * sizeof(char *)) : NULL;
-  vertico.total = vertico.names ? total : 0;
-  vertico.candidates = lisp_own(LISP_NIL);
+  vertico.names = names;
+  vertico.total = total;
   int locked = -1;
-  for (int i = total - 1; i >= 0; i--) {
-    if (!vertico.names) {
-      free(candidates[i].name);
-      continue;
-    }
-    vertico.names[i] = candidates[i].name;
-    if (selected && strcmp(selected, candidates[i].name) == 0)
+  for (int i = 0; selected && locked < 0 && i < total; i++)
+    if (strcmp(selected, names[i]) == 0)
       locked = i;
-    Lisp name = lisp_from_locale_string(candidates[i].name);
-    Lisp list = lisp_cons(name, vertico.candidates);
-    lisp_drop(&name);
-    lisp_drop(&vertico.candidates);
-    vertico.candidates = list;
-  }
-  free(candidates);
   free(selected);
 
-  bool valid = minibuffer_completion_test(input);
+  bool valid = input_is_valid(input, names, total);
   bool prompt_first = preselects("prompt");
   vertico.allow_prompt =
       !preselects("no-prompt") &&
@@ -442,6 +441,8 @@ void vertico_clear(void) {
 
 void vertico_reset(void) {
   free_results();
+  forget_found(&found_all);
+  forget_found(&found_exactly);
   vertico.base = 0;
   vertico.index = -1;
   vertico.allow_prompt = vertico.locked = vertico.rendered = false;
@@ -556,10 +557,19 @@ static void style_line_ends(Buffer *buffer, size_t start) {
  * minibuffer being current. */
 static void call_renderer(Buffer *buffer, size_t end) {
   Lisp input = lisp_from_locale_string(vertico.input);
+  Lisp names = lisp_own(LISP_NIL);
+  for (int i = vertico.total; i-- > 0;) {
+    Lisp name = lisp_from_locale_string(vertico.names[i]);
+    Lisp list = lisp_cons(name, names);
+    lisp_drop(&name);
+    lisp_drop(&names);
+    names = list;
+  }
   Lisp state =
-      lisp_list_4(input, vertico.candidates, lisp_from_int(vertico.index),
+      lisp_list_4(input, names, lisp_from_int(vertico.index),
                   lisp_from_int(vertico.total));
   lisp_drop(&input);
+  lisp_drop(&names);
   Buffer *saved_buffer = current_buffer;
   size_t saved_point = buffer->pt;
   current_buffer = buffer;
@@ -652,7 +662,7 @@ static bool make_rows(int first, int end) {
 /* Insert the visible rows at START, the end of BUFFER, at once. */
 static bool insert_rows(Buffer *buffer, size_t start) {
   int count = lisp_get_int("vertico-count", 10);
-  int fitting = minibuffer_fitting_lines() - 1;
+  int fitting = minibuffer_rows_left();
   count = count > 0 ? count : 10;
   count = count < fitting ? count : fitting;
   count = count > 1 ? count : 1;
@@ -741,6 +751,7 @@ void vertico_render(void) {
   buffer_set(lisp_from_locale_symbol("truncate-lines"),
              lisp_from_bool((float)buffer->pt < 0.8f * columns), buffer);
 
+  minibuffer_rows_left(); // It remembers this while there are rows
   if (vertico.total) {
     vertico.rendered_start = end;
     vertico.rendered = true;

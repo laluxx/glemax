@@ -333,23 +333,6 @@ static bool edit_is_read_only(Buffer *buffer, size_t pos, size_t delete_chars,
   return true;
 }
 
-void buffer_edit_transaction_begin(Buffer *buffer) {
-  if (!buffer)
-    return;
-  if (buffer->edit_transaction_depth++ == 0)
-    buffer->edit_transaction_changed = false;
-}
-
-void buffer_edit_transaction_end(Buffer *buffer) {
-  if (!buffer || !buffer->edit_transaction_depth)
-    return;
-  if (--buffer->edit_transaction_depth == 0) {
-    if (buffer->edit_transaction_changed && buffer->undo_state)
-      buffer->undo_state->boundary_needed = true;
-    buffer->edit_transaction_changed = false;
-  }
-}
-
 bool buffer_edit_replace(Buffer *buffer, size_t pos, size_t delete_chars,
                          const char *insert_text, size_t insert_bytes,
                          unsigned flags,
@@ -414,8 +397,7 @@ bool buffer_edit_replace(Buffer *buffer, size_t pos, size_t delete_chars,
   size_t delete_bytes;
   char *deleted_text = NULL;
   bool record_undo_delete = (flags & BUFFER_EDIT_RECORD_UNDO) && delete_chars &&
-                            buffer->undo_state && buffer->undo_state->enabled &&
-                            !buffer->undo_state->in_progress;
+                            undo_enabled(buffer);
   bool has_treesit = buffer->ts_state && buffer->ts_state->tree;
   delete_byte_start = 0;
   delete_byte_end = 0;
@@ -450,15 +432,10 @@ bool buffer_edit_replace(Buffer *buffer, size_t pos, size_t delete_chars,
 
   if (flags & BUFFER_EDIT_RECORD_UNDO) {
     TRACE_SCOPE(TRACE_EDIT_UNDO);
-    /* The transaction keeps boundary_needed false until its outermost
-     * end.  Outside a transaction this closes the previous command's
-     * undo unit before recording the new edit. */
-    undo_boundary_if_needed(buffer);
     if (record_undo_delete) {
-      ssize_t undo_pos =
-          (buffer->pt >= delete_end) ? -(ssize_t)pos : (ssize_t)pos;
-      undo_record_delete_owned(buffer, deleted_text, delete_bytes, undo_pos);
+      undo_record_delete(buffer, deleted_text, delete_bytes, delete_chars, pos);
       deleted_text = NULL;
+      buffer->modified = true; /* The insertion is not the first change. */
     }
     if (insert_chars)
       undo_record_insert(buffer, pos, pos + insert_chars);
@@ -577,12 +554,6 @@ bool buffer_edit_replace(Buffer *buffer, size_t pos, size_t delete_chars,
     buffer->last_edit_insert_chars = insert_chars;
     buffer->last_edit_delete_chars = delete_chars;
     buffer->modified = true;
-    if (buffer->undo_state && (flags & BUFFER_EDIT_RECORD_UNDO)) {
-      if (buffer->edit_transaction_depth)
-        buffer->edit_transaction_changed = true;
-      else
-        buffer->undo_state->boundary_needed = true;
-    }
   }
   {
     TRACE_SCOPE(TRACE_EDIT_CURSOR_BLINK);

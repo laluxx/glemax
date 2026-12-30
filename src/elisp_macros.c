@@ -21,6 +21,10 @@ static const struct {
     {"pop", 1, "(prog1 (car $1) (setf $1 (cdr $1)))"},
     {"cl-callf", 2, "(setf $2 (funcall $1 $2 $@3))"},
     {"cl-callf2", 3, "(setf $3 (funcall $1 $2 $3 $@4))"},
+    {"with-current-buffer-window", 3,
+     "(let ((buffer# (elisp--temp-buffer $1))) (dlet ((standard-output "
+     "buffer#)) (prog1 (with-current-buffer buffer# $@4) "
+     "(elisp--show-temp-buffer buffer# $2))))"},
     {"add-to-list", 2, "(elisp--add-to-list $1 $2 $@3)"},
     {"defsubst", 2, "(defun $1 $2 $@3)"},
     {"define-inline", 2, "(defun $1 $2 $@3)"},
@@ -34,8 +38,10 @@ static const struct {
      "(let ((old# (syntax-table))) (unwind-protect (progn (set-syntax-table $1)"
      " $@2) (set-syntax-table old#)))"},
     {"with-silent-modifications", 0,
-     "(let ((old# (buffer-modified-p)) (inhibit-read-only t)) (unwind-protect "
-     "(progn $@1) (unless old# (restore-buffer-modified-p nil))))"},
+     "(let ((old# (buffer-modified-p)) (undo# buffer-undo-list) "
+     "(inhibit-read-only t)) (setq buffer-undo-list t) (unwind-protect "
+     "(progn $@1) (setq buffer-undo-list undo#) "
+     "(unless old# (restore-buffer-modified-p nil))))"},
     {"save-current-buffer", 0, "(with-current-buffer (current-buffer) $@1)"},
     {"save-selected-window", 0,
      "(let ((old# (selected-window))) (unwind-protect (progn $@1) "
@@ -52,13 +58,24 @@ static const struct {
      "(with-output-to-temp-buffer $1 "
      "(with-current-buffer standard-output $@2))"},
     {"with-output-to-string", 0,
-     "(with-temp-buffer (dlet ((standard-output (current-buffer))) $@1) "
-     "(buffer-string))"},
+     "(let ((buffer# (generate-new-buffer \" *string-output*\" t))) "
+     "(unwind-protect (progn (dlet ((standard-output buffer#)) $@1) "
+     "(with-current-buffer buffer# (buffer-string))) (kill-buffer buffer#)))"},
     {"with-eval-after-load", 1, "(elisp--after-load $1 (lambda () $@2))"},
     {"combine-after-change-calls", 0, "(progn $@1)"},
     {"combine-change-calls", 2, "(progn $@3)"},
     {"with-local-quit", 0, "(progn $@1)"},
-    {"atomic-change-group", 0, "(progn $@1)"},
+    {"cl-progv", 2,
+     "(let* ((names# $1) (values# $2) (old# (mapcar (lambda (name#) "
+     "(cons name# (and (boundp name#) (symbol-value name#)))) names#))) "
+     "(unwind-protect (progn (while names# (set (car names#) (car values#)) "
+     "(setq names# (cdr names#)) (setq values# (cdr values#))) $@3) "
+     "(dolist (each# old#) (set (car each#) (cdr each#)))))"},
+    {"atomic-change-group", 0,
+     "(let ((group# (prepare-change-group)) (done# nil)) (unwind-protect "
+     "(progn (activate-change-group group#) (prog1 (progn $@1) "
+     "(setq done# t))) (if done# (accept-change-group group#) "
+     "(cancel-change-group group#))))"},
     {"with-memoization", 1, "(or $1 (setf $1 (progn $@2)))"},
     {"cl-assert", 1,
      "(unless $1 (signal 'cl-assertion-failed (list '$1)))"},
@@ -85,13 +102,31 @@ static const struct {
      "(let ((go# t)) (while go# (if-let* $1 (progn $@2) (setq go# nil))))"},
     {"named-let", 2, "(elisp-named-let $1 $2 $@3)"},
     {"define-obsolete-function-alias", 2, "(defalias $1 $2)"},
-    {"define-obsolete-variable-alias", 2, "nil"},
+    {"define-obsolete-variable-alias", 2, "(defvaralias $1 $2)"},
     {"make-obsolete", 1, "nil"},
     {"make-obsolete-variable", 1, "nil"},
     {"define-icon", 1, "(elisp--define-icon '$1 '$3)"},
     {"defvar-keymap", 1, "(elisp-keymap $1 $@2)"},
     {"setq-default", 2, "(set-default '$1 $2)"},
     {"easy-menu-define", 1, "nil"},
+    {"oref", 2, "(slot-value $1 '$2)"},
+    {"oset", 3, "(set-slot-value $1 '$2 $3)"},
+    {"condition-case-unless-debug", 2, "(condition-case $1 $2 $@3)"},
+    {"minibuffer-with-setup-hook", 1,
+     "(elisp--with-setup-hook $1 (lambda () $@2))"},
+    {"setopt", 2, "(customize-set-variable '$1 $2)"},
+    {"with-connection-local-variables", 0, "(progn $@1)"},
+    {"with-connection-local-variables-1", 0, "(progn $@1)"},
+    {"add-function", 3, "(elisp--add-function $1 (elisp-function-place $2) $3)"},
+    {"remove-function", 2,
+     "(elisp--remove-function (elisp-function-place $1) $2)"},
+    {"cl-with-gensyms", 1, "(elisp-with-symbols $1 $@2)"},
+    {"with-undo-amalgamate", 0,
+     "(let ((group# (prepare-change-group))) (unwind-protect (progn "
+     "(activate-change-group group#) $@1) (accept-change-group group#) "
+     "(undo-amalgamate-change-group group#)))"},
+    {"without-restriction", 0, "(save-restriction (widen) $@1)"},
+    {"with-restriction", 2, "(save-restriction (narrow-to-region $1 $2) $@3)"},
 };
 
 /// Small ones
@@ -103,6 +138,29 @@ static Node *setq_local(Node *form) {
         result, TEMPLATE("(progn (make-local-variable '$1) (setq $1 $2))",
                          form->items[i], form->items[i + 1]));
   return node_progn(result);
+}
+
+/* What `add-function' may change: (local VARIABLE), (var VARIABLE), VARIABLE */
+static Node *function_place(Node *form) {
+  Node *place = form->items[1];
+  if (node_is_call(place, "local"))
+    return TEMPLATE("(list $1 t)", place->items[1]);
+  if (node_is_call(place, "var"))
+    return TEMPLATE("(list '$1 nil)", place->items[1]);
+  if (node_is_call(place, "symbol-function"))
+    return TEMPLATE("(list $1 'function)", place->items[1]);
+  if (place->kind == NODE_LIST)
+    return TEMPLATE("(list (lambda () $1) (lambda (value#) (setf $1 value#)))",
+                    place);
+  return TEMPLATE("(list '$1 nil)", place);
+}
+
+static Node *with_symbols(Node *form) {
+  Node *bindings = node_nil();
+  for (int i = 0; i < form->items[1]->count; i++)
+    bindings = node_append(bindings, TEMPLATE("($1 (gensym '$1))",
+                                              form->items[1]->items[i]));
+  return TEMPLATE("(let $1 $@2)", bindings, node_rest(form, 2));
 }
 
 static Node *step(Node *form, const char *operator) {
@@ -434,8 +492,6 @@ static Node *structure_option(Node *options, const char *name) {
   return NULL;
 }
 
-/* The slots of the structure NAME, which other files may include, are in a
- * constant. */
 static Node *cl_defstruct(Node *form) {
   Node *options = form->items[1];
   Node *name = options->kind == NODE_LIST ? options->items[0] : options;
@@ -446,6 +502,20 @@ static Node *cl_defstruct(Node *form) {
   if (at < form->count && form->items[at]->kind == NODE_STRING)
     at++;
   Node *slots = node_nil();
+  Node *include = structure_option(options, ":include");
+  if (include) {
+    slots = elisp_structure_slots(include->items[1]->text);
+    for (int i = 2; i < include->count; i++) { /* Another default */
+      Node *slot = include->items[i];
+      for (int j = 0; j < slots->count; j++)
+        if (node_is(slot->kind == NODE_LIST ? slot->items[0] : slot,
+                    (slots->items[j]->kind == NODE_LIST
+                         ? slots->items[j]->items[0]
+                         : slots->items[j])
+                        ->text))
+          slots->items[j] = slot;
+    }
+  }
   for (; at < form->count; at++)
     slots = node_append(slots, form->items[at]);
   char prefix[256];
@@ -458,7 +528,9 @@ static Node *cl_defstruct(Node *form) {
                  ? conc->items[1]->text
                  : "");
 
-  Node *result = node_nil();
+  elisp_note_structure(name->text, slots);
+  Node *result = TEMPLATE("((elisp--define-structure '$1 '$2 '$3))", name,
+                          include ? include->items[1] : node_nil(), slots);
   Node *names = node_nil(), *keys = node_nil();
   int index = tagged;
   for (int i = 0; i < slots->count; i++, index++) {
@@ -482,7 +554,7 @@ static Node *cl_defstruct(Node *form) {
                            node_number(index)));
   }
   Node *values = tagged ? TEMPLATE("('$1 $@2)", name, names) : names;
-  Node *make = TEMPLATE("($1 $@2)", node_symbol(list ? "list" : "vector"),
+  Node *make = TEMPLATE("($1 $@2)", node_symbol(list ? "list" : tagged ? "record" : "vector"),
                         values);
   bool standard = true;
   for (int i = 1; i < options->count; i++) {
@@ -517,8 +589,7 @@ static Node *cl_defstruct(Node *form) {
     Node *predicate = structure_option(options, ":predicate");
     result = node_append(
         result,
-        TEMPLATE("(defun $1 (object) (and (vectorp object) "
-                 "(> (length object) 0) (eq (aref object 0) '$2)))",
+        TEMPLATE("(defun $1 (object) (elisp--structure-p object '$2))",
                  predicate && predicate->count > 1
                      ? predicate->items[1]
                      : node_format("%s-p", name->text),
@@ -531,6 +602,215 @@ static Node *cl_defstruct(Node *form) {
                          copier ? copier->items[1]
                                 : node_format("copy-%s", name->text)));
   return node_progn(result);
+}
+
+/// Generic functions
+
+/* What a method or generic function is called: of (setf NAME), whose first
+ * parameter is the value, that is last here. */
+static Node *generic_name(Node *name) {
+  return node_is_call(name, "setf")
+             ? node_format("%s--set", name->items[1]->text)
+             : name;
+}
+
+static Node *value_last(Node *name, Node *parameters) {
+  if (!node_is_call(name, "setf"))
+    return parameters;
+  return node_append(node_rest(parameters, 1), parameters->items[0]);
+}
+
+/* (cl-defmethod NAME [:extra TEXT] [QUALIFIER] PARAMETERS BODY...) */
+static Node *cl_defmethod(Node *form) {
+  Node *name = generic_name(form->items[1]);
+  Node *qualifier = node_nil(), *extra = node_nil();
+  int at = 2;
+  for (; at < form->count && form->items[at]->kind != NODE_LIST &&
+         !node_is_nil(form->items[at]);
+       at++)
+    if (node_is(form->items[at], ":extra"))
+      extra = form->items[++at];
+    else
+      qualifier = form->items[at];
+  if (at >= form->count)
+    elisp_fail("Invalid method: %s", name->text);
+  Node *given = value_last(form->items[1], form->items[at++]);
+  Node *parameters = node_nil(), *types = node_nil(), *context = node_nil();
+  bool required = true;
+  for (int i = 0; i < given->count; i++) {
+    Node *parameter = given->items[i];
+    if (node_is(parameter, "&context")) {
+      for (; i + 1 < given->count && given->items[i + 1]->kind == NODE_LIST; i++)
+        context = node_append(context,
+                              TEMPLATE("(cons $1 '$2)",
+                                       given->items[i + 1]->items[0],
+                                       given->items[i + 1]->items[1]));
+      continue;
+    }
+    if (parameter->kind == NODE_SYMBOL && parameter->text[0] == '&')
+      required = false;
+    if (!required || parameter->kind != NODE_LIST) {
+      parameters = node_append(parameters, parameter);
+      if (required)
+        types = node_append(types, node_symbol("t"));
+      continue;
+    }
+    parameters = node_append(parameters, parameter->items[0]);
+    types = node_append(types, parameter->count > 1 ? parameter->items[1]
+                                                    : node_symbol("t"));
+  }
+  Node *doc = node_nil();
+  if (at + 1 < form->count && form->items[at]->kind == NODE_STRING)
+    doc = form->items[at++];
+  Node *body = node_rest(form, at);
+  Node *function;
+  if (node_mentions(body, "cl-call-next-method") ||
+      node_mentions(body, "cl-next-method-p"))
+    function = TEMPLATE(
+        "(cl-function (lambda (next# $@1) (cl-flet "
+        "((cl-call-next-method (&rest given) (apply next# given)) "
+        "(cl-next-method-p () (funcall next# 'elisp--next-method-p))) $@2)))",
+        parameters, body);
+  else
+    function = TEMPLATE("(cl-function (lambda (_next $@1) $@2))", parameters,
+                        body);
+  return TEMPLATE("(progn $8 "
+                  "(elisp--add-method '$1 '($2 $3) $4 $5 $6 $7))",
+                  name, qualifier, types,
+                  context->count
+                      ? TEMPLATE("(lambda () (list $@1))", context)
+                      : node_nil(),
+                  function, doc, extra,
+                  elisp_has_generic(name->text)
+                      ? node_nil()
+                      : TEMPLATE("(defun $1 (&rest arguments) "
+                                 "(elisp--call-generic '$1 arguments))",
+                                 name));
+}
+
+/* (cl-defgeneric NAME PARAMETERS [DOC] [(declare ...)] [(:method ...)]...
+ *   DEFAULT-BODY...) */
+static Node *cl_defgeneric(Node *form) {
+  Node *name = generic_name(form->items[1]);
+  Node *doc = node_nil(), *methods = node_nil(), *body = node_nil();
+  int at = 3;
+  if (at < form->count && form->items[at]->kind == NODE_STRING)
+    doc = form->items[at++];
+  for (; at < form->count; at++) {
+    Node *item = form->items[at];
+    if (node_is_call(item, ":method"))
+      methods = node_append(methods, TEMPLATE("(cl-defmethod $1 $@2)",
+                                              form->items[1],
+                                              node_rest(item, 1)));
+    else if (node_is_call(item, ":documentation"))
+      doc = item->items[1];
+    else if (node_is_call(item, "declare") ||
+             node_is_call(item, ":argument-precedence-order"))
+      continue;
+    else if (item->kind == NODE_SYMBOL && item->text[0] == ':')
+      at++;
+    else
+      body = node_append(body, item);
+  }
+  if (body->count)
+    methods = node_append(methods, TEMPLATE("(cl-defmethod $1 $2 $@3)",
+                                            form->items[1], form->items[2],
+                                            body));
+  elisp_note_generic(name->text);
+  return TEMPLATE("(progn (defun $1 (&rest arguments) $2 "
+                  "(elisp--call-generic '$1 arguments)) $@3)",
+                  name, doc, methods);
+}
+
+/// Classes
+
+/* (defclass NAME (PARENT...) ((SLOT :initarg KEY :initform FORM ...)...)
+ *   [DOC] [OPTION VALUE]...): kept as a structure with accessors by hand */
+static Node *defclass(Node *form) {
+  Node *slots = node_nil(), *more = node_nil();
+  Node *name = form->items[1];
+  for (int i = 0; form->count > 3 && i < form->items[3]->count; i++) {
+    Node *slot = form->items[3]->items[i];
+    if (slot->kind != NODE_LIST)
+      slot = node_list(1, &slot);
+    Node *key = node_nil(), *value = node_nil();
+    for (int j = 1; j + 1 < slot->count; j += 2) {
+      Node *option = slot->items[j], *with = slot->items[j + 1];
+      if (node_is(option, ":initarg"))
+        key = with;
+      else if (node_is(option, ":initform"))
+        value = with;
+      else if (node_is(option, ":accessor") || node_is(option, ":reader"))
+        more = node_append(
+            more, TEMPLATE("(cl-defmethod $1 ((object $2)) "
+                           "(slot-value object '$3))",
+                           with, name, slot->items[0]));
+      if (node_is(option, ":accessor") || node_is(option, ":writer"))
+        more = node_append(
+            more, TEMPLATE("(cl-defmethod $1 ((object $2) value) "
+                           "(set-slot-value object '$3 value))",
+                           node_format("%s--set", with->text), name,
+                           slot->items[0]));
+    }
+    slots = node_append(slots, TEMPLATE("(list '$1 '$2 (lambda () $3))",
+                                        slot->items[0], key, value));
+  }
+  return TEMPLATE("(progn (elisp--define-class '$1 '$2 (list $@3)) "
+                  "(defun $4 (object) (elisp--structure-p object '$1)) "
+                  "(defun $1 (&rest slots) "
+                  "(apply #'make-instance '$1 slots)) $@5)",
+                  name, form->items[2], slots, node_format("%s-p", name->text),
+                  more);
+}
+
+/* (cl-deftype NAME PARAMETERS BODY...) */
+static Node *cl_deftype(Node *form) {
+  return TEMPLATE("(put '$1 'cl-deftype-handler "
+                  "(cl-function (lambda $2 $@3)))",
+                  form->items[1], form->items[2], node_rest(form, 3));
+}
+
+/* (with-slots (SLOT | (VARIABLE SLOT)...) OBJECT BODY...) */
+static Node *with_slots(Node *form) {
+  Node *object = node_unique("object"), *places = node_nil();
+  for (int i = 0; i < form->items[1]->count; i++) {
+    Node *slot = form->items[1]->items[i];
+    bool renamed = slot->kind == NODE_LIST;
+    places = node_append(
+        places, TEMPLATE("($1 (slot-value $2 '$3))",
+                         renamed ? slot->items[0] : slot, object,
+                         renamed ? slot->items[1] : slot));
+  }
+  return TEMPLATE("(let (($1 $2)) (cl-symbol-macrolet $3 $@4))", object,
+                  form->items[2], places, node_rest(form, 3));
+}
+
+/* (cl-symbol-macrolet ((NAME PLACE)...) BODY...) */
+static Node *replace_places(Node *in, Node *places) {
+  if (in->kind == NODE_SYMBOL) {
+    for (int i = 0; i < places->count; i++)
+      if (node_is(in, places->items[i]->items[0]->text))
+        return places->items[i]->items[1];
+    return in;
+  }
+  if (in->kind != NODE_LIST || node_is_call(in, "quote"))
+    return in;
+  Node *result = node_list(in->count, in->items);
+  result->tail = in->tail;
+  result->line = in->line;
+  for (int i = 1; i < in->count; i++)
+    result->items[i] = replace_places(in->items[i], places);
+  if (in->items[0]->kind == NODE_LIST) /* A binding or clause */
+    result->items[0] = replace_places(in->items[0], places);
+  if (node_is_call(in, "setq"))
+    result->items[0] = node_symbol("setf");
+  return result;
+}
+static Node *symbol_macrolet(Node *form) {
+  Node *body = node_nil();
+  for (int i = 2; i < form->count; i++)
+    body = node_append(body, replace_places(form->items[i], form->items[1]));
+  return node_progn(body);
 }
 
 /// Patterns
@@ -660,6 +940,31 @@ static void match(Node *pattern, Node *value, Node **tests, Node **names) {
   } else if (strcmp(head, "cl-type") == 0) {
     *tests = node_append(*tests, TEMPLATE("(cl-typep $1 '$2)", value,
                                           argument));
+  } else if (strcmp(head, "cl-struct") == 0) {
+    *tests = node_append(*tests, TEMPLATE("(cl-typep $1 '$2)", value,
+                                          argument));
+    for (int i = 2; i < pattern->count; i++) {
+      Node *field = pattern->items[i];
+      bool named = field->kind == NODE_LIST;
+      match_part(named && field->count > 1 ? field->items[1]
+                 : named                   ? field->items[0]
+                                           : field,
+                 TEMPLATE("(cl-struct-slot-value '$1 '$2 $3)", argument,
+                          named ? field->items[0] : field, value),
+                 false, tests, names);
+    }
+  } else if (strcmp(head, "map") == 0) {
+    for (int i = 1; i < pattern->count; i++) {
+      Node *entry = pattern->items[i];
+      bool pair = entry->kind == NODE_LIST;
+      Node *key = pair ? entry->items[0] : entry;
+      match_part(pair && entry->count > 1 ? entry->items[1] : key,
+                 key->text && key->text[0] == ':'
+                     ? TEMPLATE("(map-elt $1 $2)", value, key)
+                 : pair ? TEMPLATE("(map-elt $1 $2)", value, key)
+                        : TEMPLATE("(map-elt $1 '$2)", value, key),
+                 false, tests, names);
+    }
   } else if (strcmp(head, "seq") == 0) {
     for (int i = 1; i < pattern->count; i++)
       match_part(pattern->items[i],
@@ -1176,6 +1481,14 @@ static const struct {
     {"pcase-lambda", 1, pcase_lambda},
     {"elisp-pcase-assign", 2, pcase_assign},
     {"elisp-pcase-dolist", 1, pcase_dolist},
+    {"elisp-function-place", 1, function_place},
+    {"elisp-with-symbols", 1, with_symbols},
+    {"cl-defgeneric", 2, cl_defgeneric},
+    {"cl-defmethod", 2, cl_defmethod},
+    {"defclass", 2, defclass},
+    {"with-slots", 2, with_slots},
+    {"cl-deftype", 2, cl_deftype},
+    {"cl-symbol-macrolet", 1, symbol_macrolet},
 };
 
 static const char *current_template;

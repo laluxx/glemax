@@ -806,7 +806,22 @@ static void indent_line_at(size_t position) {
     set_indentation(line, column);
 }
 
-void indent_line_for_mode(void) { indent_line_at(current_buffer->pt); }
+static void indent_line_natively(void) { indent_line_at(current_buffer->pt); }
+
+/* As indent-according-to-mode does, which asks the mode's own function. */
+void indent_line_for_mode(void) {
+  static Lisp variable;
+  lisp_cached_symbol(&variable, "indent-line-function");
+  Lisp function = lisp_variable_ref(variable);
+  const char *name =
+      lisp_is_symbol(function) ? lisp_symbol_name(function) : "prog-indent-line";
+  if (strcmp(name, "prog-indent-line") == 0 ||
+      strncmp(name, "indent-relative", 15) == 0)
+    indent_line_natively();
+  else
+    lisp_drop(&(Lisp){lisp_call_named("indent-according-to-mode", 0, NULL)});
+  lisp_drop(&function);
+}
 
 /// Electric indentation
 
@@ -874,8 +889,8 @@ static Lisp calculate_indentation(void) {
   return column == UNCHANGED ? LISP_NIL : lisp_from_int(column);
 }
 
-static Lisp indent_according_to_mode(void) {
-  indent_line_for_mode();
+static Lisp indent_natively(void) {
+  indent_line_natively();
   return LISP_NIL;
 }
 
@@ -893,7 +908,6 @@ static Lisp indent_lines(Lisp start_value, Lisp end_value) {
   size_t line = line_at(start);
   Parse parse;
   bool parsed = parse_begin(&parse, line);
-  buffer_edit_transaction_begin(current_buffer);
   while (line < end) {
     size_t after = line;
     while (after < buffer_end(current_buffer) &&
@@ -916,7 +930,6 @@ static Lisp indent_lines(Lisp start_value, Lisp end_value) {
     }
     line = after + 1;
   }
-  buffer_edit_transaction_end(current_buffer);
   if (parsed)
     parse_end(&parse);
   return LISP_NIL;
@@ -930,10 +943,7 @@ static Lisp electric_newline(void) {
 
 void init_indent_bindings(void) {
   lisp_c_define_gsubr("calculate-indentation", 0, 0, 0, calculate_indentation);
-  lisp_c_define_gsubr("indent-according-to-mode", 0, 0, 0,
-                      indent_according_to_mode);
-  finish_command("indent-according-to-mode", "",
-                 "Indent line in proper way for current major mode.");
+  lisp_c_define_gsubr("indent-line-natively", 0, 0, 0, indent_natively);
   lisp_c_define_gsubr("indent-region--lines", 2, 0, 0, indent_lines);
   lisp_c_define_gsubr("electric-newline-and-maybe-indent", 0, 0, 0,
                       electric_newline);

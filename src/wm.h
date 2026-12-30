@@ -30,6 +30,7 @@ struct Window {
     Buffer *buffer;
     /* `foreign_generation' of those it showed before, the last one first */
     uint64_t history[WINDOW_HISTORY];
+    uint64_t use_time; // Greater in the windows that were used later
     size_t point;
 
     float x, y;
@@ -73,8 +74,9 @@ struct Window {
 };
 
 typedef struct {
+    uint64_t generation; // `foreign_generation' of the window
     SplitType split_type;
-    float split_ratio;
+    float split_ratio, fixed_size;
     Buffer *buffer;
     size_t point;
     bool is_selected;
@@ -119,6 +121,8 @@ Window* split_root_window_below(int size);
 
 /* A new window for BUFFER along a whole side of the frame, not selected. */
 typedef enum { WINDOW_BELOW, WINDOW_ABOVE, WINDOW_LEFT, WINDOW_RIGHT } WindowSide;
+Window *split_window(Window *window, WindowSide side, float size,
+                     Buffer *buffer);
 Window *split_frame(WindowSide side, Buffer *buffer);
 /* Keep WINDOW, made by `split_frame', this large. */
 void window_fix_lines(Window *window, int lines);
@@ -127,9 +131,8 @@ void window_fix_columns(Window *window, int columns);
 void fit_window_to_buffer(Window *win);
 
 
-bool window_try_horizontal_split(Window *win);
-bool window_try_vertical_split(Window *win);
-Window* split_window_sensibly();
+/* WINDOW is the one that was used last. */
+void window_note_used(Window *window);
 Window* display_buffer(Buffer *buffer);
 
 void delete_window();
@@ -148,7 +151,8 @@ int count_windows();
 Window* get_selected_window();
 Buffer* get_selected_buffer();
 float calculate_minibuffer_height();
-int minibuffer_fitting_lines(void); // How many lines it can grow to
+/* How many lines there is place for below the text of the minibuffer */
+int minibuffer_rows_left(void);
 
 // Layout and rendering
 void wm_recalculate_layout();
@@ -210,7 +214,6 @@ void move_to_window_line_top_bottom();
 
 
 WindowConfiguration save_window_configuration();
-Window* restore_window_recursive(WindowSnapshot *snapshots, int index, Window *parent);
 void restore_window_configuration(WindowConfiguration *config);
 void free_window_configuration(WindowConfiguration *config);
 void recalculate_window_geometry(Window *win);

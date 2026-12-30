@@ -180,4 +180,4 @@ The list is displayed in a buffer named \"*Buffer List*\"."
 (define-key Buffer-menu-mode-map "n" next-line)
 (define-key Buffer-menu-mode-map "p" previous-line)
 (define-key Buffer-menu-mode-map "SPC" next-line)
-(define-key Buffer-menu-mode-map "q" quit-window)
+(define-key Buffer-menu-mode-map "q" 'quit-window)

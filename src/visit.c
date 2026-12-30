@@ -163,6 +163,9 @@ bool visit_may_kill(Buffer *buffer) {
     may = run_hook_until_failure("kill-buffer-query-functions");
   if (may)
     run_hook("kill-buffer-hook");
+  Lisp handle = get_or_make_buffer_object(buffer);
+  lisp_call_if_defined("process--buffer-killed", 1, &handle);
+  lisp_drop(&handle);
   set_buffer(outer);
   return may;
 }

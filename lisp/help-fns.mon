@@ -51,27 +51,22 @@
 
 (define (help-fns--buttonize-mode-name name text)
   (let* ([label (symbol->string name)]
-         [label-length (string-length label)]
-         [text-length (string-length text)]
-         [position 0])
-    (while (<= (+ position label-length) text-length)
-      (if (string=? (substring text position (+ position label-length))
-                    label)
-          (begin
-            (make-text-button
-             position (+ position label-length)
-             'face 'font-lock-function-name-face
-             'help-echo "RET: describe this mode"
-             'action help-fns--visit-mode-button
-             'help-fns-mode-symbol name)
-            (set! position (+ position label-length)))
-          (set! position (+ position 1))))))
+         [regexp (regexp-quote label)]
+         [position (string-match regexp text)])
+    (while position
+      (let ([end (+ position (string-length label))])
+        (make-text-button
+         position end
+         'face 'font-lock-function-name-face
+         'help-echo "RET: describe this mode"
+         'action help-fns--visit-mode-button
+         'help-fns-mode-symbol name)
+        (set! position (string-match regexp text end))))))
 
 (define (help-fns--buttonize-mode-report modes)
-  (unless (nil? modes)
-    (let ([text (buffer-substring 0 (buffer-size))])
-      (help-fns--buttonize-mode-name (car modes) text))
-    (help-fns--buttonize-mode-report (cdr modes))))
+  (let ([text (buffer-substring-no-properties 0 (buffer-size))])
+    (for-each (lambda (mode) (help-fns--buttonize-mode-name mode text))
+              modes)))
 
 (define (help-fns--keymap-lines bindings)
   (if (nil? bindings)

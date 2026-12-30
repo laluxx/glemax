@@ -197,6 +197,57 @@ static int definition_line(const char *name) {
   return 1;
 }
 
+/* TEXT, a definition as the printer writes it, the way the compiler wants it:
+ * with () for an empty parameter list, and 'x for (quote x).  Frees TEXT. */
+static char *for_compiler(char *text) {
+  size_t length = strlen(text), depth = 0;
+  char *result = malloc(length + 1), *to = result;
+  bool *quotes = calloc(length + 1, 1); /* Which open lists are (quote x) */
+  if (!result || !quotes)
+    abort();
+  for (const char *at = text; *at;) {
+    const char *start = at;
+    if (*at == '"') {
+      for (at++; *at && *at != '"';)
+        at += *at == '\\' && at[1] ? 2 : 1;
+      at += *at == '"';
+    } else if (*at == '\\' && at[1]) {
+      at += 2;
+    } else if (strncmp(at, "(quote ", 7) == 0) {
+      quotes[depth++] = true;
+      *to++ = '\'';
+      at += 7;
+      continue;
+    } else if (*at == ')' && depth && quotes[--depth]) {
+      quotes[depth] = false;
+      at++;
+      continue;
+    } else if (*at == '(') {
+      depth++;
+      size_t head = strncmp(at, "(lambda ", 8) == 0  ? 8
+                    : strncmp(at, "(defun ", 7) == 0 ? 7
+                                                     : 0;
+      at += head == 7 ? 7 + strcspn(at + 7, " ()") + 1 : head ? head : 1;
+      if (head && strncmp(at, "nil", 3) == 0 && strchr(" )", at[3])) {
+        memcpy(to, start, (size_t)(at - start));
+        to += at - start;
+        memcpy(to, "()", 2);
+        to += 2;
+        at += 3;
+        continue;
+      }
+    } else {
+      at++;
+    }
+    memcpy(to, start, (size_t)(at - start));
+    to += at - start;
+  }
+  *to = '\0';
+  free(quotes);
+  free(text);
+  return result;
+}
+
 /* FORM is the source of a function, NULL for a variable. */
 static void remember_definition(const char *name, Lisp form) {
   struct Definition *definition = definition_of(name);
@@ -210,7 +261,8 @@ static void remember_definition(const char *name, Lisp form) {
   }
   free(definition->source);
   free(definition->file);
-  definition->source = form ? lisp_write_to_string(form) : NULL;
+  definition->source =
+      form ? for_compiler(lisp_write_to_string(form)) : NULL;
   definition->file = loading_file ? strdup(loading_file) : NULL;
   definition->line = loading_file ? definition_line(name) : 0;
   glemax_monad_image_defined(lisp_monad_image());
@@ -474,6 +526,13 @@ bool interpret_function_takes(const char *name, int count) {
 /* The names visible where a form is: only the symbols count. */
 static bool supported(GlemaxMonadImage *image, Lisp form, Local *scope);
 
+/* (catch True BODY HANDLER), two functions, as Monad has it */
+static bool catches_with_handler(Lisp arguments, size_t count) {
+  Lisp tag = count == 3 ? first(arguments) : NULL;
+  return tag && (named(tag, "True") || tag == LISP_T || lisp_true_p(tag)) &&
+         !lisp_is_cons(tag);
+}
+
 static bool all_supported(GlemaxMonadImage *image, Lisp forms, Local *scope) {
   for (; lisp_is_pair(forms); forms = lisp_cdr_borrowed(forms))
     if (!supported(image, lisp_car_borrowed(forms), scope))
@@ -603,6 +662,8 @@ static bool form_supported(GlemaxMonadImage *image, Lisp form, Local *scope) {
     return count >= 1 && all_supported(image, arguments, scope);
   case FORM_WITH_BUFFER:
   case FORM_CATCH:
+    if (catches_with_handler(arguments, count))
+      return all_supported(image, rest(arguments), scope);
     return count >= 2 && all_supported(image, arguments, scope) &&
            (special_form(head) == FORM_WITH_BUFFER ||
             named(first(first(arguments)), "quote"));
@@ -1230,6 +1291,11 @@ static Lisp evaluate(Lisp form, Local *locals) {
                      thunk(rest(arguments), locals), NULL);
   }
   case FORM_CATCH:
+    if (catches_with_handler(arguments, (size_t)lisp_length(arguments))) {
+      Lisp body = evaluate(first(rest(arguments)), locals);
+      return call_with("catch", lisp_bool(true), body,
+                       evaluate(first(rest(rest(arguments))), locals));
+    }
     return call_with("catch-call", evaluate(first(arguments), locals),
                      thunk(rest(arguments), locals), NULL);
   case FORM_WITH_BUFFER:

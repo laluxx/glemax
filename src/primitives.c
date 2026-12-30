@@ -1,4 +1,6 @@
+#include "util.h"
 #include "file_watch.h"
+#include "subprocess.h"
 #include "marker.h"
 #include "line_numbers.h"
 #include "primitives.h"
@@ -123,13 +125,14 @@ static Lisp set_window_hscroll(Lisp window, Lisp columns) {
   return lisp_from_int(count);
 }
 
-/* What the next minibuffer read returns for empty input, and offers first */
-static Lisp set_minibuffer_default(Lisp value) {
+/* What the next minibuffer read offers first, for empty input, and whether it
+ * takes what isn't among the completions */
+static Lisp set_read_options(Lisp value, Lisp anything) {
   static char *kept;
   free(kept);
   kept = given(value) && lisp_is_string(value) ? strdup(lisp_c_string(value))
                                                : NULL;
-  minibuffer_set_read_options(kept != NULL, kept);
+  minibuffer_set_read_options(given(anything), kept);
   return LISP_NIL;
 }
 
@@ -187,9 +190,10 @@ static Lisp write_text(Lisp text, Lisp path, Lisp append) {
   if (!lisp_is_string(path))
     lisp_wrong_type_arg("write-region", 3, path);
   FILE *file = fopen(lisp_c_string(path), given(append) ? "ae" : "we");
-  const char *bytes = lisp_c_string(text);
-  size_t size = strlen(bytes);
+  char *bytes = strdup(lisp_c_string(text));
+  size_t size = show_zeros(bytes, strlen(bytes));
   bool written = file && fwrite(bytes, 1, size, file) == size;
+  free(bytes);
   if (file && fclose(file))
     written = false;
   if (!written)
@@ -251,6 +255,125 @@ static Lisp set_window_configuration(Lisp configuration) {
   return LISP_T;
 }
 
+/* (split-window WINDOW SIZE SIDE) without the options that Lisp knows: SIZE is
+ * the lines or columns that WINDOW keeps, or if it is negative, those that the
+ * new one gets.  WINDOW can be `frame', for all of them together. */
+static Lisp split_window_primitive(Lisp window, Lisp size, Lisp side) {
+  bool all = lisp_is_symbol(window) && given(window);
+  Window *split = all ? selected_frame->wm.root
+                      : window_arg("split-window", 1, window);
+  if (split->is_minibuffer)
+    lisp_errorf("split-window", "Attempt to split minibuffer window");
+  static const char *const names[] = {[WINDOW_BELOW] = "below",
+                                      [WINDOW_ABOVE] = "above",
+                                      [WINDOW_LEFT] = "left",
+                                      [WINDOW_RIGHT] = "right"};
+  WindowSide where = given(side) ? WINDOW_RIGHT : WINDOW_BELOW;
+  char *name = lisp_is_symbol(side)
+                   ? lisp_to_locale_string(lisp_symbol_to_string(side))
+                   : NULL;
+  for (int i = 0; name && i < 4; i++)
+    if (strcmp(name, names[i]) == 0)
+      where = (WindowSide)i;
+  free(name);
+  bool stacked = where == WINDOW_BELOW || where == WINDOW_ABOVE;
+  float unit = stacked ? selected_frame->line_height
+                       : (float)selected_frame->column_width;
+  float whole = stacked ? split->height : split->width, part = 0;
+  if (given(size)) {
+    int count = lisp_c_int(size);
+    part = count < 0 ? (float)-count * unit : whole - (float)count * unit;
+  }
+  if (whole < 4 * unit || (given(size) && (part < unit || whole - part < unit)))
+    lisp_errorf("split-window", "Window %s too small for splitting",
+                split->buffer->name);
+  Window *selected = selected_frame->wm.selected;
+  if (selected->buffer == current_buffer)
+    selected->point = current_buffer->pt;
+  Window *made = split_window(split, where, part, selected->buffer);
+  if (!made)
+    return LISP_NIL;
+  const Window *model = all ? selected : split;
+  window_show_buffer(made, model->buffer);
+  made->point = model->point;
+  made->scrollx = model->scrollx;
+  made->scrolly = model->scrolly;
+  return get_or_make_window_object(made);
+}
+
+/* (window--delete WINDOW) */
+static Lisp delete_this_window(Lisp window) {
+  Window *dead = window_arg("delete-window", 1, window);
+  if (!dead->parent || dead->is_minibuffer)
+    lisp_errorf("delete-window",
+                "Attempt to delete minibuffer or sole ordinary window");
+  remove_window(dead);
+  return LISP_NIL;
+}
+
+static Lisp window_use_time(Lisp window) {
+  return lisp_from_int(
+      (int64_t)window_arg("window-use-time", 1, window)->use_time);
+}
+
+static Lisp window_bump_use_time(Lisp window) {
+  window_note_used(window_arg("window-bump-use-time", 1, window));
+  return LISP_NIL;
+}
+
+/* A list of the buffers that WINDOW showed before, the last one first. */
+static Lisp window_shown_buffers(Lisp window) {
+  Window *w = window_arg("window-prev-buffers", 1, window);
+  Lisp result = LISP_NIL;
+  for (int i = WINDOW_HISTORY - 1; i >= 0; i--) {
+    Buffer *buffer = w->history[i] ? all_buffers : NULL;
+    while (buffer && buffer->foreign_generation != w->history[i])
+      buffer = buffer->next == all_buffers ? NULL : buffer->next;
+    if (buffer)
+      result = lisp_cons(get_or_make_buffer_object(buffer), result);
+  }
+  return result;
+}
+
+/* (window--edges WINDOW): its left, top, right and bottom in pixels */
+static Lisp window_edges(Lisp window) {
+  Window *w = window_arg("window-edges", 1, window);
+  const int edges[] = {(int)w->x, (int)(selected_frame->height - w->y - w->height),
+                       (int)(w->x + w->width),
+                       (int)(selected_frame->height - w->y)};
+  Lisp result = LISP_NIL;
+  for (int i = 3; i >= 0; i--)
+    result = lisp_cons(lisp_from_int(edges[i]), result);
+  return result;
+}
+
+static Lisp frame_pixel_width(Lisp frame) {
+  (void)frame;
+  return lisp_from_int((int)selected_frame->width);
+}
+
+static Lisp frame_pixel_height(Lisp frame) {
+  (void)frame;
+  return lisp_from_int((int)selected_frame->height);
+}
+
+static Lisp frame_columns(Lisp frame) {
+  (void)frame;
+  return lisp_from_int(
+      (int)(selected_frame->width / selected_frame->column_width));
+}
+
+static Lisp frame_lines(Lisp frame) {
+  (void)frame;
+  return lisp_from_int(
+      (int)(selected_frame->height / selected_frame->line_height));
+}
+
+static Lisp lisp_recursive_edit(void) {
+  recursive_edit();
+  return LISP_NIL;
+}
+
 /// Keys
 
 static Lisp lisp_read_key(Lisp prompt) {
@@ -275,6 +398,7 @@ static Lisp sleep_for(Lisp seconds) {
     nanosleep(&(struct timespec){.tv_nsec = (long)(nap * 1e9)}, NULL);
     left -= nap;
     file_watch_dispatch();
+    subprocess_dispatch();
     Lisp ignored = lisp_call_named("timer-event-handler", 0, NULL);
     lisp_drop(&ignored);
   }
@@ -294,15 +418,26 @@ void init_primitive_bindings(void) {
                       current_window_configuration);
   lisp_c_define_gsubr("set-window-configuration", 1, 0, 0,
                       set_window_configuration);
-  lisp_c_define_gsubr("minibuffer--set-default", 1, 0, 0,
-                      set_minibuffer_default);
+  lisp_c_define_gsubr("window--split", 1, 2, 0, split_window_primitive);
+  lisp_c_define_gsubr("window--delete", 1, 0, 0, delete_this_window);
+  lisp_c_define_gsubr("window-use-time", 0, 1, 0, window_use_time);
+  lisp_c_define_gsubr("window-bump-use-time", 0, 1, 0, window_bump_use_time);
+  lisp_c_define_gsubr("window--shown-buffers", 0, 1, 0, window_shown_buffers);
+  lisp_c_define_gsubr("frame-pixel-width", 0, 1, 0, frame_pixel_width);
+  lisp_c_define_gsubr("frame-pixel-height", 0, 1, 0, frame_pixel_height);
+  lisp_c_define_gsubr("frame-width", 0, 1, 0, frame_columns);
+  lisp_c_define_gsubr("frame-height", 0, 1, 0, frame_lines);
+  lisp_c_define_gsubr("recursive-edit", 0, 0, 0, lisp_recursive_edit);
+  lisp_c_define_gsubr("window--edges", 0, 1, 0, window_edges);
+  lisp_c_define_gsubr("minibuffer--set-read-options", 2, 0, 0,
+                      set_read_options);
   lisp_c_define_gsubr("overwrite-mode--set", 1, 0, 0, set_overwrite);
   lisp_c_define_gsubr("set-window-start", 2, 1, 0, set_window_start);
   lisp_c_define_gsubr("file-readable-p", 1, 0, 0, file_readable);
   lisp_c_define_gsubr("file-writable-p", 1, 0, 0, file_writable);
   lisp_c_define_gsubr("file-executable-p", 1, 0, 0, file_executable);
   lisp_c_define_gsubr("write-text", 2, 1, 0, write_text);
-  lisp_c_define_gsubr("read-key", 0, 1, 0, lisp_read_key);
+  lisp_c_define_gsubr("read-key--notation", 0, 1, 0, lisp_read_key);
   lisp_c_define_gsubr("append-next-kill", 0, 0, 0, append_next_kill);
   finish_command("append-next-kill", "",
                  "Cause following command, if it kills, to add to previous "

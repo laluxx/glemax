@@ -2,6 +2,7 @@
 #include "buffer.h"
 #include "marks.h"
 #include "monad_image.h"
+#include "undo.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -33,6 +34,10 @@ static void set_mark_active(Buffer *buffer, Lisp value) {
   buffer->region.active = lisp_is_true(value);
 }
 
+static Lisp get_undo_list(const Buffer *buffer) {
+  return undo_list_value(buffer);
+}
+
 static struct HostVariable {
   const char *name;
   Lisp (*get)(const Buffer *buffer);
@@ -42,6 +47,7 @@ static struct HostVariable {
 } variables[] = {
     {"buffer-read-only", get_read_only, set_read_only, NULL, NULL},
     {"buffer-file-name", get_file_name, set_file_name, NULL, NULL},
+    {"buffer-undo-list", get_undo_list, undo_list_set, NULL, NULL},
     {"mark-active", get_mark_active, set_mark_active, NULL, NULL},
 };
 enum { COUNT = sizeof(variables) / sizeof(*variables) };
@@ -50,6 +56,7 @@ enum { COUNT = sizeof(variables) / sizeof(*variables) };
 static struct Shown {
   Buffer *buffer;
   bool valid, read_only, mark_active;
+  uint64_t undo;
   char *file_name;
 } shown;
 
@@ -77,6 +84,7 @@ static bool up_to_date(const Buffer *buffer) {
   return shown.valid && shown.buffer == buffer &&
          shown.read_only == buffer->read_only &&
          shown.mark_active == buffer->region.active &&
+         shown.undo == buffer->undo_state->serial &&
          (shown.file_name == buffer->filename ||
           (shown.file_name && buffer->filename &&
            strcmp(shown.file_name, buffer->filename) == 0));
@@ -86,13 +94,20 @@ void host_variables_publish(void) {
   Buffer *buffer = current_buffer;
   if (!buffer || !find_cells() || up_to_date(buffer))
     return;
+  bool undo_shown = shown.valid && shown.buffer == buffer &&
+                    shown.undo == buffer->undo_state->serial;
   for (int i = 0; i < COUNT; i++) {
     struct HostVariable *variable = &variables[i];
     if (!variable->cell)
       continue;
-    Lisp value = variable->get(buffer);
-    glemax_monad_image_cell_set(lisp_monad_image(), variable->name, value);
-    lisp_drop(&value);
+    if (variable->get == get_undo_list) {
+      if (!undo_shown)
+        undo_list_publish(buffer);
+    } else {
+      Lisp value = variable->get(buffer);
+      glemax_monad_image_cell_set(lisp_monad_image(), variable->name, value);
+      lisp_drop(&value);
+    }
     variable->seen = *variable->cell;
   }
   free(shown.file_name);
@@ -100,6 +115,7 @@ void host_variables_publish(void) {
                          .valid = true,
                          .read_only = buffer->read_only,
                          .mark_active = buffer->region.active,
+                         .undo = buffer->undo_state->serial,
                          .file_name = buffer->filename
                                           ? strdup(buffer->filename)
                                           : NULL};

@@ -518,8 +518,15 @@ static Lisp lisp_frame_parameter(Lisp frame_obj, Lisp param) {
     return lisp_is_true(entry) ? lisp_cdr(entry) : LISP_NIL;
 }
 
+/* FRAME-OR-WINDOW: a window stands for its frame */
+static Frame *frame_or_window_arg(const char *subr, Lisp obj) {
+    return obj && lisp_is_true(window_p(obj))
+               ? frame_of_window(window_arg(subr, 1, obj))
+               : frame_arg(subr, 1, obj);
+}
+
 static Lisp lisp_frame_root_window(Lisp frame_obj) {
-    Frame *frame = frame_arg("frame-root-window", 1, frame_obj);
+    Frame *frame = frame_or_window_arg("frame-root-window", frame_obj);
     return get_or_make_window_object(frame->wm.root);
 }
 
@@ -555,20 +562,33 @@ static Lisp lisp_set_frame_selected_window(Lisp frame_obj, Lisp window_obj) {
     return LISP_UNSPECIFIED;
 }
 
-static Lisp lisp_set_frame_size(Lisp cols_lisp, Lisp rows_lisp, Lisp frame_obj) {
-    Frame *frame = frame_arg("set-frame-size", 3, frame_obj);
-    int cols = lisp_to_int(cols_lisp);
-    int rows = lisp_to_int(rows_lisp);
-    if (cols < 1 || rows < 1)
-        lisp_out_of_range("set-frame-size", cols < 1 ? cols_lisp : rows_lisp);
+/* (set-frame-size FRAME WIDTH HEIGHT &optional PIXELWISE), as in Emacs, or
+ * (set-frame-size WIDTH HEIGHT &optional FRAME) */
+static Lisp lisp_set_frame_size(Lisp first, Lisp second, Lisp third,
+                                Lisp pixelwise) {
+    bool frame_last = lisp_is_integer(first);
+    Frame *frame = frame_last ? frame_arg("set-frame-size", 3, third)
+                              : frame_arg("set-frame-size", 1, first);
+    Lisp width_lisp = frame_last ? first : second;
+    Lisp height_lisp = frame_last ? second : third;
+    if (!lisp_is_integer(width_lisp) || !lisp_is_integer(height_lisp))
+        lisp_wrong_type_arg("set-frame-size", 2,
+                            lisp_is_integer(width_lisp) ? height_lisp : width_lisp);
+    int width = lisp_to_int(width_lisp), height = lisp_to_int(height_lisp);
+    if (width < 1 || height < 1)
+        lisp_out_of_range("set-frame-size", width < 1 ? width_lisp : height_lisp);
 
     // Resize this frame's own native window; its callback will recompute only
     // that frame's layout.
     if (!batch_mode && frame->oswin) {
-        int width  = cols * frame->column_width
-                     + (int)(frame->left_fringe_width + frame->right_fringe_width);
-        int height = rows * frame->line_height;
-        setWindowSize(obs_window_glfw(frame->oswin), width, height);
+        bool pixels = !frame_last && !LISP_UNBOUND_P(pixelwise) &&
+                      lisp_is_true(pixelwise);
+        width = pixels ? width : width * frame->column_width;
+        height = pixels ? height : height * frame->line_height;
+        setWindowSize(obs_window_glfw(frame->oswin),
+                      width + (int)(frame->left_fringe_width +
+                                    frame->right_fringe_width),
+                      height);
     }
     return LISP_UNSPECIFIED;
 }
@@ -649,7 +669,7 @@ void init_frame_bindings(void) {
     lisp_c_define_gsubr("frame-root-window",      0, 1, 0, lisp_frame_root_window);
     lisp_c_define_gsubr("raise-frame",            0, 1, 0, lisp_raise_frame);
     lisp_c_define_gsubr("set-frame-selected-window", 2, 0, 0, lisp_set_frame_selected_window);
-    lisp_c_define_gsubr("set-frame-size",         2, 1, 0, lisp_set_frame_size);
+    lisp_c_define_gsubr("set-frame-size",         2, 2, 0, lisp_set_frame_size);
 
     // Interactive commands: visible to M-x, runnable from keybindings.
     finish_command("make-frame-command", "", "Make a new frame, displaying the current buffer in one window, and select it.");

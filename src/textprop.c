@@ -5,6 +5,7 @@
 #include "lisp.h"
 #include "rope.h"
 #include "string_props.h"
+#include "undo.h"
 #include "trace.h"
 #include "treesit.h"
 #include <stdio.h>
@@ -1633,6 +1634,7 @@ static Lisp lisp_put_text_property(Lisp start, Lisp end, Lisp prop,
   size_t from = position_of("put-text-property", 1, start);
   size_t to = position_of("put-text-property", 2, end);
   Buffer *buffer = open_object(object, true);
+  undo_record_property(buffer, from, to, prop);
   put_text_property(buffer, from, to, prop, value);
   close_object(buffer);
   return LISP_UNSPECIFIED;
@@ -1657,9 +1659,11 @@ static void set_properties(Buffer *buffer, size_t start, size_t end,
                            Lisp properties) {
   for (; lisp_is_pair(properties) &&
          lisp_is_pair(lisp_cdr_borrowed(properties));
-       properties = lisp_cdr_borrowed(lisp_cdr_borrowed(properties)))
+       properties = lisp_cdr_borrowed(lisp_cdr_borrowed(properties))) {
+    undo_record_property(buffer, start, end, lisp_car_borrowed(properties));
     put_text_property(buffer, start, end, lisp_car_borrowed(properties),
                       lisp_car_borrowed(lisp_cdr_borrowed(properties)));
+  }
 }
 
 static Lisp propertize(Lisp string, Lisp properties) {
@@ -1697,6 +1701,7 @@ static Lisp lisp_remove_text_properties(Lisp start, Lisp end, Lisp props,
   if (lisp_is_null(props))
     remove_text_properties(buffer, beg, finish);
   while (lisp_is_pair(props)) {
+    undo_record_property(buffer, beg, finish, lisp_car(props));
     remove_text_property(buffer, beg, finish, lisp_car(props));
     props = lisp_cdr(props);
     if (lisp_is_pair(props)) // Its value, which does not matter

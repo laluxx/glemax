@@ -156,8 +156,20 @@ static bool notation_of(Lisp key, Notation *keys) {
   return true;
 }
 
-/* The command whose keys KEY, a vector [remap COMMAND], stands for, or NULL. */
+/* The command whose keys KEY, [remap COMMAND] or "<remap> <COMMAND>", stands
+ * for, or NULL. */
 static Lisp remapped_command(Lisp key) {
+  static const char written[] = "<remap> <";
+  if (lisp_is_string(key)) {
+    const char *text = lisp_c_string(key);
+    size_t length = strlen(text), start = sizeof(written) - 1;
+    if (strncmp(text, written, start) != 0 || length < start + 2)
+      return NULL;
+    char *name = strndup(text + start, length - start - 1);
+    Lisp command = lisp_symbol(name);
+    free(name);
+    return command;
+  }
   if (!lisp_is_vector(key) || lisp_c_vector_length(key) != 2)
     return NULL;
   Lisp first = lisp_c_vector_ref(key, 0);
@@ -330,24 +342,137 @@ static Lisp set_notation(KeyChordMap *map, Lisp keys, Lisp definition) {
   return lisp_own(definition);
 }
 
+/// Remapping
+
+/* The command as Emacs would show it: its name when it has one. */
+static Lisp command_symbol(KeyChordBinding *binding) {
+  if (!binding)
+    return LISP_NIL;
+  if (binding->command_name && *binding->command_name)
+    return lisp_from_locale_symbol(binding->command_name);
+  Lisp command = keychord_binding_command(binding);
+  char *name = lisp_proc_name(command);
+  Lisp shown = name && *name ? lisp_from_locale_symbol(name)
+                             : lisp_own(command);
+  free(name);
+  return shown;
+}
+
+
+/* What [remap COMMAND] is bound to: when a key runs COMMAND, that runs. */
+typedef struct Remap {
+  const KeyChordMap *map;
+  char *command;
+  Lisp holder; // A keymap with only the binding, for a key that nobody types
+  struct Remap *next;
+} Remap;
+
+static const char remap_key[] = "C-M-S-<f12>";
+static Remap *remaps;
+
+static void set_remap(KeyChordMap *map, const char *command, Lisp definition) {
+  Remap **at = &remaps;
+  while (*at && ((*at)->map != map || strcmp((*at)->command, command) != 0))
+    at = &(*at)->next;
+  Remap *old = *at;
+  if (old) {
+    *at = old->next;
+    lisp_drop(&old->holder);
+    free(old->command);
+    free(old);
+  }
+  if (!definition || LISP_UNBOUND_P(definition) || lisp_is_false(definition))
+    return;
+  Remap *new = malloc(sizeof(*new));
+  if (!new || !(new->command = strdup(command)))
+    abort();
+  new->map = map;
+  new->holder = lisp_make_sparse_keymap(NULL);
+  new->next = remaps;
+  remaps = new;
+  Lisp notation = lisp_string(remap_key);
+  Lisp done = set_notation(lisp_to_keymap(new->holder), notation, definition);
+  lisp_drop(&done);
+  lisp_drop(&notation);
+}
+
+void keymap_forget_remaps(const KeyChordMap *map) {
+  for (Remap **at = &remaps; *at;) {
+    Remap *remap = *at;
+    if (remap->map != map) {
+      at = &remap->next;
+      continue;
+    }
+    *at = remap->next;
+    lisp_drop(&remap->holder);
+    free(remap->command);
+    free(remap);
+  }
+}
+
+static const KeyChordBinding *remap_in(KeyChordMap *map, const char *command) {
+  while (map) {
+    for (const Remap *remap = remaps; remap; remap = remap->next)
+      if (remap->map == map && strcmp(remap->command, command) == 0)
+        return keychord_find_binding(lisp_to_keymap(remap->holder), remap_key);
+    const Inheritance *parent = inheritance_of(map);
+    map = parent ? parent->parent : NULL;
+  }
+  return NULL;
+}
+
+/* What runs instead of COMMAND now, or NULL. */
+static const KeyChordBinding *remap_of(const char *command) {
+  if (!remaps || !command || !*command)
+    return NULL;
+  const KeyChordBinding *found = remap_in(keymap_get_overriding(), command);
+  for (size_t i = keymap_stack_count; !found && i > 0; i--)
+    found = remap_in(keymap_stack[i - 1], command);
+  if (!found && current_buffer)
+    found = remap_in(current_local_map(current_buffer), command);
+  return found ? found : remap_in(&keymap, command);
+}
+
+static char *name_of_command(const KeyChordBinding *binding) {
+  return binding->command_name && *binding->command_name
+             ? strdup(binding->command_name)
+             : lisp_proc_name(keychord_binding_command(binding));
+}
+
+/* The keys stay those that were typed. */
+static void remap_binding(KeyChordBinding *binding) {
+  if (!remaps)
+    return;
+  char *name = name_of_command(binding);
+  const KeyChordBinding *other = remap_of(name);
+  free(name);
+  if (!other)
+    return;
+  KeyChordBinding changed = *other;
+  changed.notation = binding->notation;
+  changed.chord = binding->chord;
+  *binding = changed;
+}
+
+static Lisp command_remapping(Lisp command, Lisp position, Lisp maps) {
+  (void)position;
+  const KeyChordBinding *found = NULL;
+  use_keymap_at_point();
+  if (lisp_is_symbol(command) && !lisp_nil_p(command))
+    found = maps && lisp_is_true(keymap_p(maps))
+                ? remap_in(lisp_to_keymap(maps), lisp_symbol_name(command))
+                : remap_of(lisp_symbol_name(command));
+  return found ? command_symbol((KeyChordBinding *)found) : lisp_own(LISP_NIL);
+}
+
 /* Bind KEY in MAP to DEFINITION, or remove its binding if that is nil. */
 static Lisp set_key(KeyChordMap *map, Lisp key, Lisp definition) {
   Lisp remapped = remapped_command(key);
-  if (remapped) { /* All the keys that it has now */
-    const char *name =
-        lisp_is_symbol(remapped) ? lisp_symbol_name(remapped) : "";
-    KeyChordMap *global = current_global_map();
-    for (size_t i = 0; i < global->count; i++) {
-      const KeyChordBinding *binding = &global->bindings[i];
-      if (!binding->command_name || strcmp(binding->command_name, name) != 0)
-        continue;
-      Lisp notation = lisp_string(function_keys_decode(binding->notation));
-      Lisp done = set_key(map, notation, definition);
-      lisp_drop(&done);
-      lisp_drop(&notation);
-    }
+  if (remapped) {
+    if (lisp_is_symbol(remapped))
+      set_remap(map, lisp_symbol_name(remapped), definition);
     lisp_drop(&remapped);
-    return lisp_own(LISP_NIL);
+    return lisp_own(definition);
   }
   Notation keys;
   if (!notation_of(key, &keys))
@@ -406,20 +531,6 @@ static Lisp local_unset_key(Lisp key) {
   return set_key(local_map(), key, NULL);
 }
 
-/* The command as Emacs would show it: its name when it has one. */
-static Lisp command_symbol(KeyChordBinding *binding) {
-  if (!binding)
-    return LISP_NIL;
-  if (binding->command_name && *binding->command_name)
-    return lisp_from_locale_symbol(binding->command_name);
-  Lisp command = keychord_binding_command(binding);
-  char *name = lisp_proc_name(command);
-  Lisp shown = name && *name ? lisp_from_locale_symbol(name)
-                             : lisp_own(command);
-  free(name);
-  return shown;
-}
-
 /* The keys that begin others have a name in Emacs, the usual ones do here. */
 static Lisp command_or_prefix(KeyChordBinding *binding, const char *keys) {
   static const char *const prefixes[][2] = {
@@ -439,6 +550,12 @@ static Lisp lookup_key(Lisp map, Lisp key, Lisp accept_default) {
   (void)accept_default;
   Notation keys;
   KeyChordMap *in = keymap_argument("lookup-key", map);
+  Lisp remapped = remapped_command(key);
+  if (remapped) {
+    Lisp found = command_remapping(remapped, NULL, map);
+    lisp_drop(&remapped);
+    return found;
+  }
   return notation_of(key, &keys)
              ? (in == current_global_map()
                     ? command_or_prefix(keychord_find_binding(in, keys.text),
@@ -447,14 +564,19 @@ static Lisp lookup_key(Lisp map, Lisp key, Lisp accept_default) {
              : lisp_own(LISP_NIL);
 }
 
-static Lisp key_binding(Lisp key, Lisp accept_default) {
+static Lisp key_binding(Lisp key, Lisp accept_default, Lisp no_remap) {
   (void)accept_default;
   Notation keys;
   use_keymap_at_point();
-  return notation_of(key, &keys)
-             ? command_or_prefix(lisp_active_key_binding(keys.text),
-                                 keys.text)
-             : lisp_own(LISP_NIL);
+  if (!notation_of(key, &keys))
+    return lisp_own(LISP_NIL);
+  KeyChordBinding *found = lisp_active_key_binding(keys.text);
+  if (!found)
+    return command_or_prefix(NULL, keys.text);
+  KeyChordBinding binding = *found;
+  if (!lisp_is_true(no_remap))
+    remap_binding(&binding);
+  return command_or_prefix(&binding, keys.text);
 }
 
 /* Keys are written the way `kbd' reads them everywhere. */
@@ -479,5 +601,7 @@ void init_keymaps(void) {
   lisp_c_define_gsubr("local-set-key", 2, 0, 0, local_set_key);
   lisp_c_define_gsubr("local-unset-key", 1, 0, 0, local_unset_key);
   lisp_c_define_gsubr("lookup-key", 2, 1, 0, lookup_key);
-  lisp_c_define_gsubr("key-binding", 1, 1, 0, key_binding);
+  lisp_c_define_gsubr("key-binding", 1, 3, 0, key_binding);
+  lisp_c_define_gsubr("command-remapping", 1, 2, 0, command_remapping);
+  keychord_set_binding_filter(remap_binding);
 }

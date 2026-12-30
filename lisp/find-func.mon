@@ -241,13 +241,18 @@ Interactively, prompt using libraries in `find-library-source-path' or
   "Return SYMBOL's underlying definition name, if it has one."
   (find-function--definition-name-loop symbol symbol '() 32))
 
+(defun find-function--buffer (place)
+  "Return the buffer for PLACE, a file or the name of a buffer without one."
+  (or (and (not (string-prefix-p "/" place)) (get-buffer place))
+      (find-file-noselect place)))
+
 (defun find-function--in-sources (name kind)
   "Return (BUFFER . POSITION) for the definition of NAME, or nil.
 KIND is `function', `variable' or `face'.  A function of C is found where its
 body is, not where Lisp gets to know it."
   (let ((definition (source-definition name kind load-path)))
     (if definition
-        (cons (find-file-noselect (car definition)) (nth 4 definition))
+        (cons (find-function--buffer (car definition)) (nth 4 definition))
         nil)))
 
 (defun find-function-noselect (name)

@@ -25,6 +25,7 @@ Other major modes are defined by comparison with this one."
 (define-derived-mode prog-mode fundamental-mode "Prog"
   "Major mode for editing programming language source code."
   (use-local-map prog-mode-map)
+  (set (make-local-variable 'indent-line-function) 'prog-indent-line)
   (setq require-final-newline mode-require-final-newline)
   )
 

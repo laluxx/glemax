@@ -1,3 +1,5 @@
+#include "popup.h"
+#include "undo.h"
 #include "hooks.h"
 #include "text_input.h"
 #include "buffer.h"
@@ -23,6 +25,7 @@
 #include "paren.h"
 #include "event_loop.h"
 #include "renderer.h"
+#include "resize_policy.h"
 #include "trace.h"
 #include "util.h"
 #include "window.h"
@@ -249,6 +252,15 @@ static KeyCommandSnapshot *key_command_snapshots;
 static size_t key_command_snapshot_count;
 static size_t key_command_snapshot_capacity;
 
+/* A command is known by its name, as in Emacs, if it has one. */
+static Lisp command_symbol(const char *name, Lisp command) {
+  bool bound = false;
+  Lisp function = name && *name ? lisp_lookup(name, &bound) : NULL;
+  bool named = bound && lisp_is_procedure(function);
+  lisp_drop(&function);
+  return named ? lisp_symbol(name) : lisp_own(command);
+}
+
 static KeyCommandSnapshot *
 key_command_snapshot_push(const KeyChordBinding *binding) {
   if (key_command_snapshot_count == key_command_snapshot_capacity) {
@@ -275,7 +287,7 @@ key_command_snapshot_push(const KeyChordBinding *binding) {
   }
   KeyCommandSnapshot *snapshot =
       &key_command_snapshots[key_command_snapshot_count++];
-  snapshot->command = lisp_own(command);
+  snapshot->command = command_symbol(name, command);
   snapshot->point = current_buffer ? current_buffer->pt : 0;
   snapshot->buffer = current_buffer;
   snapshot->long_name = long_name;
@@ -372,6 +384,9 @@ static void before_keychord_hook(const char *notation,
   Lisp this_command = snapshot ? snapshot->command : LISP_NIL;
   lisp_c_define_cached(&this_command_binding, "this-command",
                        lisp_own(this_command));
+  static LispBindingCache real_this_command_binding;
+  lisp_c_define_cached(&real_this_command_binding, "real-this-command",
+                       lisp_own(this_command));
   uint64_t phase = key_hotpath_profile.enabled ? key_hotpath_now_ns() : 0;
   if (key_hotpath_profile.enabled)
     key_hotpath_profile.before_state_ns += phase - profile_start;
@@ -388,6 +403,9 @@ static void before_keychord_hook(const char *notation,
     key_hotpath_profile.before_event_ns += now - phase;
     phase = now;
   }
+
+  undo_before_command(key_command_snapshot_name(snapshot),
+                      key_command_snapshot_count);
 
   // Match Emacs' command-loop ordering.  Transient keymaps use this hook
   // after the command has been selected but before it is invoked.
@@ -503,7 +521,12 @@ static void after_keychord_hook(const char *notation,
 
   last_command_was_kill = killed_by_this_command;
   killed_by_this_command = false;
-  last_command = command;
+  /* What the command has set `this-command' to is what counts. */
+  static LispBindingCache real_last_command_binding;
+  lisp_c_define_cached(&real_last_command_binding, "real-last-command",
+                       lisp_own(command));
+  lisp_drop(&last_command);
+  last_command = lisp_lookup("this-command", NULL);
   lisp_c_define_cached(&last_command_binding, "last-command",
                        lisp_own(last_command));
 
@@ -515,17 +538,19 @@ static void after_keychord_hook(const char *notation,
     phase = now;
   }
 
-  last_command_was_undo = command_name_is(command_name, "undo") ||
-                          command_name_is(command_name, "undo-redo") ||
-                          command_name_is(command_name, "undo-only");
-
   // Run post-command-hook
   run_hook("post-command-hook");
+  undo_after_command(key_command_snapshot_count);
+  window_note_used(selected_frame->wm.selected);
   prefix_arg_end_command();
   // This event is limited to key-dispatched commands.  UI pointer events also
   // use post-command-hook for renderer refreshes and must not replay command
   // documentation from the previous key.
-  Lisp command_documentation = lisp_procedure_documentation(command);
+  Lisp function = lisp_is_symbol(command) && !lisp_nil_p(command)
+                      ? lisp_call_named("indirect-function", 1, &command)
+                      : lisp_own(command);
+  Lisp command_documentation = lisp_procedure_documentation(function);
+  lisp_drop(&function);
   run_hook1("post-key-command-hook", command_documentation);
   lisp_drop(&command_documentation);
 
@@ -999,6 +1024,8 @@ static void handle_mouse_button(int button, int action, int mods) {
     float x = (float)xpos;
     float y = (float)ef->height - (float)ypos;
 
+    if (action == PRESS && popup_mouse(x, y, "click"))
+      return;
     if (action == PRESS) {
       // Check if clicking on a vertical divider first (higher priority)
       Window *divider_parent = NULL;
@@ -1261,6 +1288,9 @@ static void handle_scroll(double xoffset, double yoffset) {
   // Convert to screen coordinates
   float x = (float)xpos;
   float y = (float)ef->height - (float)ypos;
+
+  if (popup_mouse(x, y, yoffset > 0 ? "up" : "down"))
+    return;
 
   // Find window at this position
   Window *scroll_window = window_at_pos(x, y);
@@ -1672,10 +1702,7 @@ static void window_resize_callback(int width, int height) {
     recalculate_window_geometry(f->wm.root);
   }
 
-  // We might make the modeline bump
-  // into the cursor while resizing
-  if (f == selected_frame)
-    update_windows_scroll();
+  f->resized = true; // Point must stay in sight; see `settle_resized_frame'
   bool inhibit_cursor_blink_on_frame_resize =
       lisp_get_bool("inhibit-cursor-blink-on-frame-resize", true);
   if (inhibit_cursor_blink_on_frame_resize)
@@ -2074,6 +2101,7 @@ static int batch_main(void) {
   {
     TRACE_SCOPE(TRACE_BATCH_LISP);
     lisp_init();
+    lisp_call_if_defined("process--startup", 0, NULL);
   }
 
   register_call_interactively(call_interactively_monad);
@@ -2188,6 +2216,15 @@ static int batch_main(void) {
   return should_quit ? batch_exit_code : 0;
 }
 
+/* Several sizes may arrive between two pictures; lines are broken only for the
+ * last one. */
+static void settle_resized_frame(Frame *f) {
+  if (!f->resized)
+    return;
+  f->resized = false;
+  update_windows_scroll();
+}
+
 bool glemax_render_frames_once(void) {
   Frame *head = frame_ring_head();
   if (!head)
@@ -2236,6 +2273,7 @@ bool glemax_render_frames_once(void) {
       redraw_at(f->message_expiry);
     }
 
+    settle_resized_frame(f);
     frame_update_title(f);
 
     int profile_depth = glemax_profile_enter("redisplay_internal (C function)");
@@ -2368,6 +2406,8 @@ static void inner_main(void *data, int argc, char **argv) {
   // Set this before initWindow so the engine does not initialize its own
   // editor assets, input handlers, or draw path.
   obs_set_editor_enabled(false);
+  obs_set_scene_on_demand(true);
+  obs_resize_set_settle_seconds(0.0); // Text is laid out anew while resizing
   initWindow(sw, sh, "Glemax");
   if (profile_startup) {
     double now = monotonic_seconds();
@@ -2410,6 +2450,7 @@ static void inner_main(void *data, int argc, char **argv) {
   fringe_init();
   init_fringe_bindings();
   lisp_init(); // IMPORTANT After initializing the windowManager
+  lisp_call_if_defined("process--startup", 0, NULL);
   if (getenv("GLEMAX_PROFILE_KEY_HOTPATH"))
     key_hotpath_profile_start();
   if (profile_startup) {

@@ -24,6 +24,7 @@ typedef struct Name {
   int minimum, maximum; /* Of the arguments of a function */
   int named;            /* Without those of &rest */
   bool function, variable, mode, called;
+  bool generic; /* A function that this file declares with its text */
   bool defined; /* A variable, by its own definition */
   int defined_at; /* The line of that */
   bool function_done, variable_done; /* Defined above this place */
@@ -279,7 +280,7 @@ static void skip_blank(Source *source) {
 }
 
 static size_t put_character(char *to, long character) {
-  if (character < 0x80)
+  if (character && character < 0x80) // 0 takes two bytes: see `hide_zeros'
     return (*to = (char)character), 1;
   int more = character < 0x800 ? 1 : character < 0x10000 ? 2 : 3;
   static const unsigned char first[] = {0, 0xc0, 0xe0, 0xf0};
@@ -464,6 +465,17 @@ static Node *read_hash(Source *source) {
   case '(': /* A string with properties: the string */
     source->at = at;
     return read_sequence(source, ')')->items[0];
+  case '&': { /* A vector of truth values: #&LENGTH"BITS" */
+    long length = strtol(at + 1, &end, 10);
+    source->at = end;
+    if (*end != '"')
+      break;
+    const char *bits = read_string(source)->text;
+    Node *vector = node(NODE_VECTOR, NULL);
+    for (long i = 0; i < length; i++)
+      node_append(vector, node_symbol(bits[i / 8] >> i % 8 & 1 ? "t" : "nil"));
+    return vector;
+  }
   case '!':
     source->at += strcspn(source->at, "\n");
     return read_node(source);
@@ -674,13 +686,16 @@ static const Scope *bind(Node **name, const Scope *scope) {
   bool taken = (known && (known->function || known->called ||
                           known->variable)) ||
                strcmp(text, "f") == 0 || strcmp(text, "else") == 0 ||
-               text[0] == '.' || strpbrk(text, "{}|\\`,#") ||
+               text[0] == '.' || (text[0] >= '0' && text[0] <= '9') ||
+               strpbrk(text, "{}|\\`,#") ||
                !interpret_name_free(text);
   Scope *new = elisp_allocate(sizeof(*new));
   *new = (Scope){.name = text, .as = text, .outer = scope};
   if (taken) {
     char other[512];
-    int length = snprintf(other, sizeof(other), "%s", text);
+    /* What starts with a digit would be read as a number. */
+    int length = snprintf(other, sizeof(other), "%s%s",
+                          text[0] >= '0' && text[0] <= '9' ? "n" : "", text);
     for (int i = 0; i < length; i++)
       if (strchr("{}|\\`,#.", other[i])) // `.a' of `let-alist' too
         other[i] = '-';
@@ -830,8 +845,12 @@ static Node *expand_parameters(Node *parameters, const Scope **scope) {
   for (int i = 0; i < result->count; i++)
     if (result->items[i]->kind != NODE_SYMBOL)
       elisp_fail("Invalid parameters");
-    else if (result->items[i]->text[0] != '&')
-      *scope = bind(&result->items[i], *scope);
+    else {
+      /* All in one line: the reader sees another one as the end. */
+      result->items[i] = node_symbol(result->items[i]->text);
+      if (result->items[i]->text[0] != '&')
+        *scope = bind(&result->items[i], *scope);
+    }
   return result;
 }
 
@@ -1201,8 +1220,10 @@ static Node *expand_dlet(Node *form, const Scope *scope) {
   Node *names = node_nil(), *values = node_nil();
   for (int i = 0; i < form->items[1]->count; i++) {
     Node *binding = form->items[1]->items[i];
-    names = node_append(names, binding->kind == NODE_LIST ? binding->items[0]
-                                                          : binding);
+    Node *name = binding->kind == NODE_LIST ? binding->items[0] : binding;
+    /* A function may have the name, and the variable another one. */
+    const char *variable = global_variable(name->text);
+    names = node_append(names, variable ? node_symbol(variable) : name);
     values = node_append(values,
                          binding->count > 1 ? expand(binding->items[1], scope)
                                             : node_nil());
@@ -1211,11 +1232,27 @@ static Node *expand_dlet(Node *form, const Scope *scope) {
                   values, expand_body(form, 2, scope));
 }
 
+/* Does this file define NAME as a minor mode?  That has its variable. */
+static bool minor_mode_here(const char *name) {
+  if (!ends_with(name, "-mode"))
+    return false;
+  char start[512];
+  int length = snprintf(start, sizeof(start), "(define-minor-mode %s", name);
+  const char *at = here->source;
+  while ((at = strstr(at, start)) && !strchr(" \t\n)", at[length]))
+    at += length;
+  return at != NULL;
+}
+
 /* (defvar NAME [VALUE [DOC]]), and `defconst' and `defcustom'. */
 static Node *expand_defvar(Node *form, const Scope *scope) {
   if (form->count < 2 || !node_is_symbol(form->items[1]))
     elisp_fail("Invalid variable definition");
   const char *name = form->items[1]->text;
+  if (minor_mode_here(name)) {
+    find_name(name, true)->mode = true;
+    return node_nil();
+  }
   if (form->count == 2) { /* It says only that there is one. */
     find_name(name, true)->variable = true;
     return node_nil();
@@ -1237,6 +1274,9 @@ static Node *expand_defvar(Node *form, const Scope *scope) {
     return TEMPLATE("(put '$1 'documentation $2)", variable, form->items[3]);
   }
   Node *value = expand(form->items[2], scope);
+  /* A lambda by itself would define a function, which `setq' cannot change. */
+  if (node_is_call(value, "lambda"))
+    value = TEMPLATE("(elisp--value $1)", value);
   Node *head = node_symbol(node_is(form->items[0], "defconst") ? "defconst"
                                                                : "defvar");
   Node *result = node_list(3, (Node *[]){head, variable, value});
@@ -1358,6 +1398,77 @@ static const char *macro_function(const char *name) {
   return (known && known->function) || interpret_function(function)
              ? keep(function, strlen(function))
              : NULL;
+}
+
+/// Generic functions
+
+void elisp_note_generic(const char *name) {
+  find_name(name, true)->generic = true;
+}
+
+bool elisp_has_generic(const char *name) {
+  const Name *known = find_name(name, false);
+  if (known && known->generic)
+    return true;
+  Lisp value = lisp_lookup(name, NULL);
+  bool function = lisp_is_procedure(value);
+  lisp_drop(&value);
+  return function;
+}
+
+/// Structures
+
+static struct Structure {
+  char *name, *slots;
+} *structures;
+static size_t structure_count;
+
+void elisp_note_structure(const char *name, const Node *slots) {
+  size_t i = 0;
+  while (i < structure_count && strcmp(structures[i].name, name) != 0)
+    i++;
+  if (i == structure_count) {
+    structures = realloc(structures, (i + 1) * sizeof(*structures));
+    if (!structures)
+      abort();
+    structures[structure_count++] = (struct Structure){strdup(name), NULL};
+  }
+  free(structures[i].slots);
+  structures[i].slots = node_text(slots);
+}
+
+static Node *read_text(const char *text) {
+  text = keep(text, strlen(text));
+  Source source = {text, 0, text};
+  int line = here->line;
+  Node *result = read_node(&source);
+  here->line = line;
+  return result;
+}
+
+Node *elisp_structure_slots(const char *name) {
+  for (size_t i = 0; i < structure_count; i++)
+    if (strcmp(structures[i].name, name) == 0)
+      return read_text(structures[i].slots);
+  /* One of a library that is in the image */
+  Lisp function = lisp_lookup("elisp--structure-slots", NULL);
+  Lisp symbol = lisp_symbol(name), value = NULL;
+  Expander *outer = here;
+  char *error = lisp_is_procedure(function)
+                    ? lisp_call_protected(function, 1, &symbol, &value)
+                    : strdup("");
+  here = outer;
+  lisp_drop(&symbol);
+  lisp_drop(&function);
+  if (error || !lisp_is_true(value)) {
+    free(error);
+    elisp_fail("Unknown structure: %s", name);
+  }
+  char *written = lisp_write_to_string(value);
+  lisp_drop(&value);
+  Node *result = read_text(written);
+  free(written);
+  return result;
 }
 
 /* Run FORM, which has been expanded, while the file is. */
@@ -1516,12 +1627,8 @@ static Node *expand_macro_call(const char *function, Node *form) {
   }
   char *written = lisp_write_to_string(value);
   lisp_drop(&value);
-  const char *kept = keep(written, strlen(written));
-  Source source = {kept, 0, kept};
+  Node *result = read_text(written);
   free(written);
-  int line = here->line;
-  Node *result = read_node(&source);
-  here->line = line;
   return result;
 }
 
@@ -1769,8 +1876,14 @@ bool elisp_knows_macro(const char *name) {
 
 /* A function that is not there, or not with so many arguments, is an error
  * only when it is called. */
+static bool late_calls;
+
+void elisp_call_late(bool late) { late_calls = late; }
+
 static bool can_call(const char *name, int count) {
   const Name *known = find_name(name, false);
+  if (known && known->function && late_calls)
+    return false;
   if (known && known->function)
     return (known->function_done || interpret_function(name)) &&
            count >= known->minimum &&
@@ -1781,6 +1894,9 @@ static bool can_call(const char *name, int count) {
 /* Functions of Monad's core that take less than those of Emacs. */
 static const char *own_function(const char *name) {
   static const char *const names[][2] = {{"length", "elisp--length"},
+                                         {"read", "elisp--read"},
+                                         {"read-from-minibuffer",
+                                          "elisp--read-from-minibuffer"},
                                          {"sort", "elisp--sort"},
                                          {"substring", "elisp--substring"},
                                          {"kill-buffer", "elisp--kill-buffer"},
@@ -1793,14 +1909,28 @@ static const char *own_function(const char *name) {
                                          {"buffer-string", "elisp--buffer-string"},
                                          {"append", "elisp--append"},
                                          {"equal", "elisp--equal"},
-                                         {"/=", "!="},
+                                         {"/=", "builtin-/="},
                                          {"symbolp", "elisp--symbolp"},
                                          {"always", "elisp--always"},
                                          {"mark", "elisp--mark"},
                                          {"forward-word", "elisp--forward-word"},
                                          {"backward-word", "elisp--backward-word"},
                                          {"car", "elisp--car"},
-                                         {"cdr", "elisp--cdr"}};
+                                         {"cdr", "elisp--cdr"},
+                                         /* The compiler would guess the types,
+                                          * but these take floats and markers. */
+                                         {"+", "builtin-+"},
+                                         {"-", "builtin--"},
+                                         {"*", "builtin-*"},
+                                         {"/", "builtin-/"},
+                                         {"%", "builtin-%"},
+                                         {"1+", "builtin-1+"},
+                                         {"1-", "builtin-1-"},
+                                         {"<", "builtin-<"},
+                                         {"<=", "builtin-<="},
+                                         {">", "builtin->"},
+                                         {">=", "builtin->="},
+                                         {"=", "builtin-="}};
   for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
     if (strcmp(names[i][0], name) == 0)
       return names[i][1];
@@ -1920,6 +2050,9 @@ static void write_items(FILE *out, const Node *list, bool quoted, int *line) {
 static void write_node(FILE *out, const Node *node, bool quoted, int *line) {
   switch (node->kind) {
   case NODE_SYMBOL:
+    /* In a quoted list nil would be a symbol like any other. */
+    fputs(quoted && node_is_nil(node) ? "()" : node->text, out);
+    return;
   case NODE_NUMBER:
     fputs(node->text, out);
     return;
@@ -1952,16 +2085,23 @@ static void write_top_level(FILE *out, const Node *form, int *line) {
   if (node_is_nil(form))
     return;
   if (node_is_call(form, "progn")) {
+    /* Of those without effect only the last is wanted, as the value. */
     for (int i = 1; i < form->count; i++)
-      write_top_level(out, form->items[i], line);
+      if (i == form->count - 1 || (form->items[i]->kind == NODE_LIST &&
+                                   !node_is_call(form->items[i], "quote")))
+        write_top_level(out, form->items[i], line);
     return;
   }
   int start = form->line;
   if (*line < start)
     for (; *line < start; ++*line)
       fputc('\n', out);
-  else
+  else { /* All in this line: what is further to the left would end it. */
+    int never = 1 << 30;
     fputc(' ', out);
+    write_node(out, form, false, &never);
+    return;
+  }
   write_node(out, form, false, line);
 }
 

@@ -1,0 +1,32 @@
+;;; imenu.mon --- jump to the definitions of a buffer  -*- mode: monad -*-
+
+(defun imenu--entries ()
+  "Return the definitions of this buffer, a list of (NAME . POSITION)."
+  (let ((entries nil)
+        (regexp
+         (cond
+          ((eq major-mode 'c-mode)
+           "^[A-Za-z_][A-Za-z0-9_ \t*]*[ \t*]\\([A-Za-z_][A-Za-z0-9_]*\\)[ \t]*([^;{\n]*\\(?:{\\|$\\)")
+          ((eq major-mode 'python-mode)
+           "^[ \t]*\\(?:async \\)?\\(?:def\\|class\\)[ \t]+\\([A-Za-z0-9_]+\\)")
+          ((memq major-mode '(rust-mode zig-mode))
+           "^[ \t]*\\(?:pub \\)?\\(?:fn\\|struct\\|enum\\|trait\\|mod\\|const\\)[ \t]+\\([A-Za-z0-9_]+\\)")
+          (t "^([-a-z]*def[-a-z]*[ \t]+['(]*\\([^] \t\n()]+\\)"))))
+    (save-excursion
+      (goto-char (point-min))
+      (while (re-search-forward regexp nil t)
+        (setq entries (cons (cons (match-string 1) (match-beginning 1))
+                            entries))))
+    (reverse entries)))
+
+(defun imenu (index-item)
+  "Jump to a place in the buffer chosen using a buffer menu or mouse menu."
+  (interactive (list nil))
+  (let ((entries (imenu--entries)))
+    (unless entries (user-error "No items suitable for an index found in this buffer"))
+    (let* ((name (or index-item
+                     (completing-read "Index item: " (mapcar car entries))))
+           (entry (or (assoc name entries)
+                      (user-error "No such index item: %s" name))))
+      (push-mark)
+      (goto-char (cdr entry)))))

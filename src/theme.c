@@ -296,6 +296,17 @@ void apply_themes_to_face(const char *name) {
 #include "buffer.h"
 #include "minibuf.h"
 
+/* Faces may look different on a light background and a dark one. */
+static void themes_changed(void) {
+  bool bound = false;
+  Lisp function = lisp_lookup("elisp--theme-changed", &bound);
+  if (bound && lisp_is_procedure(function)) {
+    Lisp done = lisp_call_named("elisp--theme-changed", 0, NULL);
+    lisp_drop(&done);
+  }
+  lisp_drop(&function);
+}
+
 static void set_enabled_themes(Lisp themes) {
   lisp_gc_protect_object(themes);
   lisp_gc_unprotect_object(theme_cache->enabled_themes);
@@ -512,6 +523,7 @@ void enable_theme(const char *name) {
     theme_cache->base_bg = default_face->bg;
     theme_cache->base_fg = default_face->fg;
   }
+  themes_changed();
 }
 
 bool disable_theme(const char *name) {
@@ -581,6 +593,7 @@ bool disable_theme(const char *name) {
     theme_cache->base_bg = default_face->bg;
     theme_cache->base_fg = default_face->fg;
   }
+  themes_changed();
 
   message("Disabled theme: %s", theme_name);
   if (should_free)
@@ -605,6 +618,7 @@ void disable_all_themes(void) {
     theme_cache->base_bg = default_face->bg;
     theme_cache->base_fg = default_face->fg;
   }
+  themes_changed();
 }
 
 /// Scheme bindings
